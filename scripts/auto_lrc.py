@@ -2582,6 +2582,11 @@ def _final_output_order_guard(
                 if "output-order-forced" not in reasons:
                     reasons.append("output-order-forced")
                 row["unresolved_reason"] = reasons
+                self_check = row.get("self_check_flags")
+                self_check = list(self_check) if isinstance(self_check, (list, tuple)) else []
+                if "F3-order-replaced" not in self_check:
+                    self_check.append("F3-order-replaced")
+                row["self_check_flags"] = self_check
         for key in ("central_timing_state", "suspicious_alignments"):
             rows = report.get(key)
             for row in rows if isinstance(rows, list) else []:
