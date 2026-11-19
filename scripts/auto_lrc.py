@@ -2127,7 +2127,7 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
         final_timing_state = _apply_span_rescue_runtime(
             final_timing_state, report, entries, args
         )
-        final_timing_state = _enforce_timing_order(final_timing_state, report)
+        final_timing_state = _enforce_timing_order(final_timing_state, report, entries)
         duplicate_recompute, duplicate_resolution = (
             _postcommit_recompute_duplicate_review(
                 entries, report, timing_selection, final_timing_state

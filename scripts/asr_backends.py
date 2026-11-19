@@ -19,7 +19,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity, suspect_rows
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity, suspect_rows, vocal_active_end, vocal_onsets
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -299,6 +299,24 @@ def _apply_multimodel_consensus_runtime(
     )
 
 
+def _stem_envelope_db(stem: Path) -> list[float]:
+    """20*log10 RMS of the vocal stem per 50 ms hop; empty when it cannot be read."""
+    import numpy as np
+    from audio_features import decode_audio
+    from multimodel_consensus import ONSET_HOP_SECONDS
+    try:
+        audio = decode_audio(stem)
+    except (LrcError, OSError):
+        return []
+    hop = max(1, int(round(ONSET_HOP_SECONDS * SAMPLE_RATE)))
+    frames = audio.size // hop
+    if frames <= 0:
+        return []
+    shaped = audio[: frames * hop].reshape(frames, hop).astype(np.float64)
+    rms = np.sqrt(np.mean(shaped * shaped, axis=1))
+    return [float(v) for v in 20.0 * np.log10(rms + 1e-6)]
+
+
 def _apply_span_rescue_runtime(
     state: FinalTimingState,
     report: dict[str, object],
@@ -355,7 +373,13 @@ def _apply_span_rescue_runtime(
     suspects = suspect_rows(written_times, statuses, model_outputs)
     diagnostic["suspects"] = {str(index): why for index, why in sorted(suspects.items())}
     texts = tuple(entry_sung_text(entry) for entry in entries)
-    windows = build_span_windows(written_times, statuses, texts, suspects)
+    envelope = _stem_envelope_db(stem)
+    onsets = vocal_onsets(envelope) if envelope else ()
+    windows = build_span_windows(
+        written_times, statuses, texts, suspects,
+        active_end=vocal_active_end(envelope) if envelope else None,
+    )
+    diagnostic["onsets"] = [[time, tier] for time, tier in onsets]
     if not windows:
         diagnostic["reason"] = "no-suspect-rows"
         return state
@@ -435,7 +459,7 @@ def _apply_span_rescue_runtime(
     diagnostic["model_outputs"] = span_outputs
     diagnostic["errors"] = payload.get("errors", {})
     replacements = choose_span_replacements(
-        written_times, statuses, windows, span_outputs, suspects
+        written_times, statuses, windows, span_outputs, suspects, onsets=onsets
     )
     diagnostic["status"] = "replaced" if replacements else "no-replacement"
     diagnostic["entries"] = [index + 1 for index in sorted(replacements)]
@@ -513,6 +537,7 @@ def _apply_span_rescue_runtime(
 def _enforce_timing_order(
     state: FinalTimingState,
     report: dict[str, object],
+    entries: list[LyricEntry] | None = None,
 ) -> FinalTimingState:
     """Final invariant: written times never decrease in lyric order.
 
@@ -528,8 +553,13 @@ def _enforce_timing_order(
     ]
     consensus = report.get("multimodel_consensus")
     outputs = consensus.get("model_outputs") if isinstance(consensus, dict) else None
+    weights = None
+    if entries is not None and len(entries) == len(times):
+        weights = [
+            sum(1 for ch in entry_sung_text(entry) if ch.isalnum()) for entry in entries
+        ]
     replacements = enforce_lyric_order(
-        times, movable, outputs if isinstance(outputs, dict) else None
+        times, movable, outputs if isinstance(outputs, dict) else None, weights
     )
     report["order_enforcement"] = {
         "schema": 1,

@@ -518,6 +518,7 @@ def enforce_lyric_order(
     times: Sequence[float],
     movable: Sequence[bool],
     model_outputs: Mapping[int | str, Mapping[str, object]] | None = None,
+    weights: Sequence[float] | None = None,
 ) -> dict[int, OrderReplacement]:
     """Re-place rows whose time falls before an earlier lyric row.
 
@@ -527,7 +528,10 @@ def enforce_lyric_order(
     in order: a model candidate time when one lies near the even spread of
     the run, else the even spread itself. A non-movable violator is forced
     to just after its predecessor ("forced") so the output stays monotone;
-    the caller must mark forced rows for review.
+    the caller must mark forced rows for review. With ``weights`` (sung
+    letters per row) the spread gives each line a share of the gap in
+    proportion to its text, so a long line is not squeezed into the same
+    time as a short one; without it the spread is even.
     """
     n = len(times)
     if len(movable) != n:
@@ -580,9 +584,17 @@ def enforce_lyric_order(
             i = end
             continue
         spacing = span / (count + 1)
+        shares = None
+        if weights is not None and len(weights) == n and i > 0:
+            parts = [max(1.0, float(weights[i - 1]))] + [
+                max(1.0, float(weights[k])) for k in movable_run
+            ]
+            shares = [sum(parts[:p]) / sum(parts) for p in range(1, count + 1)]
         previous = floor
         for position, k in enumerate(movable_run, 1):
-            expected = floor + spacing * position
+            expected = floor + (
+                span * shares[position - 1] if shares is not None else spacing * position
+            )
             lo = previous + ORDER_MIN_GAP_SECONDS
             hi = upper - ORDER_MIN_GAP_SECONDS * (count - position + 1)
             pool = [
@@ -631,20 +643,30 @@ def consensus_report(
 # audio, and reads every line from one alignment. A coherent span cloud may
 # replace a CTC time that is a large outlier versus it; rows it does not
 # explain keep their time.
-SPAN_PROTOCOL_REVISION = "multimodel-span-v1"
+SPAN_PROTOCOL_REVISION = "multimodel-span-v2"
 SPAN_TAU_SECONDS = 0.60
 SPAN_MIN_FAMILIES = 2
 SPAN_MIN_MODELS = 3
 SPAN_COLLAPSE_SECONDS = 0.30
 SPAN_COLLISION_SECONDS = 0.30
 SPAN_MIN_SECONDS_PER_CHAR = 0.08
-SPAN_MIN_SHIFT_SECONDS = 1.00
+SPAN_MIN_SHIFT_SECONDS = 0.60
 SPAN_TAIL_SECONDS = 4.0
 SPAN_ORDER_GAP_SECONDS = 0.05
 SUSPECT_OUTLIER_SECONDS = 2.0
 SUSPECT_MIN_MODELS = 4
 COMPRESSED_GAP_SECONDS = 1.2
 COMPRESSED_MIN_RUN = 3
+ONSET_HOP_SECONDS = 0.05
+ONSET_GAP_DB = -40.0
+ONSET_GAP_SECONDS = 0.8
+ONSET_DIP_DB = -35.0
+ONSET_DIP_SECONDS = 0.2
+ONSET_MODEL_HINT_SECONDS = 2.5
+ONSET_STEP_DB = 12.0
+ONSET_STEP_WINDOW_SECONDS = 1.0
+CTC_RIVAL_LEAD = 2
+ACTIVE_END_MARGIN_SECONDS = 1.0
 
 
 def suspect_rows(
@@ -703,12 +725,18 @@ def build_span_windows(
     texts: Sequence[str],
     suspects: Mapping[int, str],
     duration: float | None = None,
+    active_end: float | None = None,
 ) -> tuple[dict[str, object], ...]:
     """One window per run of provisional rows that contains a suspect row.
 
     The window covers the trusted row before the run (line 0), every row of
     the run, and the trusted row after it (last line, plus a short audio
-    tail) so the models are checked against both ends.
+    tail) so the models are checked against both ends. A run with no later
+    trusted row ends 30 s after its start, or at the vocal stem's last sound
+    (``active_end``) plus ``ACTIVE_END_MARGIN_SECONDS`` when that comes
+    sooner (no window reaches into the silence after the stem ends, where
+    the last lines can stretch). A longer window was measured and is worse:
+    CHOIR2C, Choir lines 40-44.
     """
     n = len(written_times)
     if len(statuses) != n or len(texts) != n:
@@ -738,6 +766,10 @@ def build_span_windows(
             end = float(written_times[after]) + SPAN_TAIL_SECONDS
             if duration is not None and float(duration) > 0:
                 end = min(end, float(duration))
+        elif active_end is not None and float(active_end) > start:
+            end = min(start + 30.0, float(active_end) + ACTIVE_END_MARGIN_SECONDS)
+            if duration is not None and float(duration) > 0:
+                end = min(end, float(duration))
         elif duration is not None and float(duration) > 0:
             end = float(duration)
         else:
@@ -759,6 +791,76 @@ def build_span_windows(
     return tuple(windows)
 
 
+def vocal_onsets(
+    envelope_db: Sequence[float],
+    hop: float = ONSET_HOP_SECONDS,
+) -> tuple[tuple[float, str], ...]:
+    """Vocal re-entries in a stem RMS envelope (dB per ``hop`` seconds).
+
+    "gap": the envelope stayed under ``ONSET_GAP_DB`` for at least
+    ``ONSET_GAP_SECONDS`` and then rose (a phrase boundary; on the Choir stem
+    13 of 16 model times that sit within 0.6 s of such an onset are within
+    0.5 s of the human time). "dip": a shorter break (``ONSET_DIP_DB`` for
+    ``ONSET_DIP_SECONDS``, a breath; only about half of these are line starts,
+    so it carries fewer votes). Returns ``(time, tier)`` sorted by time.
+    """
+    found: list[tuple[float, str]] = []
+    n = len(envelope_db)
+    i = 0
+    while i < n:
+        if float(envelope_db[i]) >= ONSET_DIP_DB:
+            i += 1
+            continue
+        j = i
+        while j < n and float(envelope_db[j]) < ONSET_DIP_DB:
+            j += 1
+        if j < n:
+            longest = run = 0
+            for k in range(i, j):
+                if float(envelope_db[k]) < ONSET_GAP_DB:
+                    run += 1
+                    longest = max(longest, run)
+                else:
+                    run = 0
+            if longest * hop >= ONSET_GAP_SECONDS - 1e-9:
+                found.append((round(j * hop, 3), "gap"))
+            elif (j - i) * hop >= ONSET_DIP_SECONDS - 1e-9:
+                found.append((round(j * hop, 3), "dip"))
+        i = j
+    # "step": the level changes by ONSET_STEP_DB between the second before and
+    # the second after (a loud block ends or starts, e.g. a chorus into a solo).
+    w = max(1, int(round(ONSET_STEP_WINDOW_SECONDS / hop)))
+    diffs = [0.0] * n
+    for index in range(w, n - w):
+        diffs[index] = (
+            sum(float(v) for v in envelope_db[index:index + w])
+            - sum(float(v) for v in envelope_db[index - w:index])
+        ) / w
+    index = w
+    while index < n - w:
+        if abs(diffs[index]) >= ONSET_STEP_DB:
+            end = index
+            while end < n - w and abs(diffs[end]) >= ONSET_STEP_DB:
+                end += 1
+            peak = max(range(index, end), key=lambda m: abs(diffs[m]))
+            found.append((round(peak * hop, 3), "step"))
+            index = end
+        else:
+            index += 1
+    return tuple(sorted(found))
+
+
+def vocal_active_end(
+    envelope_db: Sequence[float],
+    hop: float = ONSET_HOP_SECONDS,
+) -> float | None:
+    """End of the last frame above the gap threshold (the stem's final silence starts here)."""
+    for index in range(len(envelope_db) - 1, -1, -1):
+        if float(envelope_db[index]) >= ONSET_GAP_DB:
+            return round((index + 1) * hop, 3)
+    return None
+
+
 @dataclass(frozen=True)
 class SpanReplacement:
     entry_index: int
@@ -769,6 +871,94 @@ class SpanReplacement:
     reason: str
 
 
+@dataclass(frozen=True)
+class _SpanCluster:
+    center: float
+    families: tuple[str, ...]
+    members: tuple[tuple[str, float], ...]
+    span: float
+    onset: float | None = None
+    onset_tier: str | None = None
+
+    @property
+    def votes(self) -> int:
+        return len(self.members)
+
+    @property
+    def family_count(self) -> int:
+        return len(self.families) + (1 if self.onset is not None else 0)
+
+
+def _span_clusters(
+    row_times: Mapping[str, object],
+    tau: float,
+) -> list[_SpanCluster]:
+    """Disjoint clusters of model times, most models first (families, span break ties)."""
+    remaining = {
+        str(model): float(value)
+        for model, value in row_times.items()
+        if _finite(value) and float(value) >= 0
+    }
+    clusters: list[_SpanCluster] = []
+    while remaining:
+        points = sorted((value, model) for model, value in remaining.items())
+        best = None
+        for left, _ in points:
+            members = [(v, m) for v, m in points if 0.0 <= v - left <= tau + 1e-9]
+            families = {model_family(m) for _, m in members}
+            key = (-len(members), -len(families), members[-1][0] - members[0][0], left)
+            if best is None or key < best[0]:
+                best = (key, members)
+        members = best[1]
+        by_family: dict[str, list[float]] = {}
+        for value, model in members:
+            by_family.setdefault(model_family(model), []).append(value)
+        reps = {family: median(values) for family, values in by_family.items()}
+        clusters.append(_SpanCluster(
+            center=float(median(reps.values())),
+            families=tuple(sorted(reps)),
+            members=tuple(sorted((m, v) for v, m in members)),
+            span=float(members[-1][0] - members[0][0]),
+        ))
+        for _, model in members:
+            remaining.pop(model, None)
+    return clusters
+
+
+def _nearest_onset(
+    onsets: Sequence[tuple[float, str]], center: float, tau: float
+) -> tuple[float, str] | None:
+    near = [item for item in onsets if abs(item[0] - center) <= tau + 1e-9]
+    if not near:
+        return None
+    rank = {"gap": 0, "dip": 1, "step": 2}
+    return min(near, key=lambda item: (rank.get(item[1], 3), abs(item[0] - center)))
+
+
+def _row_times(outputs: Mapping[str, object], offset: int) -> dict[str, object]:
+    """Per-model start of one window line; collapsed neighbours do not vote."""
+    row: dict[str, object] = {}
+    for model, values in outputs.items():
+        if not (isinstance(values, (list, tuple)) and offset < len(values)):
+            continue
+        here = values[offset]
+        if not _finite(here):
+            continue
+        collapsed = any(
+            0 <= other < len(values)
+            and _finite(values[other])
+            and abs(float(values[other]) - float(here)) < SPAN_COLLAPSE_SECONDS
+            for other in (offset - 1, offset + 1)
+        )
+        if not collapsed:
+            row[str(model)] = here
+    return row
+
+
+def _chars(text: object) -> int:
+    return sum(1 for ch in str(text) if ch.isalnum())
+
+
 def choose_span_replacements(
     written_times: Sequence[float],
     statuses: Sequence[str],
@@ -776,25 +966,34 @@ def choose_span_replacements(
     span_outputs: Mapping[int | str, Mapping[str, object]],
     suspects: Mapping[int, str],
     *,
+    onsets: Sequence[tuple[float, str]] = (),
     tau: float = SPAN_TAU_SECONDS,
     min_families: int = SPAN_MIN_FAMILIES,
     min_models: int = SPAN_MIN_MODELS,
     min_shift: float = SPAN_MIN_SHIFT_SECONDS,
 ) -> dict[int, SpanReplacement]:
-    """Replace suspect CTC rows by a coherent span cloud; touch nothing else.
+    """Replace suspect CTC rows by span evidence; touch nothing else.
 
-    A row is replaced only when (1) it is a suspect, (2) at least
-    ``min_models`` models from at least ``min_families`` families agree
-    within ``tau``, (3) the cloud is more than ``min_shift`` from the written
-    time (rows where CTC agrees keep their time, so the strict path is
-    unchanged), (4) the cloud time lies strictly between the span's trusted
-    rows and after the previously replaced row, (5) it does not land on a
-    neighbouring row's written time (two lines collapsed onto one onset), and
-    (6) the previous line's text fits in the gap before it. A model
-    whose start for a line equals its start for the neighbouring line has
-    collapsed those lines and does not vote on either.
+    Per suspect row the model times form disjoint clusters. A cluster that
+    sits at a vocal onset (re-entry after a silence gap or breath dip) counts
+    as one more family. Clusters that cannot hold the row (outside the trusted
+    rows, on a neighbour's time, or leaving too little room for the previous
+    line) are dropped first. The winner is the cluster with the most models
+    and it is accepted only if (1) it has ``min_models`` models from
+    ``min_families`` families, or is the only usable cluster with two models
+    from two families, (2) when the written CTC time is itself supported by
+    another cluster of two or more models, the winner leads it by
+    ``CTC_RIVAL_LEAD`` models or sits at an onset (a split cloud needs a
+    clearly stronger side; if it is not, the side that sits at an onset, even
+    a single model, wins, else the row is left alone), and (3) it is more
+    than ``min_shift`` from the written time. A model whose start for a line
+    equals its start for the neighbouring line has collapsed those lines and
+    does not vote. When no cluster of two models exists, the first row after
+    a trusted row is placed on the first gap onset after the previous line
+    has had time to be sung (with a model within ``ONSET_MODEL_HINT_SECONDS``).
     """
     result: dict[int, SpanReplacement] = {}
+    gap_onsets = tuple(sorted(t for t, tier in onsets if tier == "gap"))
     for window in windows:
         try:
             key = int(window["entry_index"])
@@ -811,69 +1010,143 @@ def choose_span_replacements(
         after = lines[-1] if lines[-1] > run[-1] else None
         lower = float(written_times[before]) if before is not None else -math.inf
         upper = float(written_times[after]) if after is not None else math.inf
+        texts = window.get("texts")
         previous = lower
         for k in run:
             if k not in suspects:
                 continue
             offset = lines.index(k)
-            row_times: dict[str, object] = {}
-            for model, values in outputs.items():
-                if not (isinstance(values, (list, tuple)) and offset < len(values)):
-                    continue
-                here = values[offset]
-                if not _finite(here):
-                    continue
-                collapsed = any(
-                    0 <= other < len(values)
-                    and _finite(values[other])
-                    and abs(float(values[other]) - float(here)) < SPAN_COLLAPSE_SECONDS
-                    for other in (offset - 1, offset + 1)
-                )
-                if not collapsed:
-                    row_times[str(model)] = here
-            cluster = _best_cluster(row_times, tau)
-            if cluster is None:
-                continue
-            center, support, _ = cluster
-            voters = sum(
-                1 for value in row_times.values()
-                if abs(float(value) - center) <= tau + 1e-9
-            )
-            if len(support) < min_families or voters < min_models:
-                continue
-            if any(
-                0 <= other < len(written_times)
-                and other not in result
-                and abs(center - float(written_times[other])) < SPAN_COLLISION_SECONDS
-                for other in (k - 1, k + 1)
-            ):
-                continue
-            # The previous line has to fit between its start and this start.
-            texts = window.get("texts")
+            row_times = _row_times(outputs, offset)
+            previous_time = None
+            min_gap = 0.0
             if isinstance(texts, list) and k - 1 in lines and 0 <= lines.index(k - 1) < len(texts):
-                previous_chars = sum(
-                    1 for ch in str(texts[lines.index(k - 1)]) if ch.isalnum()
-                )
+                min_gap = SPAN_MIN_SECONDS_PER_CHAR * _chars(texts[lines.index(k - 1)])
                 previous_time = (
                     result[k - 1].seconds if k - 1 in result else float(written_times[k - 1])
                 )
-                if center - previous_time < SPAN_MIN_SECONDS_PER_CHAR * previous_chars:
+            written = float(written_times[k])
+            ceiling = upper
+            own_gap = 0.0
+            if k + 1 in lines and isinstance(texts, list) and offset < len(texts):
+                next_written = float(written_times[k + 1])
+                supporters = [
+                    v for v in _row_times(outputs, offset + 1).values()
+                    if abs(float(v) - next_written) <= tau + 1e-9
+                ]
+                if len(supporters) >= 2 and k + 1 not in result:
+                    # The next row's CTC time is backed by the span models: this
+                    # row, and its own text, must fit before it.
+                    ceiling = min(ceiling, next_written)
+                    own_gap = SPAN_MIN_SECONDS_PER_CHAR * _chars(texts[offset])
+
+            def feasible(center: float) -> bool:
+                if any(
+                    0 <= other < len(written_times)
+                    and other not in result
+                    and abs(center - float(written_times[other])) < SPAN_COLLISION_SECONDS
+                    for other in (k - 1, k + 1)
+                ):
+                    return False
+                if previous_time is not None and center - previous_time < min_gap:
+                    return False
+                return (
+                    previous + SPAN_ORDER_GAP_SECONDS < center
+                    and center + own_gap < ceiling - SPAN_ORDER_GAP_SECONDS
+                )
+
+            clusters: list[_SpanCluster] = []
+            for cluster in _span_clusters(row_times, tau):
+                near = _nearest_onset(onsets, cluster.center, tau)
+                if near is not None:
+                    cluster = _SpanCluster(
+                        cluster.center, cluster.families, cluster.members,
+                        cluster.span, near[0], near[1],
+                    )
+                clusters.append(cluster)
+            usable = [c for c in clusters if feasible(c.center)]
+            usable.sort(key=lambda c: (-c.votes, -c.family_count, c.span, c.center))
+            chosen = None
+            if usable:
+                top = usable[0]
+                backed = [c for c in usable if c.votes >= 2 and c.family_count >= min_families]
+                strong = top.votes >= min_models and top.family_count >= min_families
+                # Two models are below the three-model bar: they may only continue
+                # a chain, i.e. place the row right after one this stage placed.
+                sole_pair = (
+                    top.votes >= 2 and top.family_count >= min_families
+                    and len(backed) == 1 and k - 1 in result
+                )
+                split = [
+                    c for c in clusters
+                    if c is not top and len(c.members) >= 2
+                    and top.votes - c.votes < CTC_RIVAL_LEAD
+                ]
+                ctc_side = [c for c in split if abs(c.center - written) <= tau]
+                if not (strong or sole_pair):
+                    pass
+                elif top.onset is not None:
+                    chosen = top
+                else:
+                    # Split cloud: the side that sits at a vocal onset wins; the CTC
+                    # time's own side never wins it, and with no onset on any side
+                    # the larger side stands unless the CTC time is the other side.
+                    seated = [
+                        c for c in usable
+                        if c is not top and c.onset is not None and c not in ctc_side
+                        and (c in split or ctc_side)
+                        and (len(c.members) >= 2 or ctc_side)
+                    ]
+                    if seated:
+                        chosen = seated[0]
+                    elif not ctc_side:
+                        chosen = top
+            if chosen is not None:
+                center = chosen.center
+                if chosen.onset is not None and len(chosen.members) < min_models:
+                    center = chosen.onset
+                if abs(center - written) <= min_shift or not feasible(center):
                     continue
-            if abs(center - float(written_times[k])) <= min_shift:
+                result[k] = SpanReplacement(
+                    entry_index=k,
+                    seconds=float(center),
+                    old_seconds=written,
+                    support_families=(
+                        chosen.families + (("onset",) if chosen.onset is not None else ())
+                    ),
+                    model_times=tuple(sorted(chosen.members)),
+                    reason=f"suspect-{suspects[k]}" + ("+onset" if chosen.onset is not None else ""),
+                )
+                previous = center
                 continue
-            if not (previous + SPAN_ORDER_GAP_SECONDS < center < upper - SPAN_ORDER_GAP_SECONDS):
+            if any(len(c.members) >= 2 for c in clusters):
                 continue
-            result[k] = SpanReplacement(
-                entry_index=k,
-                seconds=float(center),
-                old_seconds=float(written_times[k]),
-                support_families=support,
-                model_times=tuple(sorted(
-                    (model, float(value))
-                    for model, value in row_times.items()
-                    if _finite(value)
-                )),
-                reason=f"suspect-{suspects[k]}",
-            )
-            previous = center
+            # No cloud: a vocal re-entry after a silence gap places the row.
+            # Only the first row after a trusted row: its previous start is known.
+            if k != run[0] or previous_time is None or not gap_onsets:
+                continue
+            hints = [float(v) for v in row_times.values() if _finite(v)]
+            earliest = max(previous, previous_time + min_gap)
+            for onset_time in gap_onsets:
+                if onset_time <= earliest:
+                    continue
+                if onset_time >= ceiling - SPAN_ORDER_GAP_SECONDS:
+                    break
+                if abs(onset_time - written) <= min_shift:
+                    break
+                if not any(abs(h - onset_time) <= ONSET_MODEL_HINT_SECONDS for h in hints):
+                    break
+                if not feasible(onset_time):
+                    break
+                result[k] = SpanReplacement(
+                    entry_index=k,
+                    seconds=float(onset_time),
+                    old_seconds=written,
+                    support_families=("onset",),
+                    model_times=tuple(sorted(
+                        (m, float(v)) for m, v in row_times.items() if _finite(v)
+                    )),
+                    reason=f"suspect-{suspects[k]}+onset-only",
+                )
+                previous = onset_time
+                break
     return result
