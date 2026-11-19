@@ -620,3 +620,260 @@ def consensus_report(
         }
         for item in overrides.values()
     ]
+
+
+# --- CHOIR2A: span rescue -------------------------------------------------
+# The per-row windows above align only the text from the previous trusted row
+# up to the target line, in a window that ends at the next trusted row. The
+# aligner is free to stretch that prefix over the whole window, so on a long
+# window (or when CTC itself is off) the cloud is noise. A span window aligns
+# the whole text between two trusted rows, with both trusted lines inside the
+# audio, and reads every line from one alignment. A coherent span cloud may
+# replace a CTC time that is a large outlier versus it; rows it does not
+# explain keep their time.
+SPAN_PROTOCOL_REVISION = "multimodel-span-v1"
+SPAN_TAU_SECONDS = 0.60
+SPAN_MIN_FAMILIES = 2
+SPAN_MIN_MODELS = 3
+SPAN_COLLAPSE_SECONDS = 0.30
+SPAN_COLLISION_SECONDS = 0.30
+SPAN_MIN_SECONDS_PER_CHAR = 0.08
+SPAN_MIN_SHIFT_SECONDS = 1.00
+SPAN_TAIL_SECONDS = 4.0
+SPAN_ORDER_GAP_SECONDS = 0.05
+SUSPECT_OUTLIER_SECONDS = 2.0
+SUSPECT_MIN_MODELS = 4
+COMPRESSED_GAP_SECONDS = 1.2
+COMPRESSED_MIN_RUN = 3
+
+
+def suspect_rows(
+    written_times: Sequence[float],
+    statuses: Sequence[str],
+    model_outputs: Mapping[int | str, Mapping[str, object]],
+    *,
+    outlier: float = SUSPECT_OUTLIER_SECONDS,
+    compressed_gap: float = COMPRESSED_GAP_SECONDS,
+    compressed_run: int = COMPRESSED_MIN_RUN,
+) -> dict[int, str]:
+    """Provisional rows whose CTC time cannot be trusted at face value.
+
+    "cloud-outlier": the model median is more than ``outlier`` seconds from
+    the written time. "compressed-run": at least ``compressed_run``
+    consecutive provisional rows with gaps under ``compressed_gap``.
+    """
+    if len(written_times) != len(statuses):
+        raise ValueError("written_times/statuses cardinality mismatch")
+    suspects: dict[int, str] = {}
+    for raw_index, values in model_outputs.items():
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= index < len(statuses)) or statuses[index] != "provisional_unresolved":
+            continue
+        finite = [float(v) for v in values.values() if _finite(v)]
+        if len(finite) >= SUSPECT_MIN_MODELS and abs(
+            float(median(finite)) - float(written_times[index])
+        ) > outlier:
+            suspects[index] = "cloud-outlier"
+    n = len(written_times)
+    i = 0
+    while i < n:
+        if statuses[i] != "provisional_unresolved":
+            i += 1
+            continue
+        j = i
+        while (
+            j + 1 < n
+            and statuses[j + 1] == "provisional_unresolved"
+            and float(written_times[j + 1]) - float(written_times[j]) < compressed_gap
+        ):
+            j += 1
+        if j - i + 1 >= compressed_run:
+            for k in range(i, j + 1):
+                suspects.setdefault(k, "compressed-run")
+        i = j + 1
+    return suspects
+
+
+def build_span_windows(
+    written_times: Sequence[float],
+    statuses: Sequence[str],
+    texts: Sequence[str],
+    suspects: Mapping[int, str],
+    duration: float | None = None,
+) -> tuple[dict[str, object], ...]:
+    """One window per run of provisional rows that contains a suspect row.
+
+    The window covers the trusted row before the run (line 0), every row of
+    the run, and the trusted row after it (last line, plus a short audio
+    tail) so the models are checked against both ends.
+    """
+    n = len(written_times)
+    if len(statuses) != n or len(texts) != n:
+        raise ValueError("written_times/statuses/texts cardinality mismatch")
+    windows: list[dict[str, object]] = []
+    i = 0
+    while i < n:
+        if statuses[i] != "provisional_unresolved":
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and statuses[j + 1] == "provisional_unresolved":
+            j += 1
+        run = list(range(i, j + 1))
+        i = j + 1
+        if not any(k in suspects for k in run):
+            continue
+        before = run[0] - 1 if run[0] > 0 else None
+        after = run[-1] + 1 if run[-1] + 1 < n else None
+        first = before if before is not None else run[0]
+        last = after if after is not None else run[-1]
+        if before is not None:
+            start = max(0.0, float(written_times[before]) - 0.3)
+        else:
+            start = max(0.0, float(written_times[run[0]]) - 8.0)
+        if after is not None:
+            end = float(written_times[after]) + SPAN_TAIL_SECONDS
+            if duration is not None and float(duration) > 0:
+                end = min(end, float(duration))
+        elif duration is not None and float(duration) > 0:
+            end = float(duration)
+        else:
+            end = start + 30.0
+        if end <= start:
+            end = start + 0.5
+        lines = list(range(first, last + 1))
+        windows.append({
+            "entry_index": run[0],
+            "span": True,
+            "start": round(start, 6),
+            "end": round(end, 6),
+            "text_start_index": first,
+            "target_offset": 0,
+            "line_indices": lines,
+            "run": run,
+            "texts": [texts[k] for k in lines],
+        })
+    return tuple(windows)
+
+
+@dataclass(frozen=True)
+class SpanReplacement:
+    entry_index: int
+    seconds: float
+    old_seconds: float
+    support_families: tuple[str, ...]
+    model_times: tuple[tuple[str, float], ...]
+    reason: str
+
+
+def choose_span_replacements(
+    written_times: Sequence[float],
+    statuses: Sequence[str],
+    windows: Sequence[Mapping[str, object]],
+    span_outputs: Mapping[int | str, Mapping[str, object]],
+    suspects: Mapping[int, str],
+    *,
+    tau: float = SPAN_TAU_SECONDS,
+    min_families: int = SPAN_MIN_FAMILIES,
+    min_models: int = SPAN_MIN_MODELS,
+    min_shift: float = SPAN_MIN_SHIFT_SECONDS,
+) -> dict[int, SpanReplacement]:
+    """Replace suspect CTC rows by a coherent span cloud; touch nothing else.
+
+    A row is replaced only when (1) it is a suspect, (2) at least
+    ``min_models`` models from at least ``min_families`` families agree
+    within ``tau``, (3) the cloud is more than ``min_shift`` from the written
+    time (rows where CTC agrees keep their time, so the strict path is
+    unchanged), (4) the cloud time lies strictly between the span's trusted
+    rows and after the previously replaced row, (5) it does not land on a
+    neighbouring row's written time (two lines collapsed onto one onset), and
+    (6) the previous line's text fits in the gap before it. A model
+    whose start for a line equals its start for the neighbouring line has
+    collapsed those lines and does not vote on either.
+    """
+    result: dict[int, SpanReplacement] = {}
+    for window in windows:
+        try:
+            key = int(window["entry_index"])
+            lines = [int(k) for k in window["line_indices"]]
+            run = [int(k) for k in window["run"]]
+        except (KeyError, TypeError, ValueError):
+            continue
+        outputs = span_outputs.get(key)
+        if outputs is None:
+            outputs = span_outputs.get(str(key))
+        if not isinstance(outputs, Mapping):
+            continue
+        before = lines[0] if lines[0] < run[0] else None
+        after = lines[-1] if lines[-1] > run[-1] else None
+        lower = float(written_times[before]) if before is not None else -math.inf
+        upper = float(written_times[after]) if after is not None else math.inf
+        previous = lower
+        for k in run:
+            if k not in suspects:
+                continue
+            offset = lines.index(k)
+            row_times: dict[str, object] = {}
+            for model, values in outputs.items():
+                if not (isinstance(values, (list, tuple)) and offset < len(values)):
+                    continue
+                here = values[offset]
+                if not _finite(here):
+                    continue
+                collapsed = any(
+                    0 <= other < len(values)
+                    and _finite(values[other])
+                    and abs(float(values[other]) - float(here)) < SPAN_COLLAPSE_SECONDS
+                    for other in (offset - 1, offset + 1)
+                )
+                if not collapsed:
+                    row_times[str(model)] = here
+            cluster = _best_cluster(row_times, tau)
+            if cluster is None:
+                continue
+            center, support, _ = cluster
+            voters = sum(
+                1 for value in row_times.values()
+                if abs(float(value) - center) <= tau + 1e-9
+            )
+            if len(support) < min_families or voters < min_models:
+                continue
+            if any(
+                0 <= other < len(written_times)
+                and other not in result
+                and abs(center - float(written_times[other])) < SPAN_COLLISION_SECONDS
+                for other in (k - 1, k + 1)
+            ):
+                continue
+            # The previous line has to fit between its start and this start.
+            texts = window.get("texts")
+            if isinstance(texts, list) and k - 1 in lines and 0 <= lines.index(k - 1) < len(texts):
+                previous_chars = sum(
+                    1 for ch in str(texts[lines.index(k - 1)]) if ch.isalnum()
+                )
+                previous_time = (
+                    result[k - 1].seconds if k - 1 in result else float(written_times[k - 1])
+                )
+                if center - previous_time < SPAN_MIN_SECONDS_PER_CHAR * previous_chars:
+                    continue
+            if abs(center - float(written_times[k])) <= min_shift:
+                continue
+            if not (previous + SPAN_ORDER_GAP_SECONDS < center < upper - SPAN_ORDER_GAP_SECONDS):
+                continue
+            result[k] = SpanReplacement(
+                entry_index=k,
+                seconds=float(center),
+                old_seconds=float(written_times[k]),
+                support_families=support,
+                model_times=tuple(sorted(
+                    (model, float(value))
+                    for model, value in row_times.items()
+                    if _finite(value)
+                )),
+                reason=f"suspect-{suspects[k]}",
+            )
+            previous = center
+    return result

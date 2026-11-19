@@ -19,7 +19,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, build_windows, choose_consensus_overrides, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity, suspect_rows
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -283,6 +283,217 @@ def _apply_multimodel_consensus_runtime(
         decisions[index] = replace(
             decision,
             selection_revision=new_selection_revision,
+            provisional_candidate_id=candidate_id,
+            written_time=written_time,
+            timestamp_revision=decision.timestamp_revision + 1,
+            timing_evidence_revision=decision.timing_evidence_revision + 1,
+            evidence=evidence,
+            candidate=candidate,
+            recovery=recovery,
+            replaced_candidate=old_candidate,
+        )
+    return FinalTimingState(
+        decisions=tuple(decisions),
+        written_times=tuple(decision.written_time for decision in decisions),
+        audits=state.audits,
+    )
+
+
+def _apply_span_rescue_runtime(
+    state: FinalTimingState,
+    report: dict[str, object],
+    entries: list[LyricEntry],
+    args: argparse.Namespace,
+) -> FinalTimingState:
+    """CHOIR2A: let a coherent span cloud replace outlier CTC rows.
+
+    Runs after the strict consensus stage and never touches rows that stage
+    rewrote or rows whose CTC time agrees with the cloud. Every replaced row
+    is listed in report["span_rescue"] and flagged F3-span-rescued (REVIEW).
+    """
+    diagnostic: dict[str, object] = {
+        "schema": 1,
+        "protocol_revision": SPAN_PROTOCOL_REVISION,
+        "status": "skipped",
+        "entries": [],
+        "rows": [],
+    }
+    report["span_rescue"] = diagnostic
+    consensus = report.get("multimodel_consensus")
+    outputs = consensus.get("model_outputs") if isinstance(consensus, dict) else None
+    if not isinstance(outputs, dict) or not outputs:
+        diagnostic["reason"] = "no-first-pass-model-outputs"
+        return state
+    if str(getattr(args, "span_rescue", "on")) == "off":
+        diagnostic["reason"] = "disabled"
+        return state
+    stem_value = report.get("ctc_audio_path")
+    if not isinstance(stem_value, str) or not Path(stem_value).is_file():
+        diagnostic["reason"] = "vocal-stem-path-unavailable"
+        return state
+    stem = Path(stem_value).resolve()
+    stem_sha = report.get("vocal_stem_sha256")
+    if not isinstance(stem_sha, str) or not stem_sha:
+        stem_sha = _path_sha256(stem)
+    overridden = {
+        int(item.get("entry_index"))
+        for item in (consensus.get("overrides") or [])
+        if isinstance(item, dict) and isinstance(item.get("entry_index"), int)
+    }
+    written_times = tuple(decision.written_time.seconds for decision in state.decisions)
+    statuses = tuple(
+        "consensus_override" if index in overridden else decision.status
+        for index, decision in enumerate(state.decisions)
+    )
+    model_outputs: dict[int, Mapping[str, object]] = {}
+    for raw_index, values in outputs.items():
+        if isinstance(values, dict):
+            try:
+                model_outputs[int(raw_index)] = values
+            except (TypeError, ValueError):
+                continue
+    suspects = suspect_rows(written_times, statuses, model_outputs)
+    diagnostic["suspects"] = {str(index): why for index, why in sorted(suspects.items())}
+    texts = tuple(entry_sung_text(entry) for entry in entries)
+    windows = build_span_windows(written_times, statuses, texts, suspects)
+    if not windows:
+        diagnostic["reason"] = "no-suspect-rows"
+        return state
+    device = str(getattr(args, "whisperx_device", "auto"))
+    model_specs = list(active_model_specs())
+    model_ids = {spec: model_identity(spec) for spec in model_specs}
+    if any(
+        identity.get("model_revision") == "UNVERIFIED"
+        or identity.get("model_blob_sha256") == "UNVERIFIED"
+        for identity in model_ids.values()
+    ):
+        diagnostic["reason"] = "model-identity-unverified"
+        return state
+    model_revision = _timing_content_digest({
+        spec: identity["model_revision"] for spec, identity in model_ids.items()
+    })
+    model_blob_sha = _timing_content_digest({
+        spec: identity["model_blob_sha256"] for spec, identity in model_ids.items()
+    })
+    cache_request = {
+        "protocol_revision": MULTIMODEL_PROTOCOL_REVISION,
+        "span_protocol_revision": SPAN_PROTOCOL_REVISION,
+        "models": model_specs,
+        "device": device,
+        "windows": list(windows),
+    }
+    cache_identity = model_cache.identity_multimodel_consensus(
+        model_revision=model_revision,
+        model_blob_sha256=model_blob_sha,
+        protocol_revision=MULTIMODEL_PROTOCOL_REVISION,
+        models=model_specs,
+    )
+    cache_key = _model_cache_key(
+        "multimodel-consensus", str(stem_sha), model_revision, model_blob_sha,
+        SPAN_PROTOCOL_REVISION, cache_request,
+    )
+    diagnostic["cache_key"] = cache_key
+    diagnostic["windows"] = [
+        {key: value for key, value in window.items() if key != "texts"}
+        for window in windows
+    ]
+    try:
+        payload = _model_cache_read("multimodel-consensus", cache_key, cache_identity, args)
+        if payload is not None:
+            diagnostic["cache_status"] = "cache-hit"
+        else:
+            helper = Path(__file__).with_name("multimodel_align.py")
+            proc = subprocess.run(
+                [str(default_ctc_python()), str(helper)],
+                input=json.dumps({**cache_request, "stem": str(stem)}, ensure_ascii=False, sort_keys=True),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(900.0, float(getattr(args, "crossline_retry_timeout", 180.0))),
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise LrcError(f"span helper failed ({proc.returncode}): {proc.stderr[-1200:]}")
+            payload = json.loads(proc.stdout)
+            if not isinstance(payload, dict) or payload.get("protocol_revision") != MULTIMODEL_PROTOCOL_REVISION:
+                raise LrcError("span helper returned an unexpected payload")
+            _model_cache_write("multimodel-consensus", cache_key, cache_identity, payload, args)
+            diagnostic["cache_status"] = "cache-filled"
+    except ModelCacheMiss:
+        raise
+    except (LrcError, OSError, ValueError, TypeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+        diagnostic["status"] = "error"
+        diagnostic["error"] = f"{type(exc).__name__}: {exc}"
+        return state
+    span_outputs = payload.get("windows") if isinstance(payload, dict) else None
+    if not isinstance(span_outputs, dict):
+        diagnostic["status"] = "error"
+        diagnostic["error"] = "helper-payload-missing-windows"
+        return state
+    diagnostic["model_outputs"] = span_outputs
+    diagnostic["errors"] = payload.get("errors", {})
+    replacements = choose_span_replacements(
+        written_times, statuses, windows, span_outputs, suspects
+    )
+    diagnostic["status"] = "replaced" if replacements else "no-replacement"
+    diagnostic["entries"] = [index + 1 for index in sorted(replacements)]
+    diagnostic["rows"] = [
+        {
+            "entry": index + 1,
+            "old_seconds": round(item.old_seconds, 3),
+            "new_seconds": round(item.seconds, 3),
+            "support_families": list(item.support_families),
+            "model_times": [list(pair) for pair in item.model_times],
+            "reason": item.reason,
+        }
+        for index, item in sorted(replacements.items())
+    ]
+    if not replacements:
+        return state
+    decisions = list(state.decisions)
+    for index, item in replacements.items():
+        decision = decisions[index]
+        old_candidate = decision.candidate
+        written_time = canonicalize_lrc_time(item.seconds)
+        candidate_id = _timing_content_digest({
+            "source": "span-rescue",
+            "entry_index": index,
+            "old_candidate_id": old_candidate.candidate_id,
+            "seconds": written_time.seconds,
+            "model_times": [list(pair) for pair in item.model_times],
+        })
+        candidate = replace(
+            old_candidate,
+            candidate_id=candidate_id,
+            source="span-rescue",
+            raw_time=item.seconds,
+            written_time=written_time,
+            generation_revision=_timing_content_digest({
+                "candidate_id": candidate_id,
+                "protocol_revision": SPAN_PROTOCOL_REVISION,
+            }),
+            spans=(),
+            current=False,
+        )
+        previous = decisions[index - 1].candidate if index else None
+        evidence = normalize_timing_candidate(candidate, previous)
+        recovery = RecoveryProvenance(
+            candidate_id=candidate_id,
+            candidate_revision=evidence.candidate_revision,
+            evidence_revision=decision.timing_evidence_revision + 1,
+            canonical_written_centiseconds=written_time.centiseconds,
+            old_selection_revision=decision.selection_revision,
+            new_selection_revision=decision.selection_revision + 1,
+            resolved_finding_ids=(),
+            passed_invariants=("G6_provisional_unresolved",),
+            resolution_mode="challenger-recovery",
+            evaluator_version="span-rescue-v1",
+        )
+        decisions[index] = replace(
+            decision,
+            selection_revision=decision.selection_revision + 1,
             provisional_candidate_id=candidate_id,
             written_time=written_time,
             timestamp_revision=decision.timestamp_revision + 1,

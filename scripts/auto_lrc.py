@@ -322,6 +322,7 @@ from asr_backends import (
     _aligned_exact_target_matches,
     _aligned_target_prefix_matches,
     _apply_multimodel_consensus_runtime,
+    _apply_span_rescue_runtime,
     _enforce_timing_order,
     _attach_bounded_retry_runtime_capability,
     _bounded_retry_capability_semantic_payload,
@@ -2123,6 +2124,9 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
             entries,
             args,
         )
+        final_timing_state = _apply_span_rescue_runtime(
+            final_timing_state, report, entries, args
+        )
         final_timing_state = _enforce_timing_order(final_timing_state, report)
         duplicate_recompute, duplicate_resolution = (
             _postcommit_recompute_duplicate_review(
@@ -2512,6 +2516,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--multimodel-consensus", choices=("off", "on"), default="on",
         help="Run gated multi-model consensus on Central provisional rows (default: on).",
+    )
+    parser.add_argument(
+        "--span-rescue", choices=("off", "on"), default="on",
+        help="Let a coherent span-window model cloud replace outlier CTC rows (default: on).",
     )
     parser.add_argument(
         "--stage-timings-pass", choices=("standalone", "baseline", "final"), default="standalone",

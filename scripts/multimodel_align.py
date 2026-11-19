@@ -51,17 +51,17 @@ def _roman(text: str) -> str:
     return C.transcript_romanize(converter, tagger, str(text))[0]
 
 
-def _first_token(
+def _line_starts(
     log_probs: torch.Tensor,
     line_tokens: list[list[int]],
     blank: int,
     seconds_per_frame: float,
     start: float,
-) -> float | None:
+) -> list[float | None]:
+    """Forced-align every line at once; first-token start per line (None if absent)."""
     flattened = [token for part in line_tokens for token in part]
-    target = line_tokens[-1] if line_tokens else []
-    if not flattened or not target or log_probs.shape[0] < len(flattened):
-        return None
+    if not flattened or log_probs.shape[0] < len(flattened):
+        return [None] * len(line_tokens)
     target_tensor = torch.tensor(
         [flattened], dtype=torch.int32, device=log_probs.device
     )
@@ -71,10 +71,30 @@ def _first_token(
     spans = torchaudio.functional.merge_tokens(
         alignment[0], scores[0].exp()
     )
-    first = len(flattened) - len(target)
-    if first >= len(spans):
-        return None
-    return round(start + spans[first].start * seconds_per_frame, 3)
+    result: list[float | None] = []
+    first = 0
+    for part in line_tokens:
+        if part and first < len(spans):
+            result.append(round(start + spans[first].start * seconds_per_frame, 3))
+        else:
+            result.append(None)
+        first += len(part)
+    return result
+
+
+def _first_token(
+    log_probs: torch.Tensor,
+    line_tokens: list[list[int]],
+    blank: int,
+    seconds_per_frame: float,
+    start: float,
+    row: dict[str, Any] | None = None,
+) -> float | list[float | None] | None:
+    """Start of the target (last) line, or every line's start for a span window."""
+    starts = _line_starts(log_probs, line_tokens, blank, seconds_per_frame, start)
+    if row is not None and row.get("span"):
+        return starts
+    return starts[-1] if starts else None
 
 
 def _window(row: dict[str, Any]) -> tuple[float, float]:
@@ -89,6 +109,10 @@ def _lines(row: dict[str, Any]) -> list[str]:
     texts = row.get("texts")
     if not isinstance(texts, list) or not all(isinstance(x, str) for x in texts):
         raise ValueError("window texts must be a list of strings")
+    if row.get("span"):
+        # Span windows align the whole text between two trusted anchors and
+        # report every line, instead of stopping at one target line.
+        return list(texts)
     target = int(row["target_offset"])
     if not (0 <= target < len(texts)):
         raise ValueError("window target_offset is outside texts")
@@ -156,6 +180,7 @@ class HFCtc:
             self.blank,
             (end - start) / log_probs.shape[0],
             start,
+            row,
         )
 
 
@@ -216,6 +241,7 @@ class TorchaudioEnglish:
             0,
             (end - start) / log_probs.shape[0],
             start,
+            row,
         )
 
 
@@ -253,6 +279,13 @@ def _mms(row: dict[str, Any], device: str) -> float | None:
         entries = payload.get("entries")
         if not isinstance(entries, list) or not entries:
             return None
+        if row.get("span"):
+            return [
+                round(float(item["start"]), 3)
+                if isinstance(item, dict) and isinstance(item.get("start"), (int, float))
+                else None
+                for item in entries
+            ]
         value = entries[-1].get("start")
         return round(float(value), 3) if isinstance(value, (int, float)) else None
 
