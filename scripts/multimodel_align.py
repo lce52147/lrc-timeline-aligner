@@ -119,12 +119,19 @@ def _lines(row: dict[str, Any]) -> list[str]:
     return texts[:target + 1]
 
 
-def _frame_seconds(samples: int, frames: int) -> float:
-    """Seconds per CTC frame from the audio actually decoded.
+def _frame_seconds(
+    samples: int, frames: int, row: dict[str, Any] | None = None, start: float = 0.0, end: float = 0.0
+) -> float:
+    """Seconds per CTC frame.
 
-    A window that reaches past the end of the file is decoded short; dividing
-    the requested window by the frame count would stretch every frame.
+    Span windows use the audio actually decoded: a window that reaches past
+    the end of the file is decoded short, and dividing the requested window
+    by the frame count would stretch every frame. Strict (non-span) windows
+    keep the requested-window stride, so their output and cache entries stay
+    exactly as before.
     """
+    if row is not None and not row.get("span"):
+        return (end - start) / max(1, int(frames))
     return (float(samples) / SAMPLE_RATE) / max(1, int(frames))
 
 
@@ -187,7 +194,7 @@ class HFCtc:
             log_probs,
             tokens,
             self.blank,
-            _frame_seconds(values.shape[-1], log_probs.shape[0]),
+            _frame_seconds(values.shape[-1], log_probs.shape[0], row, start, end),
             start,
             row,
         )
@@ -248,7 +255,7 @@ class TorchaudioEnglish:
             log_probs,
             tokens,
             0,
-            _frame_seconds(audio.shape[-1], log_probs.shape[0]),
+            _frame_seconds(audio.shape[-1], log_probs.shape[0], row, start, end),
             start,
             row,
         )
