@@ -617,7 +617,12 @@ def _enforce_timing_order(
     reverted: dict[int, OrderReplacement] = {}
     if any(b < a for a, b in zip(times, times[1:])):
         # Silences come from the stem itself, whatever the span-rescue switch says.
-        stem = _report_stem(report)
+        span_on = str(getattr(args, "span_rescue", "on")) != "off"
+        stem = _report_stem(report) if span_on else None
+        if not span_on:
+            # Span rescue off keeps the plain even spread of the first order
+            # stage: text weights and silences belong to the span-rescue mode.
+            weights = None
         if stem is not None:
             silences = [tuple(item) for item in vocal_silences(_stem_envelope_db(stem))]
         overridden = {
@@ -629,7 +634,6 @@ def _enforce_timing_order(
         # Only question an override when span rescue is on: it is what re-places
         # the followers a revert would otherwise leave behind the override's
         # correct time (with it off, the revert undid a right consensus row).
-        span_on = str(getattr(args, "span_rescue", "on")) != "off"
         for index in (questioned_overrides(times, overridden, replacements) if span_on else ()):
             before = state.decisions[index].replaced_candidate
             if before is None:

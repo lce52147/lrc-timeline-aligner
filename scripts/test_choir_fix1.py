@@ -222,7 +222,7 @@ class OrderStageRuntime(unittest.TestCase):
         self.assertTrue(non_decreasing(values))
         self.assertEqual(report["order_enforcement"]["entries"], [3])
 
-    def test_silences_do_not_depend_on_the_span_flag(self):
+    def test_span_off_reads_no_silences_and_decodes_nothing(self):
         report = {"ctc_audio_path": __file__}
         calls = []
 
@@ -235,7 +235,7 @@ class OrderStageRuntime(unittest.TestCase):
                 [10, 20, 5, 30], ["provisional_unresolved"] * 4, report,
                 order_enforcement="on", span_rescue="off",
             )
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls, [])
 
     def test_many_pushed_rows_revert_the_override_and_flag_it(self):
         times = [10, 20, 200, 30, 40, 50, 60, 70]
