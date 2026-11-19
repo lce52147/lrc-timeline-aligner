@@ -293,7 +293,9 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   // A line nobody asked to review but whose gap to the next line is suspiciously short joins the 一般 group and is counted like one.
   const sane = item => item.row.review !== 'REVIEW' && !!item.row.sanity;
   const sanityText = row => '到下一句只有 ' + (row.short_gap_seconds != null ? Number(row.short_gap_seconds).toFixed(1) : '?') + ' 秒，可能時間偏了';
-  const riskRank = item => sane(item) ? 1 : item.row.review !== 'REVIEW' ? 3 : ({high:0, normal:1, low:2}[item.row.risk] ?? 1);
+  const MOVED_CODES = ['F3-span-rescued', 'F3-order-replaced', 'output-order-forced'];
+  const movedByStage = row => (Array.isArray(row?.reason_codes) ? row.reason_codes : []).some(code => MOVED_CODES.includes(code && typeof code === 'object' ? (code.code || code.reason) : code));
+  const riskRank = item => sane(item) ? 1 : item.row.review !== 'REVIEW' ? 3 : movedByStage(item.row) ? 0 : ({high:0, normal:1, low:2}[item.row.risk] ?? 1);
   const counted = item => sane(item) || (item.row.review === 'REVIEW' && item.row.risk !== 'low');
   // Whole-song view (default): every line in lyric order, so a wrong line the detector missed can still be fixed and logged.
   const visible = () => {
@@ -339,7 +341,8 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const sourceLabels = c => (c.sources || [c.label]).map(sourceLabel).join(', ');
   const reasonLabels = {
     'F1-vocal-absent':'人聲缺失', 'F3-compressed-or-nonmonotonic':'歌詞時間壓縮或非單調',
-    'F3-nonmonotonic':'歌詞時間非單調', 'F4-ctc-final-disagreement':'CTC 最終時間不一致',
+    'F3-nonmonotonic':'歌詞時間非單調', 'F3-span-rescued':'由整段模型重新定位（請聽確認）',
+    'F3-order-replaced':'為維持歌詞順序而重新放置（請聽確認）', 'output-order-forced':'輸出順序保護已調整此句時間（請聽確認）', 'F4-ctc-final-disagreement':'CTC 最終時間不一致',
     'candidate_disagreement':'候選時間不一致', 'ctc_confidence_collapse':'CTC 信心塌陷',
     'ctc_zero_gap_compressed_prefix':'CTC 零間隔壓縮前綴', 'duplicate_occurrence_offset_mismatch':'重複段落偏移不一致',
     'group_placement_unsupported':'分組定位無法支援', 'insufficient-minimum-proof':'最低證據不足',
@@ -1358,9 +1361,10 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     const canEdit = editable(song);
     div.className = 'row glass ' + String(row.review || 'UNTRUSTED').toLowerCase() + (conflict ? ' conflict' : '') + (edit?.del ? ' pending-del' : '') + (visible()[state.selected] === item ? ' selected-row' : '');
     div.dataset.key = key;
-    const whyKind = row.reason_kind || (alternatives.length ? 'detected' : 'agree');
+    const movedStage = movedByStage(row);
+    const whyKind = movedStage ? 'detected' : row.reason_kind || (alternatives.length ? 'detected' : 'agree');
     const whyLabel = whyKind === 'detected' ? '偵測到問題' : whyKind === 'unconfirmed' ? '未自動確認' : '候選一致';
-    const sentence = row.reason_text || (alternatives.length ? '需要人工確認。' : '候選一致，只需確認。');
+    const sentence = (movedStage ? '這句的時間是自動重新放置的，請聽過確認。' : '') + (row.reason_text || (alternatives.length ? '需要人工確認。' : '候選一致，只需確認。'));
     const optionMarkup = options.map((option, index) => {
       const keyLabel = option.kind === 'keep' ? '3' : option.label === 'A' ? '1' : '2';
       const selected = option.kind === 'keep' ? chosen === row.current_cs : chosen === option.cs;
