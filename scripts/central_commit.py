@@ -1790,6 +1790,11 @@ def compute_final_timing_self_check(
         if gap < 0:
             flagged[index].append("F3-nonmonotonic")
             flagged[index + 1].append("F3-nonmonotonic")
+    enforcement = report.get("order_enforcement")
+    if isinstance(enforcement, dict):
+        for entry_number in enforcement.get("entries") or ():
+            if isinstance(entry_number, int) and 1 <= entry_number <= len(times):
+                flagged[entry_number].append("F3-order-replaced")
     positive=[d for d in gaps if d>0]
     median_gap=float(statistics.median(positive)) if positive else 0.0
     if median_gap:

@@ -19,7 +19,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, build_windows, choose_consensus_overrides, consensus_report, model_disagreement_review, model_identity
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, build_windows, choose_consensus_overrides, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -283,6 +283,103 @@ def _apply_multimodel_consensus_runtime(
         decisions[index] = replace(
             decision,
             selection_revision=new_selection_revision,
+            provisional_candidate_id=candidate_id,
+            written_time=written_time,
+            timestamp_revision=decision.timestamp_revision + 1,
+            timing_evidence_revision=decision.timing_evidence_revision + 1,
+            evidence=evidence,
+            candidate=candidate,
+            recovery=recovery,
+            replaced_candidate=old_candidate,
+        )
+    return FinalTimingState(
+        decisions=tuple(decisions),
+        written_times=tuple(decision.written_time for decision in decisions),
+        audits=state.audits,
+    )
+
+
+def _enforce_timing_order(
+    state: FinalTimingState,
+    report: dict[str, object],
+) -> FinalTimingState:
+    """Final invariant: written times never decrease in lyric order.
+
+    Rows earlier than their lyric predecessor are re-placed (model candidate
+    or even spread between neighbours); a forced row is marked for review.
+    Every touched row is recorded in report["order_enforcement"] and flagged
+    F3-order-replaced by the final self-check.
+    """
+    times = [decision.written_time.seconds for decision in state.decisions]
+    movable = [
+        decision.status == "provisional_unresolved"
+        for decision in state.decisions
+    ]
+    consensus = report.get("multimodel_consensus")
+    outputs = consensus.get("model_outputs") if isinstance(consensus, dict) else None
+    replacements = enforce_lyric_order(
+        times, movable, outputs if isinstance(outputs, dict) else None
+    )
+    report["order_enforcement"] = {
+        "schema": 1,
+        "status": "replaced" if replacements else "ordered",
+        "entries": [index + 1 for index in sorted(replacements)],
+        "rows": [
+            {
+                "entry": index + 1,
+                "old_seconds": round(item.old_seconds, 3),
+                "new_seconds": round(item.seconds, 3),
+                "method": item.method,
+                "forced": item.forced,
+                "reason": item.reason,
+            }
+            for index, item in sorted(replacements.items())
+        ],
+    }
+    if not replacements:
+        return state
+    decisions = list(state.decisions)
+    for index, item in replacements.items():
+        decision = decisions[index]
+        old_candidate = decision.candidate
+        written_time = canonicalize_lrc_time(item.seconds)
+        candidate_id = _timing_content_digest({
+            "source": "order-enforcement",
+            "entry_index": index,
+            "old_candidate_id": old_candidate.candidate_id,
+            "seconds": written_time.seconds,
+            "method": item.method,
+        })
+        candidate = replace(
+            old_candidate,
+            candidate_id=candidate_id,
+            source="order-enforcement",
+            raw_time=item.seconds,
+            written_time=written_time,
+            generation_revision=_timing_content_digest({
+                "candidate_id": candidate_id,
+                "method": item.method,
+            }),
+            spans=(),
+            current=False,
+        )
+        previous = decisions[index - 1].candidate if index else None
+        evidence = normalize_timing_candidate(candidate, previous)
+        recovery = RecoveryProvenance(
+            candidate_id=candidate_id,
+            candidate_revision=evidence.candidate_revision,
+            evidence_revision=decision.timing_evidence_revision + 1,
+            canonical_written_centiseconds=written_time.centiseconds,
+            old_selection_revision=decision.selection_revision,
+            new_selection_revision=decision.selection_revision + 1,
+            resolved_finding_ids=(),
+            passed_invariants=("G9_monotonic_order",),
+            resolution_mode="challenger-recovery",
+            evaluator_version="order-enforcement-v1",
+        )
+        decisions[index] = replace(
+            decision,
+            selection_revision=decision.selection_revision + 1,
             provisional_candidate_id=candidate_id,
             written_time=written_time,
             timestamp_revision=decision.timestamp_revision + 1,

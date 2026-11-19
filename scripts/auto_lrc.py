@@ -322,6 +322,7 @@ from asr_backends import (
     _aligned_exact_target_matches,
     _aligned_target_prefix_matches,
     _apply_multimodel_consensus_runtime,
+    _enforce_timing_order,
     _attach_bounded_retry_runtime_capability,
     _bounded_retry_capability_semantic_payload,
     _build_whisperx_runtime_provenance,
@@ -2122,6 +2123,7 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
             entries,
             args,
         )
+        final_timing_state = _enforce_timing_order(final_timing_state, report)
         duplicate_recompute, duplicate_resolution = (
             _postcommit_recompute_duplicate_review(
                 entries, report, timing_selection, final_timing_state
@@ -2169,9 +2171,10 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
     written_times = apply_line_start_lead(
         report, written_times, resolve_start_lead_ms(getattr(args, "start_lead_ms", None))
     )
+    written_times = _final_output_order_guard(report, written_times)
     if args.probe:
         DEFAULT_PROBE_DIR.mkdir(parents=True, exist_ok=True)
-    report_dir = Path(args.report_dir).expanduser().resolve() if args.report_dir else DEFAULT_REPORT_DIR
+    report_dir =Path(args.report_dir).expanduser().resolve() if args.report_dir else DEFAULT_REPORT_DIR
     report_path, audit_path, template_path = report_artifact_paths(audio_path, output_path, report_dir)
     metadata_lines = output_metadata_lines(lyrics.metadata_lines, timing_source)
     report.setdefault("backend", timing_source)
@@ -2515,6 +2518,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="label recorded in report stage_timings (set by R2)",
     )
     return parser
+
+
+def _final_output_order_guard(
+    report: dict[str, object],
+    written_times: tuple,
+) -> tuple:
+    """Last resort: nothing written to the LRC may go back in time.
+
+    Central and the order stage already re-place such rows; a row still
+    behind its predecessor here is forced to the predecessor's time and
+    marked review_required with a reason.
+    """
+    assignments = report.get("assignments")
+    fixed = list(written_times)
+    forced: list[int] = []
+    for index in range(1, len(fixed)):
+        if fixed[index].seconds < fixed[index - 1].seconds:
+            fixed[index] = fixed[index - 1]
+            forced.append(index + 1)
+    if not forced:
+        return written_times
+    report["order_enforcement_output_guard"] = {"forced_entries": forced}
+    if isinstance(assignments, list) and len(assignments) == len(fixed):
+        for entry_number in forced:
+            row = assignments[entry_number - 1]
+            if isinstance(row, dict):
+                row["timestamp"] = fixed[entry_number - 1].seconds
+                row["review_required"] = True
+                row["unresolved_reason"] = ["output-order-forced"]
+    return tuple(fixed)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -497,6 +497,114 @@ def choose_consensus_overrides(
     }
 
 
+ORDER_MIN_GAP_SECONDS = 0.05
+ORDER_FORCED_GAP_SECONDS = 0.01
+
+
+@dataclass(frozen=True)
+class OrderReplacement:
+    entry_index: int
+    seconds: float
+    old_seconds: float
+    method: str  # "model-candidate" | "interpolated" | "forced"
+    reason: str
+
+    @property
+    def forced(self) -> bool:
+        return self.method == "forced"
+
+
+def enforce_lyric_order(
+    times: Sequence[float],
+    movable: Sequence[bool],
+    model_outputs: Mapping[int | str, Mapping[str, object]] | None = None,
+) -> dict[int, OrderReplacement]:
+    """Re-place rows whose time falls before an earlier lyric row.
+
+    A row is a violator when it is earlier than the largest time before it.
+    Movable violators (provisional rows that no stage vouched for) are
+    re-placed between the last good time and the next row that is already
+    in order: a model candidate time when one lies near the even spread of
+    the run, else the even spread itself. A non-movable violator is forced
+    to just after its predecessor ("forced") so the output stays monotone;
+    the caller must mark forced rows for review.
+    """
+    n = len(times)
+    if len(movable) != n:
+        raise ValueError("times/movable cardinality mismatch")
+    outputs: dict[int, Mapping[str, object]] = {}
+    for raw_index, values in (model_outputs or {}).items():
+        try:
+            outputs[int(raw_index)] = values
+        except (TypeError, ValueError):
+            continue
+    result: dict[int, OrderReplacement] = {}
+    floor = -math.inf
+    i = 0
+    while i < n:
+        if times[i] >= floor:
+            floor = times[i]
+            i += 1
+            continue
+        end = i
+        while end < n and times[end] < floor:
+            end += 1
+        # [i, end) violate the order; times[end] (if any) is in order.
+        upper = times[end] if end < n else None
+        run = list(range(i, end))
+        movable_run = [k for k in run if movable[k]]
+        for k in run:
+            if not movable[k]:
+                # Pinned row behind the floor: nothing may move it.
+                result[k] = OrderReplacement(
+                    k, floor + ORDER_FORCED_GAP_SECONDS, times[k], "forced",
+                    "non-movable row earlier than its predecessor",
+                )
+        if not movable_run:
+            floor += ORDER_FORCED_GAP_SECONDS * len(run)
+            i = end
+            continue
+        if upper is None:
+            gaps = [b - a for a, b in zip(times, times[1:]) if b > a]
+            step = float(median(gaps)) if gaps else 1.0
+            upper = floor + step * (len(movable_run) + 1)
+        span = upper - floor
+        count = len(movable_run)
+        if span < ORDER_MIN_GAP_SECONDS * (count + 1):
+            for position, k in enumerate(movable_run, 1):
+                result[k] = OrderReplacement(
+                    k, floor + ORDER_FORCED_GAP_SECONDS * position, times[k],
+                    "forced", "no room between neighbours",
+                )
+            floor += ORDER_FORCED_GAP_SECONDS * count
+            i = end
+            continue
+        spacing = span / (count + 1)
+        previous = floor
+        for position, k in enumerate(movable_run, 1):
+            expected = floor + spacing * position
+            lo = previous + ORDER_MIN_GAP_SECONDS
+            hi = upper - ORDER_MIN_GAP_SECONDS * (count - position + 1)
+            pool = [
+                float(value)
+                for value in (outputs.get(k) or {}).values()
+                if _finite(value) and lo <= float(value) <= hi
+            ]
+            best = min(pool, key=lambda v: abs(v - expected), default=None)
+            if best is not None and abs(best - expected) <= spacing / 2:
+                seconds, method = best, "model-candidate"
+            else:
+                seconds, method = expected, "interpolated"
+            result[k] = OrderReplacement(
+                k, seconds, times[k], method,
+                "earlier than its lyric predecessor",
+            )
+            previous = seconds
+        floor = previous
+        i = end
+    return result
+
+
 def consensus_report(
     overrides: Mapping[int, ConsensusOverride],
 ) -> list[dict[str, object]]:
