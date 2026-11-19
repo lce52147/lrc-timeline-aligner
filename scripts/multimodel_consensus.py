@@ -579,12 +579,17 @@ def enforce_lyric_order(
                 if not any(movable[k] for k in run)
                 else "no room between neighbours"
             )
+            step = ORDER_FORCED_GAP_SECONDS
+            if duration is not None and _finite(duration) and floor + step * count >= float(duration):
+                # No room for the full step: stay below the audio end, with
+                # equal times only when the floor already sits on it.
+                step = max(0.0, (float(duration) - floor) / (count + 1))
             for position, k in enumerate(run, 1):
                 result[k] = OrderReplacement(
-                    k, floor + ORDER_FORCED_GAP_SECONDS * position, times[k],
+                    k, floor + step * position, times[k],
                     "forced", reason,
                 )
-            floor += ORDER_FORCED_GAP_SECONDS * count
+            floor += step * count
             i = end
             continue
         spacing = span / (count + 1)
