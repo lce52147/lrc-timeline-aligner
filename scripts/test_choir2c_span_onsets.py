@@ -5,6 +5,7 @@ from multimodel_consensus import (
     build_span_windows,
     choose_span_replacements,
     enforce_lyric_order,
+    vocal_silences,
     vocal_active_end,
     vocal_onsets,
 )
@@ -226,6 +227,28 @@ class WeightedOrderSpread(unittest.TestCase):
         )
         self.assertAlmostEqual(fixed[2].seconds, 30.0 + 20.0 * 10 / 60, places=3)
         self.assertAlmostEqual(fixed[3].seconds, 30.0 + 20.0 * 20 / 60, places=3)
+
+    def test_spread_ends_where_the_silence_before_the_next_row_starts(self):
+        # next row at 50 s follows a silence 44-50 s: the lines are sung by 44 s
+        fixed = enforce_lyric_order(
+            self.times, self.movable, None, weights=[10, 10, 10, 40, 10],
+            silences=[(44.0, 49.9)],
+        )
+        self.assertAlmostEqual(fixed[2].seconds, 30.0 + 14.0 * 10 / 60, places=3)
+        self.assertAlmostEqual(fixed[3].seconds, 30.0 + 14.0 * 20 / 60, places=3)
+
+    def test_silence_elsewhere_is_ignored(self):
+        fixed = enforce_lyric_order(
+            self.times, self.movable, None, weights=[10, 10, 10, 40, 10],
+            silences=[(36.0, 40.0)],
+        )
+        self.assertAlmostEqual(fixed[2].seconds, 30.0 + 20.0 * 10 / 60, places=3)
+
+
+class VocalSilences(unittest.TestCase):
+    def test_silence_start_and_end(self):
+        env = envelope([(2.0, -20), (1.0, -60), (2.0, -20), (0.3, -60), (1.0, -20)])
+        self.assertEqual(vocal_silences(env), ((2.0, 3.0),))
 
 
 if __name__ == "__main__":

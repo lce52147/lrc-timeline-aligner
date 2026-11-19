@@ -19,7 +19,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity, suspect_rows, vocal_active_end, vocal_onsets
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -380,6 +380,7 @@ def _apply_span_rescue_runtime(
         active_end=vocal_active_end(envelope) if envelope else None,
     )
     diagnostic["onsets"] = [[time, tier] for time, tier in onsets]
+    diagnostic["silences"] = [list(item) for item in vocal_silences(envelope)] if envelope else []
     if not windows:
         diagnostic["reason"] = "no-suspect-rows"
         return state
@@ -558,8 +559,12 @@ def _enforce_timing_order(
         weights = [
             sum(1 for ch in entry_sung_text(entry) if ch.isalnum()) for entry in entries
         ]
+    span = report.get("span_rescue")
+    silences = (
+        [tuple(item) for item in span.get("silences", [])] if isinstance(span, dict) else []
+    )
     replacements = enforce_lyric_order(
-        times, movable, outputs if isinstance(outputs, dict) else None, weights
+        times, movable, outputs if isinstance(outputs, dict) else None, weights, silences
     )
     report["order_enforcement"] = {
         "schema": 1,

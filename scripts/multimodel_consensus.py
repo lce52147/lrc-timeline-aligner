@@ -519,6 +519,7 @@ def enforce_lyric_order(
     movable: Sequence[bool],
     model_outputs: Mapping[int | str, Mapping[str, object]] | None = None,
     weights: Sequence[float] | None = None,
+    silences: Sequence[tuple[float, float]] = (),
 ) -> dict[int, OrderReplacement]:
     """Re-place rows whose time falls before an earlier lyric row.
 
@@ -531,7 +532,10 @@ def enforce_lyric_order(
     the caller must mark forced rows for review. With ``weights`` (sung
     letters per row) the spread gives each line a share of the gap in
     proportion to its text, so a long line is not squeezed into the same
-    time as a short one; without it the spread is even.
+    time as a short one; without it the spread is even. When the next row
+    in order starts right after a silence (``silences``: start, end), the
+    last re-placed line is sung up to the start of that silence, so the
+    spread ends there.
     """
     n = len(times)
     if len(movable) != n:
@@ -589,7 +593,13 @@ def enforce_lyric_order(
             parts = [max(1.0, float(weights[i - 1]))] + [
                 max(1.0, float(weights[k])) for k in movable_run
             ]
-            shares = [sum(parts[:p]) / sum(parts) for p in range(1, count + 1)]
+            sung_end = upper
+            for silence_start, silence_end in silences:
+                if abs(silence_end - upper) <= SPAN_COLLISION_SECONDS and floor < silence_start < upper:
+                    sung_end = silence_start
+                    break
+            scale = (sung_end - floor) / span
+            shares = [scale * sum(parts[:p]) / sum(parts) for p in range(1, count + 1)]
         previous = floor
         for position, k in enumerate(movable_run, 1):
             expected = floor + (
@@ -848,6 +858,27 @@ def vocal_onsets(
         else:
             index += 1
     return tuple(sorted(found))
+
+
+def vocal_silences(
+    envelope_db: Sequence[float],
+    hop: float = ONSET_HOP_SECONDS,
+) -> tuple[tuple[float, float], ...]:
+    """``(start, end)`` of every silence of at least ``ONSET_GAP_SECONDS`` followed by sound."""
+    found: list[tuple[float, float]] = []
+    n = len(envelope_db)
+    i = 0
+    while i < n:
+        if float(envelope_db[i]) >= ONSET_GAP_DB:
+            i += 1
+            continue
+        j = i
+        while j < n and float(envelope_db[j]) < ONSET_GAP_DB:
+            j += 1
+        if j < n and (j - i) * hop >= ONSET_GAP_SECONDS - 1e-9:
+            found.append((round(i * hop, 3), round(j * hop, 3)))
+        i = j
+    return tuple(found)
 
 
 def vocal_active_end(
