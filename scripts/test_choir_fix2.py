@@ -1,7 +1,6 @@
 """CHOIR-FIX2: strict stride, tail clamp, unmocked output guard, reverted-override mark, span-off rule."""
 import argparse
 import copy
-import glob
 import json
 import math
 import os
@@ -16,10 +15,7 @@ from runtime_base import canonicalize_lrc_time
 import test_choir_fix1 as fix1
 from test_choir_fix1 import merged, non_decreasing
 
-_REPORT_GLOB = os.environ.get(
-    "LRC_CHOIR_FIX2_REPORT_GLOB",
-    r"F:\_RuntimePrompt\LRC15\CHOIR1_20261119\fix1\bench\s01\reports_final\*.align-report.json",
-)
+_REPORT_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_fixtures", "choir_guard_report_trimmed.json")
 
 
 class StrictStride(unittest.TestCase):
@@ -70,10 +66,9 @@ class TailRowsStayInsideTheAudio(unittest.TestCase):
             self.assertLessEqual(max(values), duration + 1e-9, (times, movable, duration, values))
 
 
-@unittest.skipUnless(glob.glob(_REPORT_GLOB), "bench report not available")
 class UnmockedOutputGuard(unittest.TestCase):
     def test_forced_row_stays_review_required_and_contract_passes(self):
-        with open(glob.glob(_REPORT_GLOB)[0], encoding="utf-8") as handle:
+        with open(_REPORT_FIXTURE, encoding="utf-8") as handle:
             report = copy.deepcopy(json.load(handle))
         times = [canonicalize_lrc_time(a["timestamp"]) for a in report["assignments"]]
         times[5] = canonicalize_lrc_time(times[4].seconds - 1.0)
