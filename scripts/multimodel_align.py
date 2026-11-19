@@ -119,6 +119,15 @@ def _lines(row: dict[str, Any]) -> list[str]:
     return texts[:target + 1]
 
 
+def _frame_seconds(samples: int, frames: int) -> float:
+    """Seconds per CTC frame from the audio actually decoded.
+
+    A window that reaches past the end of the file is decoded short; dividing
+    the requested window by the frame count would stretch every frame.
+    """
+    return (float(samples) / SAMPLE_RATE) / max(1, int(frames))
+
+
 class HFCtc:
     def __init__(self, name: str, text_mode: str, device: str) -> None:
         from transformers import (
@@ -178,7 +187,7 @@ class HFCtc:
             log_probs,
             tokens,
             self.blank,
-            (end - start) / log_probs.shape[0],
+            _frame_seconds(values.shape[-1], log_probs.shape[0]),
             start,
             row,
         )
@@ -239,7 +248,7 @@ class TorchaudioEnglish:
             log_probs,
             tokens,
             0,
-            (end - start) / log_probs.shape[0],
+            _frame_seconds(audio.shape[-1], log_probs.shape[0]),
             start,
             row,
         )

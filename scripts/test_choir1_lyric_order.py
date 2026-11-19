@@ -15,14 +15,18 @@ MODELS = {
 
 
 class ConsensusLeavesSuccessorsBehind(unittest.TestCase):
-    def test_bug1_override_passes_unmoved_successors(self):
+    def test_override_then_order_stage_leaves_monotone_times(self):
+        # The strict consensus path is unchanged and still accepts the override;
+        # the order stage after it must leave the merged times in lyric order.
         overrides = choose_consensus_overrides(WRITTEN, STATUSES, MODELS)
-        # Reproduces the root cause: the override is accepted although later
-        # non-overridden rows are earlier than it.
         self.assertIn(2, overrides)
         times = list(WRITTEN)
         times[2] = overrides[2].seconds
-        self.assertTrue(any(b < a for a, b in zip(times, times[1:])))
+        fixed = enforce_lyric_order(times, [True] * 7, MODELS)
+        merged = list(times)
+        for index, item in fixed.items():
+            merged[index] = item.seconds
+        self.assertEqual(merged, sorted(merged))
 
     def test_order_stage_replaces_followers_between_neighbours(self):
         times = list(WRITTEN)

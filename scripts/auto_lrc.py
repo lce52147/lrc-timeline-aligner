@@ -2124,10 +2124,11 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
             entries,
             args,
         )
+        report["audio_duration_seconds"] = round(float(duration), 3)
         final_timing_state = _apply_span_rescue_runtime(
             final_timing_state, report, entries, args
         )
-        final_timing_state = _enforce_timing_order(final_timing_state, report, entries)
+        final_timing_state = _enforce_timing_order(final_timing_state, report, entries, args)
         duplicate_recompute, duplicate_resolution = (
             _postcommit_recompute_duplicate_review(
                 entries, report, timing_selection, final_timing_state
@@ -2175,10 +2176,10 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
     written_times = apply_line_start_lead(
         report, written_times, resolve_start_lead_ms(getattr(args, "start_lead_ms", None))
     )
-    written_times = _final_output_order_guard(report, written_times)
+    written_times = _final_output_order_guard(report, written_times, args)
     if args.probe:
         DEFAULT_PROBE_DIR.mkdir(parents=True, exist_ok=True)
-    report_dir =Path(args.report_dir).expanduser().resolve() if args.report_dir else DEFAULT_REPORT_DIR
+    report_dir = Path(args.report_dir).expanduser().resolve() if args.report_dir else DEFAULT_REPORT_DIR
     report_path, audit_path, template_path = report_artifact_paths(audio_path, output_path, report_dir)
     metadata_lines = output_metadata_lines(lyrics.metadata_lines, timing_source)
     report.setdefault("backend", timing_source)
@@ -2518,8 +2519,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run gated multi-model consensus on Central provisional rows (default: on).",
     )
     parser.add_argument(
+        "--order-enforcement", choices=("off", "on"), default="on",
+        help="on (default): rows that fall back in time versus the lyric order are re-placed between their neighbours (flagged for review) and a last output guard keeps the written LRC non-decreasing; off: neither runs (final times as before this stage existed)",
+    )
+    parser.add_argument(
         "--span-rescue", choices=("off", "on"), default="on",
-        help="Let a coherent span-window model cloud replace outlier CTC rows (default: on).",
+        help="on (default): a coherent span-window model cloud may replace outlier CTC rows (flagged for review). off: no span alignment pass, no span-rescued rows; the order stage (--order-enforcement) still runs and reads silences from the stem itself.",
     )
     parser.add_argument(
         "--stage-timings-pass", choices=("standalone", "baseline", "final"), default="standalone",
@@ -2531,14 +2536,20 @@ def build_parser() -> argparse.ArgumentParser:
 def _final_output_order_guard(
     report: dict[str, object],
     written_times: tuple,
+    args: argparse.Namespace | None = None,
 ) -> tuple:
     """Last resort: nothing written to the LRC may go back in time.
 
-    Central and the order stage already re-place such rows; a row still
-    behind its predecessor here is forced to the predecessor's time and
-    marked review_required with a reason.
+    The order stage keeps the times monotone by construction, so this should
+    never fire; it only runs after the start lead, which can in principle
+    reorder. A row still behind its predecessor is forced to the predecessor's
+    time. Every report copy of the written time (assignments, Central rows,
+    suspicious rows, the provenance binding) follows it, the row is flagged
+    F3-order-replaced with an appended reason, and the review summary and
+    contract are run again so the report never describes the pre-guard state.
     """
-    assignments = report.get("assignments")
+    if args is not None and str(getattr(args, "order_enforcement", "on")) == "off":
+        return written_times
     fixed = list(written_times)
     forced: list[int] = []
     for index in range(1, len(fixed)):
@@ -2548,13 +2559,62 @@ def _final_output_order_guard(
     if not forced:
         return written_times
     report["order_enforcement_output_guard"] = {"forced_entries": forced}
-    if isinstance(assignments, list) and len(assignments) == len(fixed):
-        for entry_number in forced:
+    assignments = report.get("assignments")
+    for entry_number in forced:
+        new = fixed[entry_number - 1]
+        if isinstance(assignments, list) and len(assignments) == len(fixed):
             row = assignments[entry_number - 1]
             if isinstance(row, dict):
-                row["timestamp"] = fixed[entry_number - 1].seconds
-                row["review_required"] = True
-                row["unresolved_reason"] = ["output-order-forced"]
+                row["timestamp"] = new.seconds
+                row["chosen_time"] = new.seconds
+                row["canonical_written_centiseconds"] = new.centiseconds
+                row["lrc_tag"] = new.lrc_tag
+                stamps = row.get("candidate_timestamps")
+                if isinstance(stamps, dict) and "output" in stamps:
+                    stamps["output"] = new.seconds
+                provenance = row.get("candidate_provenance")
+                if isinstance(provenance, dict) and "canonical_written_centiseconds" in provenance:
+                    provenance["canonical_written_centiseconds"] = new.centiseconds
+                reasons = row.get("unresolved_reason")
+                reasons = list(reasons) if isinstance(reasons, (list, tuple)) else (
+                    [reasons] if reasons else []
+                )
+                if "output-order-forced" not in reasons:
+                    reasons.append("output-order-forced")
+                row["unresolved_reason"] = reasons
+        for key in ("central_timing_state", "suspicious_alignments"):
+            rows = report.get(key)
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and row.get("entry") == entry_number and "canonical_written_centiseconds" in row:
+                    row["canonical_written_centiseconds"] = new.centiseconds
+                    for field, value in (("lrc_tag", new.lrc_tag), ("chosen_time", new.seconds), ("timestamp", new.seconds)):
+                        if field in row:
+                            row[field] = value
+    projection = report.get(_BACKEND_PROVENANCE_PROJECTION_KEY)
+    if isinstance(projection, dict) and "central_state_binding" in projection:
+        projection["central_state_binding"] = _timing_content_digest(report.get("central_timing_state", []))
+        projection.pop("projection_revision", None)
+        projection["projection_revision"] = _timing_content_digest(projection)
+    enforcement = report.get("order_enforcement")
+    if isinstance(enforcement, dict):
+        enforcement["entries"] = sorted(set(enforcement.get("entries") or ()) | set(forced))
+    check = report.get("final_self_check")
+    flags = check.get("flags_by_entry") if isinstance(check, dict) else None
+    if isinstance(flags, dict):
+        for entry_number in forced:
+            entry_flags = list(flags.get(str(entry_number)) or [])
+            if "F3-order-replaced" not in entry_flags:
+                entry_flags.append("F3-order-replaced")
+            flags[str(entry_number)] = entry_flags
+        check["flagged_entries"] = sorted(int(key) for key in flags)
+        counts = check.get("flag_count_by_type")
+        if isinstance(counts, dict):
+            counts["F3-order-replaced"] = sum(
+                "F3-order-replaced" in value for value in flags.values()
+            )
+    update_report_confidence_metrics(report, apply_silent_risk=True)
+    finalize_review_summary(report)
+    assert_report_review_contract(report)
     return tuple(fixed)
 
 

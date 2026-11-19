@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 from statistics import median
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 from functools import lru_cache
 
 import file_digest
@@ -497,8 +497,7 @@ def choose_consensus_overrides(
     }
 
 
-ORDER_MIN_GAP_SECONDS = 0.05
-ORDER_FORCED_GAP_SECONDS = 0.01
+# ORDER_* constants: see _THRESHOLDS below (read at call time).
 
 
 @dataclass(frozen=True)
@@ -520,26 +519,32 @@ def enforce_lyric_order(
     model_outputs: Mapping[int | str, Mapping[str, object]] | None = None,
     weights: Sequence[float] | None = None,
     silences: Sequence[tuple[float, float]] = (),
+    duration: float | None = None,
 ) -> dict[int, OrderReplacement]:
     """Re-place rows whose time falls before an earlier lyric row.
 
     A row is a violator when it is earlier than the largest time before it.
-    Movable violators (provisional rows that no stage vouched for) are
-    re-placed between the last good time and the next row that is already
-    in order: a model candidate time when one lies near the even spread of
-    the run, else the even spread itself. A non-movable violator is forced
-    to just after its predecessor ("forced") so the output stays monotone;
-    the caller must mark forced rows for review. With ``weights`` (sung
-    letters per row) the spread gives each line a share of the gap in
-    proportion to its text, so a long line is not squeezed into the same
-    time as a short one; without it the spread is even. When the next row
-    in order starts right after a silence (``silences``: start, end), the
-    last re-placed line is sung up to the start of that silence, so the
-    spread ends there.
+    The violators form a run that is laid out again between the last good
+    time (floor) and the next row that is already in order (upper), one row
+    after the other, each strictly after the one before it and with room
+    left for the rows after it, so the merged output is non-decreasing by
+    construction. A movable violator (a provisional row no stage vouched
+    for) takes a model candidate time when one lies within half of its own
+    slot of the spread, else the spread itself. A non-movable violator takes
+    its slot too but is reported as "forced"; the caller must mark forced
+    rows for review. With ``weights`` (sung letters per row) every line gets
+    a share of the gap in proportion to its text; without it the spread is
+    even. When the next row in order starts right after a silence
+    (``silences``: start, end), the last re-placed line is sung up to the
+    start of that silence, so the spread ends there. After the last row
+    there is no upper time: it is extrapolated from the median gap and
+    capped at ``duration`` when given. Non-finite times are an error.
     """
     n = len(times)
     if len(movable) != n:
         raise ValueError("times/movable cardinality mismatch")
+    if not all(_finite(value) for value in times):
+        raise ValueError("enforce_lyric_order needs finite times")
     outputs: dict[int, Mapping[str, object]] = {}
     for raw_index, values in (model_outputs or {}).items():
         try:
@@ -558,31 +563,26 @@ def enforce_lyric_order(
         while end < n and times[end] < floor:
             end += 1
         # [i, end) violate the order; times[end] (if any) is in order.
-        upper = times[end] if end < n else None
         run = list(range(i, end))
-        movable_run = [k for k in run if movable[k]]
-        for k in run:
-            if not movable[k]:
-                # Pinned row behind the floor: nothing may move it.
-                result[k] = OrderReplacement(
-                    k, floor + ORDER_FORCED_GAP_SECONDS, times[k], "forced",
-                    "non-movable row earlier than its predecessor",
-                )
-        if not movable_run:
-            floor += ORDER_FORCED_GAP_SECONDS * len(run)
-            i = end
-            continue
+        count = len(run)
+        upper = times[end] if end < n else None
         if upper is None:
             gaps = [b - a for a, b in zip(times, times[1:]) if b > a]
             step = float(median(gaps)) if gaps else 1.0
-            upper = floor + step * (len(movable_run) + 1)
+            upper = floor + step * (count + 1)
+            if duration is not None and _finite(duration):
+                upper = min(upper, float(duration))
         span = upper - floor
-        count = len(movable_run)
-        if span < ORDER_MIN_GAP_SECONDS * (count + 1):
-            for position, k in enumerate(movable_run, 1):
+        if not any(movable[k] for k in run) or span < ORDER_MIN_GAP_SECONDS * (count + 1):
+            reason = (
+                "non-movable row earlier than its predecessor"
+                if not any(movable[k] for k in run)
+                else "no room between neighbours"
+            )
+            for position, k in enumerate(run, 1):
                 result[k] = OrderReplacement(
                     k, floor + ORDER_FORCED_GAP_SECONDS * position, times[k],
-                    "forced", "no room between neighbours",
+                    "forced", reason,
                 )
             floor += ORDER_FORCED_GAP_SECONDS * count
             i = end
@@ -591,7 +591,7 @@ def enforce_lyric_order(
         shares = None
         if weights is not None and len(weights) == n and i > 0:
             parts = [max(1.0, float(weights[i - 1]))] + [
-                max(1.0, float(weights[k])) for k in movable_run
+                max(1.0, float(weights[k])) for k in run
             ]
             sung_end = upper
             for silence_start, silence_end in silences:
@@ -601,30 +601,68 @@ def enforce_lyric_order(
             scale = (sung_end - floor) / span
             shares = [scale * sum(parts[:p]) / sum(parts) for p in range(1, count + 1)]
         previous = floor
-        for position, k in enumerate(movable_run, 1):
+        previous_expected = floor
+        for position, k in enumerate(run, 1):
             expected = floor + (
                 span * shares[position - 1] if shares is not None else spacing * position
             )
             lo = previous + ORDER_MIN_GAP_SECONDS
             hi = upper - ORDER_MIN_GAP_SECONDS * (count - position + 1)
+            slot = max(expected - previous_expected, ORDER_MIN_GAP_SECONDS)
+            previous_expected = expected
             pool = [
                 float(value)
                 for value in (outputs.get(k) or {}).values()
                 if _finite(value) and lo <= float(value) <= hi
             ]
             best = min(pool, key=lambda v: abs(v - expected), default=None)
-            if best is not None and abs(best - expected) <= spacing / 2:
+            if not movable[k]:
+                seconds, method = expected, "forced"
+            elif best is not None and abs(best - expected) <= slot / 2:
                 seconds, method = best, "model-candidate"
             else:
                 seconds, method = expected, "interpolated"
+            seconds = min(max(seconds, lo), hi)
             result[k] = OrderReplacement(
                 k, seconds, times[k], method,
-                "earlier than its lyric predecessor",
+                "earlier than its lyric predecessor"
+                if movable[k]
+                else "non-movable row earlier than its predecessor",
             )
             previous = seconds
         floor = previous
         i = end
     return result
+
+
+def questioned_overrides(
+    times: Sequence[float],
+    overridden: Iterable[int],
+    replacements: Mapping[int, OrderReplacement],
+) -> list[int]:
+    """Consensus-override rows whose time is the outlier, not their successors.
+
+    An override that sits after (in time) a run of rows that were in order
+    pushes that run. Pushing up to ``ORDER_MAX_PUSHED_ROWS`` rows by less than
+    ``ORDER_MAX_PUSH_SECONDS`` is the intended repair; more rows or a larger
+    move means the override itself is the odd one out, and the caller reverts
+    it (flagged) instead of moving many correct rows.
+    """
+    questioned: list[int] = []
+    for k in sorted(set(overridden)):
+        if not 0 <= k < len(times) or k in replacements:
+            continue
+        pushed = []
+        j = k + 1
+        while j in replacements and times[j] < times[k]:
+            pushed.append(j)
+            j += 1
+        if not pushed:
+            continue
+        shift = max(abs(replacements[j].seconds - times[j]) for j in pushed)
+        if len(pushed) > ORDER_MAX_PUSHED_ROWS or shift > ORDER_MAX_PUSH_SECONDS:
+            questioned.append(k)
+    return questioned
 
 
 def consensus_report(
@@ -653,30 +691,117 @@ def consensus_report(
 # audio, and reads every line from one alignment. A coherent span cloud may
 # replace a CTC time that is a large outlier versus it; rows it does not
 # explain keep their time.
-SPAN_PROTOCOL_REVISION = "multimodel-span-v2"
-SPAN_TAU_SECONDS = 0.60
-SPAN_MIN_FAMILIES = 2
-SPAN_MIN_MODELS = 3
-SPAN_COLLAPSE_SECONDS = 0.30
-SPAN_COLLISION_SECONDS = 0.30
-SPAN_MIN_SECONDS_PER_CHAR = 0.08
-SPAN_MIN_SHIFT_SECONDS = 0.60
-SPAN_TAIL_SECONDS = 4.0
-SPAN_ORDER_GAP_SECONDS = 0.05
-SUSPECT_OUTLIER_SECONDS = 2.0
-SUSPECT_MIN_MODELS = 4
-COMPRESSED_GAP_SECONDS = 1.2
-COMPRESSED_MIN_RUN = 3
-ONSET_HOP_SECONDS = 0.05
-ONSET_GAP_DB = -40.0
-ONSET_GAP_SECONDS = 0.8
-ONSET_DIP_DB = -35.0
-ONSET_DIP_SECONDS = 0.2
-ONSET_MODEL_HINT_SECONDS = 2.5
-ONSET_STEP_DB = 12.0
-ONSET_STEP_WINDOW_SECONDS = 1.0
-CTC_RIVAL_LEAD = 2
-ACTIVE_END_MARGIN_SECONDS = 1.0
+SPAN_PROTOCOL_REVISION = "multimodel-span-v3"
+
+# Every threshold of the span-rescue and order stages lives in this one dict;
+# the module constants below are read from it, and each stage records it in
+# its report block (span_thresholds()). Levels are dB relative to the stem's
+# own active level (its 90th percentile), so a quiet and a loud mix behave alike.
+_THRESHOLDS: dict[str, float] = {
+    # Model times within this many seconds of each other count as one cluster:
+    # a sung syllable plus aligner jitter (~0.2-0.3 s), with margin for a long vowel.
+    "span_tau_seconds": 0.60,
+    # A cluster needs this many model families (and models): one family can repeat one mistake.
+    "span_min_families": 2,
+    "span_min_models": 3,
+    # Two lines whose cloud times are closer than this collapsed onto one token
+    # (a sung syllable cannot be shorter than about 0.3 s).
+    "span_collapse_seconds": 0.30,
+    "span_collision_seconds": 0.30,
+    # Fastest plausible sung pace: a line needs at least this many seconds per letter.
+    "span_min_seconds_per_char": 0.08,
+    # Moves smaller than this are inside normal aligner noise: leave the row alone.
+    "span_min_shift_seconds": 0.60,
+    # Audio kept after the trusted row that closes a window.
+    "span_tail_seconds": 4.0,
+    "span_order_gap_seconds": 0.05,
+    # A row is a suspect when the model median is this far from its written time.
+    "suspect_outlier_seconds": 2.0,
+    "suspect_min_models": 4,
+    # A run of this many provisional rows with gaps under this is compressed:
+    # sung lines are rarely closer than ~1.2 s, a run of them means rows piled up.
+    "compressed_gap_seconds": 1.2,
+    "compressed_min_run": 3,
+    # Envelope hop; fine enough for a breath (0.2 s), coarse enough to stay cheap.
+    "onset_hop_seconds": 0.05,
+    # Silence between phrases: this far under the active level for this long.
+    "onset_gap_db_below_active": 26.8,
+    "onset_gap_seconds": 0.8,
+    # A breath: a shallower, shorter break; only some are line starts, so it carries fewer votes.
+    "onset_dip_db_below_active": 21.8,
+    "onset_dip_seconds": 0.2,
+    "onset_model_hint_seconds": 2.5,
+    # A loud block starting or ending: the level moves this much between the second before and after.
+    "onset_step_db": 12.0,
+    "onset_step_window_seconds": 1.0,
+    # A CTC time with this many more votes than the cloud's cluster blocks a replacement.
+    "ctc_rival_lead": 2,
+    "active_end_margin_seconds": 1.0,
+    # Reference level: percentile of the envelope that stands for "singing".
+    "active_level_percentile": 90.0,
+    # Below this level the stem is effectively silent (nothing to find onsets in).
+    "min_active_level_db": -60.0,
+    # Order stage: spread gaps and the override question (see questioned_overrides).
+    "order_min_gap_seconds": 0.05,
+    "order_forced_gap_seconds": 0.01,
+    "order_max_pushed_rows": 2,
+    "order_max_push_seconds": 15.0,
+}
+
+
+def span_thresholds() -> dict[str, float]:
+    """A copy of the thresholds in force, for the report."""
+    return dict(_THRESHOLDS)
+
+
+SPAN_TAU_SECONDS = _THRESHOLDS["span_tau_seconds"]
+SPAN_MIN_FAMILIES = int(_THRESHOLDS["span_min_families"])
+SPAN_MIN_MODELS = int(_THRESHOLDS["span_min_models"])
+SPAN_COLLAPSE_SECONDS = _THRESHOLDS["span_collapse_seconds"]
+SPAN_COLLISION_SECONDS = _THRESHOLDS["span_collision_seconds"]
+SPAN_MIN_SECONDS_PER_CHAR = _THRESHOLDS["span_min_seconds_per_char"]
+SPAN_MIN_SHIFT_SECONDS = _THRESHOLDS["span_min_shift_seconds"]
+SPAN_TAIL_SECONDS = _THRESHOLDS["span_tail_seconds"]
+SPAN_ORDER_GAP_SECONDS = _THRESHOLDS["span_order_gap_seconds"]
+SUSPECT_OUTLIER_SECONDS = _THRESHOLDS["suspect_outlier_seconds"]
+SUSPECT_MIN_MODELS = int(_THRESHOLDS["suspect_min_models"])
+COMPRESSED_GAP_SECONDS = _THRESHOLDS["compressed_gap_seconds"]
+COMPRESSED_MIN_RUN = int(_THRESHOLDS["compressed_min_run"])
+ONSET_HOP_SECONDS = _THRESHOLDS["onset_hop_seconds"]
+ONSET_GAP_DB_BELOW_ACTIVE = _THRESHOLDS["onset_gap_db_below_active"]
+ONSET_GAP_SECONDS = _THRESHOLDS["onset_gap_seconds"]
+ONSET_DIP_DB_BELOW_ACTIVE = _THRESHOLDS["onset_dip_db_below_active"]
+ONSET_DIP_SECONDS = _THRESHOLDS["onset_dip_seconds"]
+ONSET_MODEL_HINT_SECONDS = _THRESHOLDS["onset_model_hint_seconds"]
+ONSET_STEP_DB = _THRESHOLDS["onset_step_db"]
+ONSET_STEP_WINDOW_SECONDS = _THRESHOLDS["onset_step_window_seconds"]
+CTC_RIVAL_LEAD = int(_THRESHOLDS["ctc_rival_lead"])
+ACTIVE_END_MARGIN_SECONDS = _THRESHOLDS["active_end_margin_seconds"]
+ACTIVE_LEVEL_PERCENTILE = _THRESHOLDS["active_level_percentile"]
+MIN_ACTIVE_LEVEL_DB = _THRESHOLDS["min_active_level_db"]
+ORDER_MIN_GAP_SECONDS = _THRESHOLDS["order_min_gap_seconds"]
+ORDER_FORCED_GAP_SECONDS = _THRESHOLDS["order_forced_gap_seconds"]
+ORDER_MAX_PUSHED_ROWS = int(_THRESHOLDS["order_max_pushed_rows"])
+ORDER_MAX_PUSH_SECONDS = _THRESHOLDS["order_max_push_seconds"]
+
+
+def active_level_db(envelope_db: Sequence[float]) -> float | None:
+    """The stem's own singing level: a high percentile of its RMS envelope."""
+    values = sorted(float(v) for v in envelope_db)
+    if not values:
+        return None
+    rank = ACTIVE_LEVEL_PERCENTILE / 100.0 * (len(values) - 1)
+    low = int(math.floor(rank))
+    high = min(low + 1, len(values) - 1)
+    return values[low] + (values[high] - values[low]) * (rank - low)
+
+
+def _gap_dip_levels(envelope_db: Sequence[float]) -> tuple[float, float]:
+    """Absolute (gap, dip) dB thresholds for this envelope."""
+    level = active_level_db(envelope_db)
+    if level is None or level < MIN_ACTIVE_LEVEL_DB:
+        return -math.inf, -math.inf  # silent stem: no frame is below the thresholds
+    return level - ONSET_GAP_DB_BELOW_ACTIVE, level - ONSET_DIP_DB_BELOW_ACTIVE
 
 
 def suspect_rows(
@@ -746,7 +871,7 @@ def build_span_windows(
     (``active_end``) plus ``ACTIVE_END_MARGIN_SECONDS`` when that comes
     sooner (no window reaches into the silence after the stem ends, where
     the last lines can stretch). A longer window was measured and is worse:
-    CHOIR2C, Choir lines 40-44.
+    the closing lines of a bench song were lost.
     """
     n = len(written_times)
     if len(statuses) != n or len(texts) != n:
@@ -807,27 +932,29 @@ def vocal_onsets(
 ) -> tuple[tuple[float, str], ...]:
     """Vocal re-entries in a stem RMS envelope (dB per ``hop`` seconds).
 
-    "gap": the envelope stayed under ``ONSET_GAP_DB`` for at least
-    ``ONSET_GAP_SECONDS`` and then rose (a phrase boundary; on the Choir stem
-    13 of 16 model times that sit within 0.6 s of such an onset are within
-    0.5 s of the human time). "dip": a shorter break (``ONSET_DIP_DB`` for
-    ``ONSET_DIP_SECONDS``, a breath; only about half of these are line starts,
-    so it carries fewer votes). Returns ``(time, tier)`` sorted by time.
+    "gap": the envelope stayed ``ONSET_GAP_DB_BELOW_ACTIVE`` under the stem's
+    active level for at least ``ONSET_GAP_SECONDS`` and then rose (a phrase
+    boundary; measured on a bench stem, most model times within 0.6 s of such
+    an onset were within 0.5 s of the human time). "dip": a shorter, shallower
+    break (``ONSET_DIP_DB_BELOW_ACTIVE`` for ``ONSET_DIP_SECONDS``, a breath;
+    only about half of these are line starts, so it carries fewer votes).
+    Returns ``(time, tier)`` sorted by time.
     """
     found: list[tuple[float, str]] = []
     n = len(envelope_db)
+    gap_db, dip_db = _gap_dip_levels(envelope_db)
     i = 0
     while i < n:
-        if float(envelope_db[i]) >= ONSET_DIP_DB:
+        if float(envelope_db[i]) >= dip_db:
             i += 1
             continue
         j = i
-        while j < n and float(envelope_db[j]) < ONSET_DIP_DB:
+        while j < n and float(envelope_db[j]) < dip_db:
             j += 1
         if j < n:
             longest = run = 0
             for k in range(i, j):
-                if float(envelope_db[k]) < ONSET_GAP_DB:
+                if float(envelope_db[k]) < gap_db:
                     run += 1
                     longest = max(longest, run)
                 else:
@@ -867,13 +994,14 @@ def vocal_silences(
     """``(start, end)`` of every silence of at least ``ONSET_GAP_SECONDS`` followed by sound."""
     found: list[tuple[float, float]] = []
     n = len(envelope_db)
+    gap_db, _ = _gap_dip_levels(envelope_db)
     i = 0
     while i < n:
-        if float(envelope_db[i]) >= ONSET_GAP_DB:
+        if float(envelope_db[i]) >= gap_db:
             i += 1
             continue
         j = i
-        while j < n and float(envelope_db[j]) < ONSET_GAP_DB:
+        while j < n and float(envelope_db[j]) < gap_db:
             j += 1
         if j < n and (j - i) * hop >= ONSET_GAP_SECONDS - 1e-9:
             found.append((round(i * hop, 3), round(j * hop, 3)))
@@ -886,8 +1014,11 @@ def vocal_active_end(
     hop: float = ONSET_HOP_SECONDS,
 ) -> float | None:
     """End of the last frame above the gap threshold (the stem's final silence starts here)."""
+    gap_db, _ = _gap_dip_levels(envelope_db)
+    if gap_db == -math.inf:
+        return None
     for index in range(len(envelope_db) - 1, -1, -1):
-        if float(envelope_db[index]) >= ONSET_GAP_DB:
+        if float(envelope_db[index]) >= gap_db:
             return round((index + 1) * hop, 3)
     return None
 

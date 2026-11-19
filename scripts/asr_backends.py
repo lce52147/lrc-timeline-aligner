@@ -10,6 +10,7 @@ import math
 import os
 import subprocess
 import tempfile
+import time
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -19,7 +20,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, model_disagreement_review, model_identity, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, enforce_lyric_order, OrderReplacement, questioned_overrides, model_disagreement_review, model_identity, span_thresholds, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -299,14 +300,33 @@ def _apply_multimodel_consensus_runtime(
     )
 
 
-def _stem_envelope_db(stem: Path) -> list[float]:
-    """20*log10 RMS of the vocal stem per 50 ms hop; empty when it cannot be read."""
+_ENVELOPE_CACHE: dict[tuple[str, int, int], list[float]] = {}
+
+
+SPAN_HELPER_TIMEOUT_SECONDS = 600.0  # one helper pass loads every model once; a hang must not hold a song longer
+
+
+def _stem_envelope_db(stem: Path, diagnostic: dict[str, object] | None = None) -> list[float]:
+    """20*log10 RMS of the vocal stem per 50 ms hop; empty when it cannot be read.
+
+    One decode per stem and process: the span stage and the order stage read
+    the same envelope. A failed read is recorded in ``diagnostic["envelope_error"]``.
+    """
     import numpy as np
     from audio_features import decode_audio
     from multimodel_consensus import ONSET_HOP_SECONDS
     try:
+        stat = stem.stat()
+        key = (str(stem), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None and key in _ENVELOPE_CACHE:
+        return _ENVELOPE_CACHE[key]
+    try:
         audio = decode_audio(stem)
-    except (LrcError, OSError):
+    except Exception as exc:  # optional stage: never abort the song
+        if diagnostic is not None:
+            diagnostic["envelope_error"] = f"{type(exc).__name__}: {exc}"
         return []
     hop = max(1, int(round(ONSET_HOP_SECONDS * SAMPLE_RATE)))
     frames = audio.size // hop
@@ -314,7 +334,18 @@ def _stem_envelope_db(stem: Path) -> list[float]:
         return []
     shaped = audio[: frames * hop].reshape(frames, hop).astype(np.float64)
     rms = np.sqrt(np.mean(shaped * shaped, axis=1))
-    return [float(v) for v in 20.0 * np.log10(rms + 1e-6)]
+    envelope = [float(v) for v in 20.0 * np.log10(rms + 1e-6)]
+    if key is not None:
+        _ENVELOPE_CACHE.clear()
+        _ENVELOPE_CACHE[key] = envelope
+    return envelope
+
+
+def _report_stem(report: dict[str, object]) -> Path | None:
+    stem_value = report.get("ctc_audio_path")
+    if isinstance(stem_value, str) and Path(stem_value).is_file():
+        return Path(stem_value).resolve()
+    return None
 
 
 def _apply_span_rescue_runtime(
@@ -345,11 +376,14 @@ def _apply_span_rescue_runtime(
     if str(getattr(args, "span_rescue", "on")) == "off":
         diagnostic["reason"] = "disabled"
         return state
-    stem_value = report.get("ctc_audio_path")
-    if not isinstance(stem_value, str) or not Path(stem_value).is_file():
+    started = time.monotonic()
+    timings: dict[str, float] = {}
+    diagnostic["timings_s"] = timings
+    diagnostic["thresholds"] = span_thresholds()
+    stem = _report_stem(report)
+    if stem is None:
         diagnostic["reason"] = "vocal-stem-path-unavailable"
         return state
-    stem = Path(stem_value).resolve()
     stem_sha = report.get("vocal_stem_sha256")
     if not isinstance(stem_sha, str) or not stem_sha:
         stem_sha = _path_sha256(stem)
@@ -372,14 +406,21 @@ def _apply_span_rescue_runtime(
                 continue
     suspects = suspect_rows(written_times, statuses, model_outputs)
     diagnostic["suspects"] = {str(index): why for index, why in sorted(suspects.items())}
+    if not suspects:
+        diagnostic["reason"] = "no-suspect-rows"
+        return state
     texts = tuple(entry_sung_text(entry) for entry in entries)
-    envelope = _stem_envelope_db(stem)
+    mark = time.monotonic()
+    envelope = _stem_envelope_db(stem, diagnostic)
+    timings["envelope"] = round(time.monotonic() - mark, 3)
     onsets = vocal_onsets(envelope) if envelope else ()
+    duration = report.get("audio_duration_seconds")
     windows = build_span_windows(
         written_times, statuses, texts, suspects,
+        duration=float(duration) if isinstance(duration, (int, float)) else None,
         active_end=vocal_active_end(envelope) if envelope else None,
     )
-    diagnostic["onsets"] = [[time, tier] for time, tier in onsets]
+    diagnostic["onsets"] = [[time_, tier] for time_, tier in onsets]
     diagnostic["silences"] = [list(item) for item in vocal_silences(envelope)] if envelope else []
     if not windows:
         diagnostic["reason"] = "no-suspect-rows"
@@ -422,6 +463,7 @@ def _apply_span_rescue_runtime(
         {key: value for key, value in window.items() if key != "texts"}
         for window in windows
     ]
+    mark = time.monotonic()
     try:
         payload = _model_cache_read("multimodel-consensus", cache_key, cache_identity, args)
         if payload is not None:
@@ -436,7 +478,7 @@ def _apply_span_rescue_runtime(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=max(900.0, float(getattr(args, "crossline_retry_timeout", 180.0))),
+                timeout=SPAN_HELPER_TIMEOUT_SECONDS,
                 check=False,
             )
             if proc.returncode != 0:
@@ -452,6 +494,7 @@ def _apply_span_rescue_runtime(
         diagnostic["status"] = "error"
         diagnostic["error"] = f"{type(exc).__name__}: {exc}"
         return state
+    timings["helper"] = round(time.monotonic() - mark, 3)
     span_outputs = payload.get("windows") if isinstance(payload, dict) else None
     if not isinstance(span_outputs, dict):
         diagnostic["status"] = "error"
@@ -463,6 +506,7 @@ def _apply_span_rescue_runtime(
         written_times, statuses, windows, span_outputs, suspects, onsets=onsets
     )
     diagnostic["status"] = "replaced" if replacements else "no-replacement"
+    timings["total"] = round(time.monotonic() - started, 3)
     diagnostic["entries"] = [index + 1 for index in sorted(replacements)]
     diagnostic["rows"] = [
         {
@@ -539,6 +583,7 @@ def _enforce_timing_order(
     state: FinalTimingState,
     report: dict[str, object],
     entries: list[LyricEntry] | None = None,
+    args: argparse.Namespace | None = None,
 ) -> FinalTimingState:
     """Final invariant: written times never decrease in lyric order.
 
@@ -547,6 +592,11 @@ def _enforce_timing_order(
     Every touched row is recorded in report["order_enforcement"] and flagged
     F3-order-replaced by the final self-check.
     """
+    if str(getattr(args, "order_enforcement", "on")) == "off":
+        report["order_enforcement"] = {
+            "schema": 1, "status": "skipped", "reason": "disabled", "entries": [], "rows": [],
+        }
+        return state
     times = [decision.written_time.seconds for decision in state.decisions]
     movable = [
         decision.status == "provisional_unresolved"
@@ -559,16 +609,42 @@ def _enforce_timing_order(
         weights = [
             sum(1 for ch in entry_sung_text(entry) if ch.isalnum()) for entry in entries
         ]
-    span = report.get("span_rescue")
-    silences = (
-        [tuple(item) for item in span.get("silences", [])] if isinstance(span, dict) else []
-    )
-    replacements = enforce_lyric_order(
-        times, movable, outputs if isinstance(outputs, dict) else None, weights, silences
-    )
+    duration = report.get("audio_duration_seconds")
+    duration = float(duration) if isinstance(duration, (int, float)) else None
+    model_outputs = outputs if isinstance(outputs, dict) else None
+    silences: list[tuple[float, float]] = []
+    replacements: dict[int, OrderReplacement] = {}
+    reverted: dict[int, OrderReplacement] = {}
+    if any(b < a for a, b in zip(times, times[1:])):
+        # Silences come from the stem itself, whatever the span-rescue switch says.
+        stem = _report_stem(report)
+        if stem is not None:
+            silences = [tuple(item) for item in vocal_silences(_stem_envelope_db(stem))]
+        overridden = {
+            int(item.get("entry_index"))
+            for item in ((consensus or {}).get("overrides") or [] if isinstance(consensus, dict) else [])
+            if isinstance(item, dict) and isinstance(item.get("entry_index"), int)
+        }
+        replacements = enforce_lyric_order(times, movable, model_outputs, weights, silences, duration)
+        for index in questioned_overrides(times, overridden, replacements):
+            before = state.decisions[index].replaced_candidate
+            if before is None:
+                continue
+            old_seconds = before.written_time.seconds
+            reverted[index] = OrderReplacement(
+                index, old_seconds, times[index], "override-reverted",
+                "consensus override would push later in-order rows",
+            )
+            times[index] = old_seconds
+        if reverted:
+            replacements = enforce_lyric_order(times, movable, model_outputs, weights, silences, duration)
+            for index, item in reverted.items():
+                replacements.setdefault(index, item)
     report["order_enforcement"] = {
         "schema": 1,
         "status": "replaced" if replacements else "ordered",
+        "thresholds": span_thresholds(),
+        "reverted_overrides": [index + 1 for index in sorted(reverted)],
         "entries": [index + 1 for index in sorted(replacements)],
         "rows": [
             {
