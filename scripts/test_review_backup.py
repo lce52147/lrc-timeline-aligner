@@ -522,6 +522,37 @@ class BackupTests(unittest.TestCase):
         self.assertEqual((self.dest / "20261101" / "reports" / "alpha.lrc").read_bytes(), before)
         self.assertIn("verify:", (self.dest / "review_backup.log").read_text(encoding="utf-8"))
 
+    def test_a_byte_flipped_in_the_newest_snapshot_never_blocks_the_next_one(self) -> None:
+        self.run_backup("20261101")
+        rotted = self.dest / "20261101" / "reports" / "alpha.review-edits.json"
+        good = self.files["alpha.review-edits.json"].read_bytes()
+        rotted.write_bytes(b"[]")  # same size as b"{}", other bytes
+        self.assertEqual(len(good), 2)
+        code, stats = self.run_backup("20261102")
+        self.assertEqual(code, 0, stats["errors"])
+        new = self.dest / "20261102" / "reports" / "alpha.review-edits.json"
+        self.assertEqual(new.read_bytes(), good)
+        self.assertFalse(os.path.samefile(new, rotted))
+        self.assertEqual(rotted.read_bytes(), b"[]", "the older snapshot's damaged file is left alone")
+        self.assertTrue(any("alpha.review-edits.json" in text and "damaged" in text for text in stats["warnings"]), stats["warnings"])
+        self.assertTrue(any("damaged" in text for text in self.manifest("20261102")["warnings"]))  # the CLI copies manifest warnings to review_backup.log
+        entry = next(item for item in self.manifest("20261102")["files"] if item["path"].endswith("alpha.review-edits.json"))
+        self.assertEqual((entry["status"], entry["sha256"]), ("copied", sha(good)))
+        code, stats = self.run_backup("20261103")  # now links from the new good copy
+        self.assertEqual(code, 0, stats["errors"])
+        self.assertEqual(stats["copied"], 0)
+        self.assertEqual(stats["warnings"], [])
+        self.assertTrue(os.path.samefile(self.dest / "20261103" / "reports" / "alpha.review-edits.json", new))
+
+    def test_a_damaged_old_copy_of_a_vanished_file_is_dropped_with_a_warning_not_a_failed_run(self) -> None:
+        self.run_backup("20261101")
+        (self.dest / "20261101" / "reports" / "alpha.lrc.orig-1234abcd.bak").write_bytes(b"xxx")
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        code, stats = self.run_backup("20261102")
+        self.assertEqual(code, 0, stats["errors"])
+        self.assertTrue(any("damaged" in text for text in stats["warnings"]), stats["warnings"])
+        self.assertFalse((self.dest / "20261102" / "reports" / "alpha.lrc.orig-1234abcd.bak").exists())
+
     def test_the_newest_snapshot_is_the_one_made_last_not_the_one_sorting_last(self) -> None:
         early, late = "2026-11-29T08:00:00", "2026-11-29T12:00:00"
         self.run_backup("20261129")

@@ -221,18 +221,37 @@ def _put(source_bytes, target, link_from):
     return "copied"
 
 
-def _old_copy(old, previous_dir, relative):
-    """The previous snapshot's copy of ``relative`` when its manifest entry says one exists, else None."""
+def _sha_of(path):
+    """sha256 of the file at ``path`` as it is now, or None when it cannot be read."""
+    try:
+        with open(_lp(path), "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _intact(old_path, old, warnings):
+    """True when the older snapshot's file still has the sha256 its manifest says. A damaged one is left where it is (it belongs to that snapshot) and named in ``warnings``."""
+    if not old.get("sha256") or _sha_of(old_path) == old["sha256"]:
+        return True
+    warnings.append(f"{old_path}: the older snapshot's copy no longer matches its manifest (damaged); it was left untouched and not carried into the new snapshot")
+    return False
+
+
+def _old_copy(old, previous_dir, relative, warnings=None):
+    """The previous snapshot's copy of ``relative`` when its manifest entry says one exists (and, with ``warnings``, still matches it), else None."""
     if previous_dir is None or not old or old.get("status") not in COPY_STATUSES:
         return None
     old_path = previous_dir / relative
-    return old_path if pathlib.Path(_lp(old_path)).is_file() else None
+    if not pathlib.Path(_lp(old_path)).is_file():
+        return None
+    return old_path if warnings is None or _intact(old_path, old, warnings) else None
 
 
-def _keep_previous(temp, relative, source, old, previous_dir, error):
+def _keep_previous(temp, relative, source, old, previous_dir, error, warnings=None):
     """Manifest entry for a source that could not be read or written: carry the previous snapshot's copy forward or record that none exists."""
     entry = {"path": str(relative), "source": source, "error": error}
-    old_path = _old_copy(old, previous_dir, relative)
+    old_path = _old_copy(old, previous_dir, relative, warnings)
     if old_path is not None:
         try:
             _carry(old_path, temp / relative)
@@ -358,7 +377,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                 data = _read(source)
             except (OSError, BackupError) as exc:
                 stats["errors"].append(f"cannot read {source}: {exc}")
-                entry = _keep_previous(temp, relative, source, previous_files.get(_key(relative)), previous_dir, str(exc))
+                entry = _keep_previous(temp, relative, source, previous_files.get(_key(relative)), previous_dir, str(exc), stats["warnings"])
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
@@ -366,6 +385,8 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             old = previous_files.get(_key(relative))
             old_path = previous_dir / relative if previous_dir is not None else None
             same = bool(old and old.get("sha256") == sha and old.get("size") == len(data) and old_path is not None and pathlib.Path(_lp(old_path)).is_file() and os.stat(_lp(old_path)).st_size == len(data))
+            if same and not _intact(old_path, old, stats["warnings"]):  # a file damaged in place (same size) is never linked: this snapshot gets a fresh copy of the source
+                same = False
             try:
                 outcome = _put(data, temp / relative, old_path if same else None)
             except OSError as exc:  # one file that cannot be written must not stop the others
@@ -375,7 +396,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                         os.unlink(_lp(temp / relative))
                     except OSError:
                         pass
-                entry = _keep_previous(temp, relative, source, old, previous_dir, f"write failed: {exc}")
+                entry = _keep_previous(temp, relative, source, old, previous_dir, f"write failed: {exc}", stats["warnings"])
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
@@ -397,7 +418,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                 continue
             relative = pathlib.PurePosixPath(path)
             if report_unreadable:  # the report that names it could not be read: not a deletion, an error
-                entry = _keep_previous(temp, relative, old.get("source", ""), old, previous_dir, "not collected: a report could not be read")
+                entry = _keep_previous(temp, relative, old.get("source", ""), old, previous_dir, "not collected: a report could not be read", stats["warnings"])
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
@@ -405,7 +426,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             if since < expiry:
                 stats["warnings"].append(f"{path}: gone since {since}, no longer kept (older than {keep_days} days)")
                 continue
-            old_path = _old_copy(old, previous_dir, relative)
+            old_path = _old_copy(old, previous_dir, relative, stats["warnings"])
             try:
                 if old_path is None:
                     raise OSError("no previous copy")
