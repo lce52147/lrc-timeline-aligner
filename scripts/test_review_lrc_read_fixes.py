@@ -493,7 +493,7 @@ class SongIdentityTests(_PageFixture):
         html = (SCRIPTS / "review_page" / "index.html").read_text(encoding="utf-8")
         for endpoint in ("decision", "romaji", "export", "convert", "save"):
             self.assertIn("/" + endpoint, html)
-        self.assertEqual(html.count("song_id:draftId("), 6, "decision, save, export check, romaji, convert, export")
+        self.assertEqual(html.count("song_id:draftId("), 7, "decision, save, export check, romaji, convert, export, flag-resolve")
         self.assertIn("response.status === 409 && data.song_changed", html)
         self.assertIn("load().catch", html)
 
