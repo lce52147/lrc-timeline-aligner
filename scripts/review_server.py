@@ -3075,8 +3075,38 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
     def _forbidden(self):
         self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
 
+    def _discard_body(self):
+        """A POST refused before its body was read: take up to the declared length (bounded) off the socket first, so closing or reusing the
+        connection does not reset a client that is still sending (Windows turns unread input into a reset that swallows the response)."""
+        if getattr(self, "_body_read", True) or self.command != "POST":
+            return
+        self._body_read = True
+        self.close_connection = True  # whatever was not taken (a body over the bound, a short sender) must not be parsed as the next request
+        try:
+            left = min(max(int(self.headers.get("Content-Length", "0")), 0), _MAX_BODY)
+        except ValueError:
+            return
+        previous = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(2)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.connection.settimeout(previous)
+            except OSError:
+                pass
+
     def _send(self, status, data=b"", content_type="application/octet-stream", extra=None, head=False):
+        self._discard_body()
         self.send_response(status)
+        if self.close_connection and self.command == "POST":
+            self.send_header("Connection", "close")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -3130,6 +3160,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._counted = False
+        self._body_read = False
         try:
             super().handle_one_request()
         finally:
@@ -3292,17 +3323,21 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                 self._json(403, {"error": "lrc-undecodable", "code": "lrc_undecodable", "index": index})
                 return
             sha = _sha256_bytes(raw)
-            etag = {"ETag": f'"{sha}"'}
+            song_id = str(song["report"])
+            # The validator covers what the 200 body says besides the text: a re-sort changes the index and the song identity, and a client
+            # that kept the old validator must get the new body, not a 304 that leaves it with a stale index.
+            tag = f"{sha}-{index}-{hashlib.sha256(song_id.encode('utf-8', 'surrogatepass')).hexdigest()[:12]}"
+            etag = {"ETag": f'"{tag}"'}
             wanted = self.headers.get("If-None-Match", "").strip()
             if wanted.startswith("W/"):
                 wanted = wanted[2:]
-            if wanted.strip('"') == sha:
+            if wanted.strip('"') == tag:
                 self._send(304, b"", "application/json; charset=utf-8", etag)
                 return
             song = store.song(index)
             entries = [{"entry": row["entry"], "line_key": row.get("line_key"), "cs": row.get("current_cs"), "lines": list(row.get("lyrics") or [])} for row in song.get("rows", [])]
             text = _strip_marks(raw)[0].decode("utf-8", "replace").lstrip("\ufeff")
-            payload = {"index": index, "song_id": str(song["report"]), "song": song["song"], "lrc_sha256": sha, "lrc_text": text, "entries": entries,
+            payload = {"index": index, "song_id": song_id, "song": song["song"], "lrc_sha256": sha, "lrc_text": text, "entries": entries,
                        "has_flags": bool((song.get("flags") or {}).get("active"))}
         self._send(200, _json_bytes(payload), "application/json; charset=utf-8", etag)
 
@@ -3339,6 +3374,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         if length < 0 or length > _MAX_BODY:
             self._send(413, b"request too large\n", "text/plain; charset=utf-8")
             return
+        self._body_read = True
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeError, ValueError, RecursionError):

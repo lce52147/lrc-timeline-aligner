@@ -372,6 +372,33 @@ class AccessMatrixTests(RemoteServerBase):
         status, _h, data = self.as_remote("GET", "/api/jobs")
         self.assertEqual((status, json.loads(data)), (200, {"import_enabled": False, "jobs": []}))
 
+    def test_a_refused_post_drains_its_body_and_closes_the_connection(self) -> None:
+        big = b'{"pad": "' + b"x" * 200000 + b'"}'
+        cases = (("/api/admin/shutdown", REMOTE, self.server.remote_token, PROXY), ("/api/pick", REMOTE, self.server.remote_token, PROXY),
+                 ("/api/song/0/save", "evil.example", self.server.remote_token, {}), ("/api/song/0/save", REMOTE, "wrong-token", PROXY),
+                 ("/api/song/0/save", self.local, "wrong-token", {}))
+        for round_ in range(12):
+            for path, host, token, extra in cases:
+                with self.subTest(path=path, host=host, round=round_):
+                    connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                    connection.request("POST", path, body=big, headers={"Host": host, "X-Review-Token": token, "Origin": REMOTE_ORIGIN, "Content-Type": "application/json", **extra})
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 403)
+                    self.assertEqual((response.getheader("Connection") or "").lower(), "close")
+                    connection.close()
+
+    def test_a_local_post_the_handler_never_reads_is_drained_too(self) -> None:
+        self.server.hot = mock.MagicMock()
+        self.addCleanup(setattr, self.server, "hot", None)
+        for _ in range(12):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+            connection.request("POST", "/api/admin/shutdown", body=b"x" * 100000, headers={"Host": self.local, "X-Review-Token": "wrong", "Content-Type": "application/json"})
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual(response.status, 403)
+            connection.close()
+
     def test_local_admin_still_works_with_the_local_header_set(self) -> None:
         self.server.hot = mock.MagicMock()
         self.server.hot.info.return_value = {"x": 1}
@@ -486,7 +513,7 @@ class LookupTests(RemoteServerBase):
         payload = json.loads(data)
         detail = self.detail()
         self.assertEqual((payload["index"], payload["song"], payload["lrc_sha256"]), (0, "Song One", detail["base_sha256"]))
-        self.assertEqual(headers["ETag"], f'"{detail["base_sha256"]}"')
+        self.assertRegex(headers["ETag"], r'^"%s-0-[0-9a-f]{12}"$' % detail["base_sha256"])
         self.assertIn("[00:01.00]one", payload["lrc_text"])
         self.assertFalse(payload["lrc_text"].startswith("\ufeff"))
         self.assertEqual([item["entry"] for item in payload["entries"]], [1, 2, 3, 4])
@@ -495,16 +522,44 @@ class LookupTests(RemoteServerBase):
         self.assertEqual(json.loads(self.lookup("file=Song One.flac", remote=False)[2])["lrc_sha256"], payload["lrc_sha256"])
 
     def test_if_none_match_gives_304_until_the_lrc_changes(self) -> None:
-        sha = json.loads(self.lookup("file=Song One.flac")[2])["lrc_sha256"]
-        for value in (sha, f'"{sha}"', f'W/"{sha}"'):
+        _s, first, body = self.lookup("file=Song One.flac")
+        sha, tag = json.loads(body)["lrc_sha256"], first["ETag"].strip('"')
+        for value in (tag, f'"{tag}"', f'W/"{tag}"'):
             with self.subTest(value=value):
                 status, headers, data = self.lookup("file=Song One.flac", **{"If-None-Match": value})
                 self.assertEqual((status, data), (304, b""))
-                self.assertEqual(headers["ETag"], f'"{sha}"')
+                self.assertEqual(headers["ETag"], f'"{tag}"')
+        self.assertEqual(self.lookup("file=Song One.flac", **{"If-None-Match": f'"{sha}"'})[0], 200, "the bare LRC sha is not the validator any more")
         self.output.write_bytes(self.original.replace(b"one", b"uno"))
-        status, _h, data = self.lookup("file=Song One.flac", **{"If-None-Match": sha})
+        status, _h, data = self.lookup("file=Song One.flac", **{"If-None-Match": tag})
         self.assertEqual(status, 200)
         self.assertNotEqual(json.loads(data)["lrc_sha256"], sha)
+
+    def test_a_caching_client_gets_the_new_index_after_a_resort(self) -> None:
+        status, headers, data = self.lookup("file=Song One.flac")
+        first = json.loads(data)
+        etag = headers["ETag"]
+        body = {**self.flag_body("flag-etag-0001"), "song_id": first["song_id"], "lrc_sha256": first["lrc_sha256"]}
+        other_audio = self.root / "A Other.flac"
+        other_audio.write_bytes(b"x")
+        other_lrc = self.root / "A Other.lrc"
+        other_lrc.write_bytes(self.original)
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        report.update(audio_path=str(other_audio), output_path=str(other_lrc))
+        other = self.root / "A Other.align-report.json"
+        other.write_text(json.dumps(report), encoding="utf-8")
+        self.server.store = review_server.ReviewStore(self.root, [other, self.report])
+        stale = self.request("POST", f"/api/song/{first['index']}/flag", host=REMOTE, token=self.server.remote_token, body=body, headers=PROXY)
+        self.assertEqual((stale[0], json.loads(stale[2])["code"]), (409, "song_changed"))
+        status, headers, data = self.lookup("file=Song One.flac", **{"If-None-Match": etag})
+        self.assertEqual(status, 200, "the old validator must not give a 304 with no index")
+        again = json.loads(data)
+        self.assertEqual((first["index"], again["index"], again["song_id"], again["lrc_sha256"]), (0, 1, first["song_id"], first["lrc_sha256"]))
+        self.assertNotEqual(headers["ETag"], etag)
+        self.assertEqual(self.lookup("file=Song One.flac", **{"If-None-Match": headers["ETag"]})[0], 304)
+        landed = self.request("POST", f"/api/song/{again['index']}/flag", host=REMOTE, token=self.server.remote_token, body={**body, "song_id": again["song_id"]}, headers=PROXY)
+        self.assertEqual(landed[0], 200)
+        self.assertEqual([path.name for path in self.root.glob("*.review-flags.jsonl")], ["Song One.review-flags.jsonl"])
 
     def test_lookup_needs_the_right_token_and_no_origin(self) -> None:
         self.assertEqual(self.request("GET", "/api/remote/lookup?file=x", host=REMOTE, token="local-token", headers=PROXY)[0], 403)
