@@ -2853,16 +2853,26 @@ class ReviewStore:
             changed = {key for key in stats.keys() | baseline.keys() if stats.get(key, "-") != baseline.get(key, "-")}
             owners = self._owners(songs)
             # A file that appears or vanishes in a song's audio folder (not the report folder) concerns the songs of that folder only: never a full rescan.
+            spelled = {}   # folders are compared by what they are (8.3 / junction / subst / case spellings of one folder are one folder), looked up once per spelling
+
+            def folder_key(path):
+                parent = str(pathlib.Path(path).parent)
+                if parent not in spelled:
+                    try:
+                        spelled[parent] = os.path.normcase(os.path.realpath(parent)).casefold()
+                    except (OSError, ValueError):
+                        spelled[parent] = parent.casefold()
+                return spelled[parent]
             by_folder = {}
             for index, song in enumerate(songs):
                 for field in ("audio_path", "output_path", "ctc_audio_path"):
                     if song.get(field):
-                        by_folder.setdefault(str(pathlib.Path(song[field]).parent).casefold(), set()).add(index)
-            report_folder = str(self.report_dir).casefold()
+                        by_folder.setdefault(folder_key(song[field]), set()).add(index)
+            report_folder = os.path.normcase(os.path.realpath(str(self.report_dir))).casefold()
             neighbours = {}
             for key in changed:
                 if key not in owners:
-                    folder = str(pathlib.Path(key).parent).casefold()
+                    folder = folder_key(key)
                     if folder != report_folder and folder in by_folder:
                         neighbours[key] = by_folder[folder]
             if any(key not in owners and key not in neighbours for key in changed):

@@ -553,6 +553,69 @@ class BackupTests(unittest.TestCase):
         self.assertTrue(any("damaged" in text for text in stats["warnings"]), stats["warnings"])
         self.assertFalse((self.dest / "20261102" / "reports" / "alpha.lrc.orig-1234abcd.bak").exists())
 
+    def unreadable_in_snapshots(self, name: str, times: int | None = None):
+        """Patch review_backup._sha_of so a file called ``name`` inside the backup folder cannot be read (``times`` reads, None = always)."""
+        real = review_backup._sha_of
+        left = [times]
+
+        def sha_of(path):
+            if Path(path).name == name and str(self.dest) in str(path) and (left[0] is None or left[0] > 0):
+                if left[0] is not None:
+                    left[0] -= 1
+                return None
+            return real(path)
+        stack = mock.patch.object(review_backup, "_sha_of", sha_of)
+        sleeps = mock.patch.object(review_backup, "READ_RETRY_DELAYS", (0, 0))
+        return stack, sleeps
+
+    def test_a_transient_read_error_on_the_old_copy_of_a_vanished_file_is_retried(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        self.run_backup("20261101")
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        stack, sleeps = self.unreadable_in_snapshots(bak, times=2)
+        with stack, sleeps:
+            code, stats = self.run_backup("20261102")
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertEqual((self.dest / "20261102" / "reports" / bak).read_bytes(), b"old alpha")
+        self.assertFalse(any("damaged" in text for text in stats["warnings"]), stats["warnings"])
+
+    def test_a_persistent_read_error_never_loses_the_only_copy_of_a_vanished_file(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        self.run_backup("20261101")
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        self.assertEqual(self.run_backup("20261102", 1)[0], 0)
+        stack, sleeps = self.unreadable_in_snapshots(bak)
+        for day in ("20261103", "20261104"):  # keep_days=1: day 20261101 is past the cutoff both times
+            with stack, sleeps:
+                code, stats = self.run_backup(day, 1)
+            self.assertEqual(code, 1, day)
+            self.assertTrue(any(bak in text and "could not be read" in text for text in stats["errors"]), stats["errors"])
+            self.assertTrue(any(bak in text for text in stats["warnings"]), "warned again on every run")
+            self.assertFalse(any("damaged" in text for text in stats["warnings"]), stats["warnings"])
+            entry = next(item for item in self.manifest(day)["files"] if item["path"].endswith(bak))
+            self.assertEqual(entry["status"], "unverified")
+            self.assertFalse((self.dest / day / "reports" / bak).exists())
+            kept = [(self.dest / d / "reports" / bak) for d in sorted(p.name for p in self.dest.iterdir() if p.is_dir())]
+            self.assertTrue(any(p.exists() and p.read_bytes() == b"old alpha" for p in kept), "some kept snapshot still holds the file")
+        self.assertTrue((self.dest / "20261101" / "reports" / bak).exists(), "prune did not delete the snapshot holding the only copy")
+        code, stats = self.run_backup("20261105", 3)  # readable again: carried forward from the older snapshot, run is clean
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertEqual((self.dest / "20261105" / "reports" / bak).read_bytes(), b"old alpha")
+        entry = next(item for item in self.manifest("20261105")["files"] if item["path"].endswith(bak))
+        self.assertEqual((entry["status"], entry["sha256"]), ("vanished", sha(b"old alpha")))
+
+    def test_a_read_error_on_the_same_path_loses_nothing(self) -> None:
+        name = "alpha.review-edits.json"
+        self.run_backup("20261101")
+        stack, sleeps = self.unreadable_in_snapshots(name)
+        with stack, sleeps:
+            code, stats = self.run_backup("20261102")
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertEqual((self.dest / "20261102" / "reports" / name).read_bytes(), b"{}")
+        self.assertEqual((self.dest / "20261101" / "reports" / name).read_bytes(), b"{}")
+        self.assertTrue(any(name in text and "could not be read" in text for text in stats["warnings"]), stats["warnings"])
+        self.assertFalse(any("damaged" in text for text in stats["warnings"]), stats["warnings"])
+
     def test_the_newest_snapshot_is_the_one_made_last_not_the_one_sorting_last(self) -> None:
         early, late = "2026-11-29T08:00:00", "2026-11-29T12:00:00"
         self.run_backup("20261129")

@@ -1466,6 +1466,40 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
         self.assertEqual(self.store.refresh_if_changed(), before + 1)
         self.assertEqual(self.store.changes_since(before)[0], "full")
 
+    def test_bg_a_report_folder_spelled_another_way_is_still_the_report_folder(self) -> None:
+        """A song whose audio sits in the report folder but is spelled through a junction or the 8.3 short name: a file appearing in that folder
+        is a full rescan, as it is for the plain spelling (the folder is compared by what it is, not by its spelling)."""
+        import ctypes
+        alias_parent = tempfile.TemporaryDirectory()
+        self.addCleanup(alias_parent.cleanup)
+        junction = Path(alias_parent.name) / "alias"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(self.root)], capture_output=True, text=True, creationflags=0x08000000, stdin=subprocess.DEVNULL)
+        spellings = {}
+        if made.returncode == 0:
+            spellings["junction"] = junction
+        buffer = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(str(self.root), buffer, 1024) and os.path.normcase(buffer.value) != os.path.normcase(str(self.root.resolve())):
+            spellings["8.3"] = Path(buffer.value)
+        if not spellings:
+            self.skipTest("neither a junction nor an 8.3 short name is available on this volume")
+        try:
+            for label, folder in spellings.items():
+                with self.subTest(label):
+                    report = json.loads(self.report.read_text(encoding="utf-8"))
+                    for key, source in (("audio_path", self.audio), ("ctc_audio_path", self.stem), ("output_path", self.output)):
+                        report[key] = str(folder / source.name)
+                    self.report.write_text(json.dumps(report), encoding="utf-8")
+                    store = review_server.ReviewStore(self.root, [self.report])
+                    store.refresh_if_changed()
+                    self.assertTrue(any(str(song.get("audio_path")).startswith(str(folder)) for song in store.songs), "the fixture must spell the audio through the alias")
+                    before = store.generation
+                    (self.root / f"other-{label}.flac").write_bytes(b"0123")
+                    self.assertEqual(store.refresh_if_changed(), before + 1)
+                    self.assertEqual(store.changes_since(before)[0], "full")
+        finally:
+            if made.returncode == 0:
+                os.rmdir(junction)
+
     def test_ay_save_answer_carries_the_generation_and_the_next_poll_adds_nothing(self) -> None:
         status, result = self._save_entry(3, 330)
         self.assertEqual(status, 200)
