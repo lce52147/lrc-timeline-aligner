@@ -1434,13 +1434,28 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
         self.assertIn("song.lrc", log)
         self.assertIn("source=poll", log)
 
+    def _store_with_audio_beside_not_in_the_report_folder(self):
+        """The fixture keeps the report and the audio in one folder; the store resolves its report folder, so whether that folder
+        counts as 'the audio folder' used to depend on whether TEMP was the long or the 8.3 short spelling. Move the audio to its own folder."""
+        media = self.root / "media"
+        media.mkdir()
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        for key, source in (("audio_path", self.audio), ("ctc_audio_path", self.stem), ("output_path", self.output)):
+            source.replace(media / source.name)
+            report[key] = str(media / source.name)
+        self.report.write_text(json.dumps(report), encoding="utf-8")
+        store = review_server.ReviewStore(self.root, [self.report])
+        self.assertNotEqual(str(media.resolve()).casefold(), str(store.report_dir).casefold())   # the premise of every test using this
+        return store, media
+
     def test_bg_new_report_is_a_full_rescan_and_junk_files_are_ignored(self) -> None:
+        self.store, media = self._store_with_audio_beside_not_in_the_report_folder()
         self.store.refresh_if_changed()
         generation = self.store.generation
         for name in ("desktop.ini", "Thumbs.db", "song.flac.bak", "song.tmp", "cover.jpg", "~lock.txt"):
-            (self.root / name).write_bytes(b"x")
+            (media / name).write_bytes(b"x")
         self.assertEqual(self.store.refresh_if_changed(), generation, "a file that cannot change a song made the poll refresh")
-        (self.root / "other.flac").write_bytes(b"0123")
+        (media / "other.flac").write_bytes(b"0123")
         with mock.patch.object(review_server.ReviewStore, "_build", side_effect=AssertionError("full rescan")):
             self.assertEqual(self.store.refresh_if_changed(), generation + 1)   # a file next to the audio concerns that folder's songs only
         self.assertEqual(self.store.changes_since(generation)[0], "song")
