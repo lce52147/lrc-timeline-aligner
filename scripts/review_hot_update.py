@@ -622,14 +622,22 @@ def legacy_restart(server, wait_s, report_dir, say):
 def update_server(server, wait_s, report_dir, say):
     port = server["port"]
     status, info = _get(port, "/api/admin/version")
+    for _ in range(10):
+        if status != 0:
+            break
+        # the server was just listed, so no answer means its watcher may be re-exec'ing right now: look again for a few seconds
+        time.sleep(0.5)
+        status, info = _get(port, "/api/admin/version")
     if status == 200:
         old_pid = info.get("pid")
         status, answer = _get(port, "/api/admin/hot-update", "POST", b"{}")
-        state = answer.get("state") if status == 200 else "error"
+        # status 0 = no connection: the server's own watcher may be re-exec'ing right now, so wait for the new pid like a scheduled update
+        state = answer.get("state") if status == 200 else "swapping" if status == 0 else "error"
+        post_status = status
         if state == "current":
             say("port %d pid %s: already on the current code (%s)" % (port, old_pid, info.get("code_version")))
             return True
-        if state not in ("scheduled", "updating"):
+        if state not in ("scheduled", "updating", "swapping"):
             say("port %d pid %s: hot-update request failed (%s)" % (port, old_pid, status))
             return False
         end = time.monotonic() + wait_s
@@ -642,6 +650,9 @@ def update_server(server, wait_s, report_dir, say):
             if status == 200 and now.get("update_failed"):
                 say("port %d pid %s: hot update failed, old server kept running" % (port, old_pid))
                 return False
+        if state == "swapping":
+            say("port %d pid %s: hot-update request failed (%s)" % (port, old_pid, post_status))
+            return False
         say("port %d pid %s: not idle within %ds, update still pending (the server applies it when idle)" % (port, old_pid, wait_s))
         return False
     if status in (404, 403, 405):

@@ -478,6 +478,47 @@ class ProcessListTests(unittest.TestCase):
         self.assertIn("left as it is", said.getvalue())
 
 
+class UpdateServerSwapRaceTests(unittest.TestCase):
+    """The POST can land while the server's own watcher is re-exec'ing: no connection (status 0) is not a failed request."""
+
+    def _run(self, replies):
+        spec = importlib.util.spec_from_file_location("review_hot_update_race", str(SCRIPTS / "review_hot_update.py"))
+        hot = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = hot
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(hot)
+        queue = list(replies)
+        clock = [0.0]
+
+        def fake_get(port, path, method="GET", data=None, timeout=10):
+            return queue.pop(0) if len(queue) > 1 else queue[0]
+
+        said = []
+        with unittest.mock.patch.object(hot, "_get", fake_get),                 unittest.mock.patch.object(hot.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)),                 unittest.mock.patch.object(hot.time, "monotonic", lambda: clock[0]):
+            ok = hot.update_server({"port": 1, "pid": 11, "ppid": 1}, 5, Path("."), said.append)
+        return ok, said
+
+    def test_connection_refused_on_the_post_waits_for_the_new_pid(self):
+        ok, said = self._run([(200, {"pid": 11, "code_version": "a"}), (0, {}), (0, {}), (200, {"pid": 22, "code_version": "b"})])
+        self.assertTrue(ok, said)
+        self.assertIn("hot-updated in place (pid 11 -> 22", said[-1])
+
+    def test_connection_refused_on_the_first_probe_is_retried(self):
+        ok, said = self._run([(0, {}), (0, {}), (200, {"pid": 22, "code_version": "b"}), (200, {"state": "current"})])
+        self.assertTrue(ok, said)
+        self.assertIn("already on the current code", said[-1])
+
+    def test_dead_server_on_the_first_probe_still_reports_no_answer(self):
+        ok, said = self._run([(0, {})])
+        self.assertFalse(ok)
+        self.assertIn("no answer (0)", said[-1])
+
+    def test_connection_refused_and_no_new_pid_still_fails(self):
+        ok, said = self._run([(200, {"pid": 11, "code_version": "a"}), (0, {})])
+        self.assertFalse(ok)
+        self.assertIn("hot-update request failed (0)", said[-1])
+
+
 class LegacyServerTests(unittest.TestCase):
     def _load_cli(self, fx):
         spec = importlib.util.spec_from_file_location("review_hot_update_fx%d" % fx.port, str(fx.scripts / "review_hot_update.py"))
