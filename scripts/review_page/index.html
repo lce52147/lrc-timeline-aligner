@@ -34,7 +34,13 @@ header .song-name{font-weight:600;font-size:15px;max-width:34vw;overflow:hidden;
 @keyframes export-pulse{50%{opacity:.35}}
 .pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--panel-3);color:var(--fg-2)}
 .layout{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);min-height:0}
-@media (max-width:760px){.layout{grid-template-columns:1fr}.rail{display:none}}
+.song-picker{display:none}
+@media (max-width:760px){.layout{grid-template-columns:1fr}.rail{display:none}.song-picker{display:block;width:100%;margin:0 0 10px;padding:10px 8px;font-size:16px}}
+.pf-chip{display:inline-block;padding:0 8px;border-radius:10px;border:1px solid #c0392b99;background:#c0392b22;font-size:12px;line-height:1.7}
+.pf-orphans{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#remote-box .qr-row{display:flex;flex-wrap:wrap;gap:16px;margin:10px 0}
+#remote-box figure{margin:0;width:200px;text-align:center}#remote-box figure svg{width:200px;height:200px;background:#fff}
+#remote-box input{width:100%;box-sizing:border-box}
 .rail{overflow:auto;padding:14px 10px 14px 14px}
 .rail h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg-3);margin:4px 8px 6px;font-weight:500}.rail h2.rail-sec{margin-top:12px;color:var(--fg-2)}
 .song-tab{display:flex;align-items:center;gap:9px;width:100%;text-align:left;padding:7px 9px;border:1px solid transparent;background:transparent;border-radius:10px;color:var(--fg-2)}
@@ -133,12 +139,14 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   <button id="save">儲存 <span class="num">Ctrl+S</span></button>
   <span class="export-wrap"><button id="export" title="把目前的 LRC 寫進音檔的歌詞標籤">匯出到音檔 <span class="num">Ctrl+Shift+S</span></button>
     <span id="export-badge" class="export-badge" role="status" aria-live="polite" hidden><span id="export-badge-text"></span><button type="button" id="export-badge-close" aria-label="關閉" hidden>✕</button></span></span>
+  <button id="remote-open" type="button" hidden title="顯示手機／遠端連線的網址與 QR code（只有這台電腦的頁面看得到）">手機／遠端連線</button>
   <button id="shutdown" title="關閉這個 Review LRC 伺服器（已儲存的內容不受影響）">關閉伺服器</button>
   <button id="help-button" aria-label="快捷鍵與設定">?</button>
 </header>
 <div class="layout">
   <nav class="rail" id="rail"></nav>
   <main class="work"><div class="column">
+    <select id="song-picker" class="song-picker" aria-label="選擇歌曲"></select>
     <div id="draft-restored" class="draft-banner" role="status" hidden><span id="draft-restored-text"></span><button type="button" id="draft-restored-discard">捨棄</button></div>
     <div id="draft-stale" class="draft-banner" role="status" hidden><span id="draft-stale-text"></span><button type="button" id="draft-stale-discard-legacy" hidden>捨棄舊版草稿</button><button type="button" id="draft-stale-discard">捨棄</button><button type="button" id="draft-stale-apply">仍然套用</button></div>
     <div id="s2tw" class="draft-banner" role="status" hidden><span id="s2tw-text"></span><button type="button" id="s2tw-open">轉成繁體</button></div>
@@ -188,6 +196,18 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   </div>
 </div></div>
 <div class="help" id="shutdown-done" hidden><div class="box glass"><b>伺服器已關閉</b><div class="muted" style="margin-top:6px">可以關掉這個分頁。要再審請重新開啟 Review LRC。</div></div></div>
+<div class="help" id="remote-box" hidden><div class="box glass wide">
+  <b>手機／遠端連線</b>
+  <div id="remote-off" class="muted" style="margin:6px 0" hidden></div>
+  <div id="remote-on" hidden>
+    <div class="muted" style="margin:6px 0 4px">用手機（需在同一個 Tailscale 網路）開啟這個網址，或掃左邊的 QR code。網址裡的 token 等於密碼，不要貼到別處。</div>
+    <div style="display:flex;gap:8px"><input id="remote-url" type="text" readonly aria-label="遠端網址"><button type="button" id="remote-copy">複製</button></div>
+    <div class="qr-row"><figure><div id="remote-qr-url"></div><figcaption class="muted">網址</figcaption></figure><figure><div id="remote-qr-app"></div><figcaption class="muted">Chtholly app 配對</figcaption></figure></div>
+    <div class="muted" id="remote-app-link" style="word-break:break-all"></div>
+    <div style="margin-top:10px;display:flex;gap:8px;align-items:center"><button type="button" id="remote-reset">重設遠端 token</button><span id="remote-note" class="muted"></span></div>
+  </div>
+  <div style="margin-top:12px;text-align:right"><button type="button" id="remote-close">關閉</button></div>
+</div></div>
 <div class="help" id="export-box" hidden><div class="box glass">
   <b>匯出到音檔</b>
   <div class="muted" style="margin:6px 0 8px">把這首歌的 LRC 寫進音檔的歌詞標籤（不重新編碼，音訊不變）。.lrc 檔案照常保留。</div>
@@ -295,7 +315,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const sanityText = row => '到下一句只有 ' + (row.short_gap_seconds != null ? Number(row.short_gap_seconds).toFixed(1) : '?') + ' 秒，可能時間偏了';
   const MOVED_CODES = ['F3-span-rescued', 'F3-order-replaced', 'output-order-forced'];
   const movedByStage = row => (Array.isArray(row?.reason_codes) ? row.reason_codes : []).some(code => MOVED_CODES.includes(code && typeof code === 'object' ? (code.code || code.reason) : code));
-  const riskRank = item => sane(item) ? 1 : item.row.review !== 'REVIEW' ? 3 : movedByStage(item.row) ? 0 : ({high:0, normal:1, low:2}[item.row.risk] ?? 1);
+  const riskRank = item => item.row.phone_flag && item.row.review === 'REVIEW' ? -1 : sane(item) ? 1 : item.row.review !== 'REVIEW' ? 3 : movedByStage(item.row) ? 0 : ({high:0, normal:1, low:2}[item.row.risk] ?? 1);
   const counted = item => sane(item) || (item.row.review === 'REVIEW' && item.row.risk !== 'low');
   // Whole-song view (default): every line in lyric order, so a wrong line the detector missed can still be fixed and logged.
   const visible = () => {
@@ -1195,6 +1215,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     nextRow();
   }
   // ---- rendering ----
+  function openSong(item) { flushDraft(); state.activeSong = item.index; state.selected = 0; state.notice = ''; render(); }
   function render() {
     stopPlayer();
     if (state.activeSong == null && state.songs.length) {
@@ -1238,7 +1259,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       button.type = 'button';
       button.className = 'song-tab' + (item.index === state.activeSong ? ' active' : '') + (off ? ' off' : left ? ' todo' : skipOnly(item) ? ' todo skip-only' : ' done');
       button.innerHTML = '<span class="dot"></span><span class="t">' + esc(item.song) + '</span><span class="n num">' + (off ? '唯讀' : left ? '剩 ' + left : skipOnly(item) ? '免審' : '✓') + '</span>';
-      button.addEventListener('click', () => { flushDraft(); state.activeSong = item.index; state.selected = 0; state.notice = ''; render(); });
+      button.addEventListener('click', () => openSong(item));
       return button;
     };
     const reachable = state.songs.filter(song => !unreachable(song)), hidden = state.songs.filter(unreachable);
@@ -1266,6 +1287,17 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       rail.appendChild(group);
       if (state.showUnreachable || hidden.some(song => song.index === state.activeSong)) hidden.forEach(item => rail.appendChild(songTab(item)));
     }
+    // Narrow screens hide the rail: the same songs, in the same order, as a picker that does what a rail entry does.
+    const picker = document.getElementById('song-picker');
+    picker.innerHTML = '';
+    todo.concat(done, hidden).forEach(item => {
+      const option = document.createElement('option');
+      const off = unreachable(item), left = leftOf(item);
+      option.value = String(item.index);
+      option.textContent = item.song + '　' + (off ? '唯讀' : left ? '剩 ' + left : skipOnly(item) ? '免審' : '✓');
+      picker.appendChild(option);
+    });
+    picker.value = state.activeSong == null ? '' : String(state.activeSong);
     // work area
     queue.innerHTML = '';
     if (song) {
@@ -1280,6 +1312,19 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       if (song.read_only || song.detail?.server_read_only) notes.push('唯讀：' + esc(readOnlyText(song.read_only_reason || (song.detail?.server_read_only ? 'server' : 'unknown'))));
       if (state.notice && !notes.includes(esc(state.notice))) notes.push(esc(state.notice));
       if (notes.length) { const note = document.createElement('div'); note.className = 'meta'; note.innerHTML = notes.join(' · '); queue.appendChild(note); }
+      const orphans = song.detail?.flags?.unmatched || [];
+      if (orphans.length) {
+        // A phone flag whose line is gone (deleted, or the text changed): shown here, never dropped.
+        const box = document.createElement('div');
+        box.className = 'meta pf-orphans';
+        box.innerHTML = '<span class="pf-chip">手機標記 ' + orphans.length + ' 則</span><span>找不到對應的句子：' + orphans.map(flag => esc(time(Math.round((flag.position_s || 0) * 100)) + (flag.note ? ' ' + flag.note : ''))).join('；') + '</span>';
+        const clear = document.createElement('button');
+        clear.type = 'button'; clear.className = 'pf-clear-orphans'; clear.textContent = '清除這些標記';
+        clear.disabled = serverReadOnly();
+        clear.addEventListener('click', () => clearFlags(song, orphans.map(flag => flag.flag_id)));
+        box.appendChild(clear);
+        queue.appendChild(box);
+      }
     }
     if (current) queue.appendChild(rowElement(current));
     else { const empty = document.createElement('div'); empty.className = 'meta'; empty.textContent = song ? (unreachable(song) ? unreachableText(song) : '這首沒有需要審的句子。') : emptyText(); queue.appendChild(empty); }
@@ -1301,15 +1346,15 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
         lastRank = riskRank(item);
         const head = document.createElement('div');
         head.className = 'q-sec';
-        head.textContent = riskTitles[lastRank];
+        head.textContent = lastRank < 0 ? '手機標記：先處理這些' : riskTitles[lastRank];
         wrap.appendChild(head);
       }
       const line = document.createElement('div');
       line.className = 'q' + (edit?.del ? ' pending-del' : '') + (index === state.selected ? ' cur' : '') + (done ? ' done' : '') + (state.showAll && row.review !== 'REVIEW' && !sane(item) && !edit && !done ? ' other' : '');
       const options = optionsOf(row).filter(option => option.kind !== 'keep');
-      const tier = state.showAll ? (row.review !== 'REVIEW' ? (sane(item) ? '待審 · ' : '') : ['高風險 · ', '待審 · ', '可略過 · '][riskRank(item)] || '') : '';
+      const tier = state.showAll ? (row.review !== 'REVIEW' ? (sane(item) ? '待審 · ' : '') : riskRank(item) < 0 ? '手機標記 · ' : ['高風險 · ', '待審 · ', '可略過 · '][riskRank(item)] || '') : '';
       const hint = edit?.del ? '待刪除' : done ? (edit ? '已改 ' + deltaText(edit.cs - row.current_cs) : '已確認') : edit ? '暫存 ' + deltaText(edit.cs - row.current_cs) : row.review !== 'REVIEW' && !sane(item) ? '未標記' : tier + (options.length ? (options.every(o => o.kind === 'earlier') ? '提早?' : options.every(o => o.kind === 'later') ? '延後?' : '不一致') : '確認');
-      line.innerHTML = '<span class="num">' + row.entry + '</span><span class="num">' + time(working(item)) + '</span><span class="ly">' + esc((row.lyrics || [row.lyric || ''])[0]) + parenTag(row) + (sane(item) ? ' <span class="sanity-tag" title="' + esc(sanityText(row)) + '">間隔過短</span>' : '') + '</span><span class="st">' + hint + '</span>' + (editable(item.song) ? '<button type="button" class="q-del" aria-label="' + (edit?.del ? '復原這句' : '刪除這句') + '">' + (edit?.del ? '復原' : '刪除') + '</button>' : '');
+      line.innerHTML = '<span class="num">' + row.entry + '</span><span class="num">' + time(working(item)) + '</span><span class="ly">' + esc((row.lyrics || [row.lyric || ''])[0]) + parenTag(row) + flagChip(row) + (sane(item) ? ' <span class="sanity-tag" title="' + esc(sanityText(row)) + '">間隔過短</span>' : '') + '</span><span class="st">' + hint + '</span>' + (editable(item.song) ? '<button type="button" class="q-del" aria-label="' + (edit?.del ? '復原這句' : '刪除這句') + '">' + (edit?.del ? '復原' : '刪除') + '</button>' : '');
       line.querySelectorAll('.q-del').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); toggleDelete(item); }));
       line.addEventListener('click', () => { select(item); state.notice = ''; render(); });
       wrap.appendChild(line);
@@ -1346,6 +1391,17 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   }
   const PAREN_TIPS = {'official-only':'official-only：官方歌詞網站有這段括號，聽得到的版本（LRCLIB）沒有', 'unconfirmed':'unconfirmed：官方歌詞的括號區塊，沒有可比對的來源'};
   const harmChip = row => row.harmony_cand_cs != null ? ' <button type="button" class="harm-chip" title="跳到和聲軌上找到的起點並試聽；不會改這句的時間">和聲候選 ' + time(row.harmony_cand_cs) + '</button>' : '';
+  const flagChip = row => !row.phone_flag ? '' : ' <span class="pf-chip" title="在手機上按了「標記這句」">手機標記 ' + esc(time(Math.round((row.phone_flag.position_s || 0) * 100))) +
+    (row.phone_flag.note ? ' · ' + esc(row.phone_flag.note) : '') + (row.phone_flag_count > 1 ? ' ×' + row.phone_flag_count : '') + (row.phone_flag.stale ? '（之後歌詞改過）' : '') + '</span>';
+  async function clearFlags(song, ids) {
+    try {
+      const before = seenGeneration;
+      let last = null;
+      for (const id of ids) last = await api('/api/song/' + song.index + '/flag-resolve', {method:'POST', body:JSON.stringify({flag_id:id})});
+      if (last && last.generation != null && before !== null && last.generation === before + ids.length) seenGeneration = last.generation;  // our own bumps are not outside changes
+      await refreshSong(song.index);
+    } catch (error) { state.error = '清除標記失敗：' + error.message; render(); }
+  }
   const parenTag = row => row.paren_flag ? ' <span class="paren-tag" title="' + esc(PAREN_TIPS[row.paren_flag] || row.paren_flag) + '">可能沒唱（括號）</span>' : '';
   function rowElement(item) {
     const song = item.song, row = item.row, edit = editFor(item), chosen = working(item), div = document.createElement('article');
@@ -1386,7 +1442,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       '<div class="meta">' + esc(reasonText(row.reason_codes, row)) + '</div>' +
       candidates.map((c, i) => candidateMarkup(c, i, 'main')).join('') + extraCandidates.map((c, i) => candidateMarkup(c, i, 'extra')).join('') + '</details>';
     const showWave = song.has_stem || song.has_flac;
-    div.innerHTML = '<div class="meta"><span class="num">#' + row.entry + '</span><span>·</span><span class="num">目前 ' + time(chosen) + '</span>' +
+    div.innerHTML = '<div class="meta"><span class="num">#' + row.entry + '</span><span>·</span><span class="num">目前 ' + time(chosen) + '</span>' + flagChip(row) +
       (edit?.del ? '<span class="pill">待刪除</span>' : edit ? '<span class="pill num">原 ' + time(row.current_cs) + '</span>' : '') + (isDone(item) ? '<span class="pill">已確認</span>' : '') + '</div>' +
       '<div class="lyric">' + (lyrics || '<span class="muted">no lyric text</span>') + parenTag(row) + (song.has_harmony ? harmChip(row) : '') + '</div>' +
       romajiMarkup(item) +
@@ -1401,6 +1457,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       '<button type="button" class="primary accept"' + (canEdit && !edit?.del ? '' : ' disabled') + '>接受，下一筆 <span class="num">Enter</span></button>' +
       '<button type="button" class="keep-next"' + (edit?.del ? ' disabled' : '') + '>維持 <span class="num">K</span></button>' +
       '<button type="button" class="undo"' + (edit ? '' : ' disabled') + '>復原 <span class="num">U</span></button>' +
+      (row.phone_flag ? '<button type="button" class="pf-clear"' + (serverReadOnly() ? ' disabled' : '') + '>清除標記</button>' : '') +
       '<button type="button" class="card-del"' + (canEdit ? '' : ' disabled') + '>' + (edit?.del ? '復原刪除' : '刪除') + '</button>' +
       '</div>' +
       '<div class="neighbors">' + [['上一句', previous], ['下一句', next]].map(([label, line]) =>
@@ -1423,6 +1480,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     div.querySelectorAll('.accept').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); accept(item); }));
     div.querySelectorAll('.keep-next').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); keep(item); }));
     div.querySelectorAll('.card-del').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); toggleDelete(item); }));
+    div.querySelectorAll('.pf-clear').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); clearFlags(song, row.phone_flag_ids || [row.phone_flag.flag_id]); }));
     div.querySelectorAll('.undo').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); undoEdit(item); }));
     div.querySelectorAll('details').forEach(node => node.addEventListener('toggle', () => { state.details = !!node.open; }));
     if (visible()[state.selected] === item && showWave && chosen != null) {
@@ -1909,6 +1967,48 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   document.getElementById('export-go').addEventListener('click', () => { doExport(); });
   document.getElementById('export-cancel').addEventListener('click', () => { exportBox().hidden = true; });
   document.getElementById('save').addEventListener('click', event => { event.currentTarget.blur(); save(); });
+  // Remote pairing: only the page served on this PC's own address shows it (the server refuses the data to a remote request anyway).
+  const localPage = location.hostname === '127.0.0.1';
+  const remotePage = !!location.hostname && !localPage;
+  document.getElementById('remote-open').hidden = !localPage;
+  if (remotePage) document.getElementById('shutdown').hidden = true;  // the server refuses a remote shutdown; do not offer it
+  const remoteBox = () => document.getElementById('remote-box');
+  const renderRemote = info => {
+    document.getElementById('remote-off').hidden = !!info.enabled;
+    document.getElementById('remote-on').hidden = !info.enabled;
+    if (!info.enabled) { document.getElementById('remote-off').textContent = '遠端模式沒有開啟。' + (info.start_hint ? '開啟方式：' + info.start_hint + '。' : ''); return; }
+    document.getElementById('remote-url').value = info.url;
+    document.getElementById('remote-qr-url').innerHTML = info.qr_url_svg || '';
+    document.getElementById('remote-qr-app').innerHTML = info.qr_app_svg || '';
+    document.getElementById('remote-app-link').textContent = info.app_link;
+  };
+  document.getElementById('remote-open').addEventListener('click', async event => {
+    event.currentTarget.blur();
+    document.getElementById('remote-note').textContent = '';
+    try { renderRemote(await api('/api/remote/pairing')); remoteBox().hidden = false; }
+    catch (error) { state.error = '讀取遠端連線資料失敗：' + error.message; render(); }
+  });
+  document.getElementById('remote-close').addEventListener('click', () => { remoteBox().hidden = true; document.getElementById('remote-url').value = ''; });
+  document.getElementById('remote-copy').addEventListener('click', async () => {
+    const field = document.getElementById('remote-url'), note = document.getElementById('remote-note');
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(field.value);
+      else { field.select(); document.execCommand('copy'); }
+      note.textContent = '已複製';
+    } catch (_) { note.textContent = '無法自動複製，請手動選取網址'; }
+  });
+  let resetArmed = false;
+  document.getElementById('remote-reset').addEventListener('click', async event => {
+    const note = document.getElementById('remote-note');
+    if (!resetArmed) { resetArmed = true; note.textContent = '舊的 token 會立刻失效（手機要重新配對）。再按一次確認。'; return; }
+    resetArmed = false;
+    try { renderRemote(await api('/api/remote/reset-token', {method:'POST', body:'{}'})); note.textContent = '已重設：舊 token 已失效，請用新的網址／QR code 重新配對。'; }
+    catch (error) { note.textContent = '重設失敗：' + error.message; }
+  });
+  document.getElementById('song-picker').addEventListener('change', event => {
+    const item = state.songs.find(song => String(song.index) === String(event.target.value));
+    if (item) openSong(item);
+  });
   const shutdownBox = () => document.getElementById('shutdown-box');
   document.getElementById('shutdown').addEventListener('click', event => {
     event.currentTarget.blur();
@@ -1957,7 +2057,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 's') { event.preventDefault(); openExport(); return; }
     if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 's') { event.preventDefault(); save(); return; }
     if (event.altKey || event.metaKey || event.ctrlKey) return;
-    if (event.key === 'Escape') { document.getElementById('help').hidden = true; importBox().hidden = true; exportBox().hidden = true; shutdownBox().hidden = true; return; }
+    if (event.key === 'Escape') { document.getElementById('help').hidden = true; remoteBox().hidden = true; importBox().hidden = true; exportBox().hidden = true; shutdownBox().hidden = true; return; }
     if (event.key === '?') { event.preventDefault(); document.getElementById('help').hidden = false; return; }
     if (event.target?.closest?.('input,textarea,select,[contenteditable]') && event.target?.type !== 'checkbox') return;
     if (event.key.toLowerCase() === 'm') { event.preventDefault(); toggleMute(); return; }

@@ -593,6 +593,7 @@ class FlagTests(RemoteServerBase):
         self.assertIn("phone-flag", flagged["reason_codes"])
         self.assertEqual((flagged["phone_flag"]["flag_id"], flagged["phone_flag"]["note"], flagged["phone_flag"]["position_s"]), ("flag-queue-001", "x", 1.25))
         self.assertNotIn("phone_flag", detail["rows"][0])
+        self.assertEqual((flagged["phone_flag_ids"], flagged["phone_flag_count"]), (["flag-queue-001"], 1))
         self.assertEqual(detail["flags"], {"active": 1, "unmatched": []})
         self.assertEqual(detail["review_rows"], sum(row["review"] == "REVIEW" for row in detail["rows"]))
         listing = json.loads(self.as_local("GET", "/api/songs")[2])[0]

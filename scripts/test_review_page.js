@@ -57,7 +57,8 @@ const song={index:0,song:'demo',has_flac:true,has_stem:true,read_only:false,deta
 let peakCalls = 0;
 const jobsState = {import_enabled:true, jobs:[]};
 let exportGate = null, exportMode = 'ok';
-const jobsPosts = [], inspectPosts = [], decisionPosts = [], exportPosts = [];
+const jobsPosts = [], inspectPosts = [], decisionPosts = [], exportPosts = [], resolvePosts = [], resetPosts = [];
+let pairingInfo = {enabled:true, base_url:'https://pc.test.ts.net:8446', url:'https://pc.test.ts.net:8446/#t=OLDTOKEN', app_link:'chtholly://pair?url=https%3A%2F%2Fpc.test.ts.net%3A8446&t=OLDTOKEN', qr_url_svg:'<svg>url</svg>', qr_app_svg:'<svg>app</svg>'};
 let loadCalls = 0, songListCalls = 0, detailCalls = 0;
 let listMode = 'ok', detailGate = null;
 let shutdownPosts = 0, shutdownBusy = false;
@@ -75,6 +76,9 @@ async function fetchMock(url, options={}) {
   if (url === '/api/jobs' && !options.method) return {ok:true,json:async()=>jobsState};
   if (url === '/api/jobs') { jobsPosts.push(JSON.parse(options.body)); return {ok:true,json:async()=>({job:'j1',items:1,rejected:[]})}; }
   if (url === '/api/import/inspect') { inspectPosts.push(JSON.parse(options.body)); return {ok:true,json:async()=>({items:[{audio:'D:\\m\\new.flac',name:'new',lyrics:'D:\\m\\new.lyrics.txt',existing_lrc:false},{audio:'D:\\m\\bare.flac',name:'bare',lyrics:null,existing_lrc:true}],skipped:[]})}; }
+  if (url === '/api/remote/pairing') return {ok:true,json:async()=>pairingInfo};
+  if (url === '/api/remote/reset-token') { resetPosts.push(1); pairingInfo = Object.assign({}, pairingInfo, {url:'https://pc.test.ts.net:8446/#t=NEWTOKEN', qr_url_svg:'<svg>new</svg>'}); return {ok:true,json:async()=>pairingInfo}; }
+  if (url === '/api/song/0/flag-resolve') { const sent = JSON.parse(options.body); resolvePosts.push(sent); if (row.phone_flag_ids) row.phone_flag_ids = row.phone_flag_ids.filter(id => id !== sent.flag_id); if (row.phone_flag && !(row.phone_flag_ids || []).length) { delete row.phone_flag; delete row.phone_flag_ids; delete row.phone_flag_count; } if (song.detail.flags) song.detail.flags.unmatched = song.detail.flags.unmatched.filter(flag => flag.flag_id !== sent.flag_id); return {ok:true,json:async()=>({flag_id:sent.flag_id, duplicate:false, generation:0})}; }
   if (url === '/api/song/0/decision') { decisionPosts.push(JSON.parse(options.body)); return {ok:true,json:async()=>({recorded:'x'})}; }
   if (url === '/api/song/0' && detailGate) await detailGate;
   if (url === '/api/song/0') { detailCalls++; return {ok:true,json:async()=>song.detail}; }
@@ -88,10 +92,10 @@ async function fetchMock(url, options={}) {
 let source = fs.readFileSync('scripts/review_page/index.html','utf8');
 const match = source.match(/<script>\r?\n([\s\S]*?)\r?\n<\/script>/);
 assert.ok(match, 'page script missing');
-const script = match[1].replace(/  load\(\)\.then\(\(\) => \{ refreshJobs\(\); watchFiles\(\); \}\);\r?\n\}\)\(\);/, '  globalThis.__reviewTest = {state, render, playAround, playAB, stopPlayer, select, stage, save, rowElement, attachPeaks, accept, keep, openImport, inspectImports, startImport, refreshJobs, renderImport, volume, volumeGain, sliderToDb, dbToSlider, setVolumeDb, toggleMute, setShowAll, load, busy, parseTimeInput, applyTypedTime, nudge, optionsOf};\n  load().then(() => { refreshJobs(); watchFiles(); });\n})();');
+const script = match[1].replace(/  load\(\)\.then\(\(\) => \{ refreshJobs\(\); watchFiles\(\); \}\);\r?\n\}\)\(\);/, '  globalThis.__reviewTest = {state, render, playAround, playAB, stopPlayer, select, stage, save, rowElement, attachPeaks, accept, keep, openImport, inspectImports, clearFlags, openSong, startImport, refreshJobs, renderImport, volume, volumeGain, sliderToDb, dbToSlider, setVolumeDb, toggleMute, setShowAll, load, busy, parseTimeInput, applyTypedTime, nudge, optionsOf};\n  load().then(() => { refreshJobs(); watchFiles(); });\n})();');
 const storage = new Map();
 const localStorageMock = {getItem(key) { return storage.has(key) ? storage.get(key) : null; }, setItem(key, value) { storage.set(key, String(value)); }, removeItem(key) { storage.delete(key); }};
-const context = {Date: FakeDate, AbortController: class { constructor() { this.signal = {}; } abort() {} }, console, document:documentMock, localStorage:localStorageMock, addEventListener(){}, URLSearchParams: class { constructor(){ } get(){return 'token';} }, location:{search:'',hash:''}, fetch:fetchMock, Audio:AudioMock, setTimeout:fakeSetTimeout, clearTimeout:fakeClearTimeout, setInterval:fakeSetInterval, clearInterval:fakeClearInterval, alert(){}, Promise, encodeURIComponent, Map, Set, Number, String, Math, JSON, Object, Error, RegExp};
+const context = {Date: FakeDate, AbortController: class { constructor() { this.signal = {}; } abort() {} }, console, document:documentMock, localStorage:localStorageMock, addEventListener(){}, URLSearchParams: class { constructor(){ } get(){return 'token';} }, location:{search:'',hash:'',hostname:'127.0.0.1'}, fetch:fetchMock, Audio:AudioMock, setTimeout:fakeSetTimeout, clearTimeout:fakeClearTimeout, setInterval:fakeSetInterval, clearInterval:fakeClearInterval, alert(){}, Promise, encodeURIComponent, Map, Set, Number, String, Math, JSON, Object, Error, RegExp};
 context.globalThis=context;
 vm.runInNewContext(script, context, {filename:'review_page/index.html'});
 
@@ -396,6 +400,106 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
   test.state.activeSong = 0; test.state.showDone = true; test.state.songs.pop();
   console.log('review page song rail tests: PASS');
 
+  // ---- A5: narrow screens get a song picker that does what a rail entry does ----
+  {
+    const picker = documentMock.getElementById('song-picker');
+    const both = {index:1, song:'finished', has_flac:true, has_stem:true, read_only:false, detail:{has_flac:true, has_stem:true, base_sha256:'b', rows:[]}};
+    test.state.songs.push(both); test.state.activeSong = 0; test.state.showDone = false;  // a folded rail group must not hide a song from the picker
+    picker.children = []; test.render();
+    assert.deepEqual(picker.children.map(option => option.value), ['0', '1'], 'every reachable song is an option, pending first');
+    assert.match(picker.children[0].textContent, /^demo.*剩 1$/, 'the pending song shows how many lines are left');
+    assert.match(picker.children[1].textContent, /^finished.*✓$/, 'a finished song shows a check');
+    assert.equal(picker.value, '0', 'the open song is selected');
+    test.state.selected = 3; test.state.notice = 'x';
+    picker.dispatch('change', {target:{value:'1'}});
+    assert.equal(test.state.activeSong, 1, 'choosing an option opens that song');
+    assert.equal(test.state.selected, 0, 'and starts at its first line');
+    assert.equal(test.state.notice, '', 'and clears the notice, like a rail click');
+    assert.equal(picker.value, '1');
+    picker.dispatch('change', {target:{value:'99'}});
+    assert.equal(test.state.activeSong, 1, 'an unknown value changes nothing');
+    test.state.activeSong = 0; test.state.showDone = true; test.state.songs.pop(); picker.children = []; test.render();
+    const html = fs.readFileSync('scripts/review_page/index.html', 'utf8');
+    assert.match(html, /\.song-picker\{display:none\}/, 'the picker is hidden on wide screens');
+    assert.match(html, /@media \(max-width:760px\)\{\.layout\{[^}]*\}\.rail\{display:none\}\.song-picker\{display:block/, 'and shown exactly where the rail is hidden');
+    console.log('review page song picker tests: PASS');
+  }
+
+  // ---- B3: phone flags: chip, queue order, clear, and flags whose line is gone ----
+  {
+    Object.assign(row, {review:'REVIEW', risk:'high', phone_flag:{flag_id:'f1', position_s:12.3, note:'音遲了', stale:false}, phone_flag_ids:['f1', 'f2'], phone_flag_count:2});
+    test.state.songs[0].detail.flags = {active:2, unmatched:[]};
+    const plain = Object.assign({}, row, {entry:7, review:'REVIEW', risk:'high', phone_flag:undefined, phone_flag_ids:undefined, phone_flag_count:undefined});
+    delete plain.phone_flag; delete plain.phone_flag_ids; delete plain.phone_flag_count;
+    const plainItem = {song:test.state.songs[0], row:plain};
+    test.state.rows.push(plainItem); test.state.showAll = false; test.state.done.clear();
+    documentMock.getElementById('queue').children = []; documentMock.getElementById('rail').children = []; test.render();
+    const flagged = test.state.rows[0];
+    assert.equal(test.rowElement(flagged).innerHTML.includes('class="pf-chip"'), true, 'a flagged row shows the 手機標記 chip');
+    assert.match(test.rowElement(flagged).innerHTML, /手機標記 [^<]*12[^<]*音遲了[^<]* ×2/, 'with the time, the note and how many flags');
+    assert.match(test.rowElement(flagged).innerHTML, /class="pf-clear"/, 'and a 清除標記 button');
+    assert.equal(test.rowElement(plainItem).innerHTML.includes('pf-chip'), false, 'an unflagged row has no chip');
+    const list = documentMock.getElementById('queue').children.find(child => child.className === 'queue-list glass').children[0];
+    const heads = list.children.filter(child => child.className === 'q-sec').map(child => child.textContent);
+    assert.equal(heads[0], '手機標記：先處理這些', 'flagged lines form their own first group');
+    assert.equal(documentMock.getElementById('left-song').textContent, 2, 'a flagged line counts as left even if the aligner did not mark it');
+    // the line with the flag is listed before an equally risky one even when it comes later in lyric order
+    test.state.rows.reverse();
+    documentMock.getElementById('queue').children = []; test.render();
+    const first = documentMock.getElementById('queue').children.find(child => child.className === 'queue-list glass').children[0].children.filter(child => /^q( cur)?( done)?$/.test(child.className))[0];
+    assert.match(first.innerHTML, /pf-chip/, 'the flagged line is first in the queue list');
+    test.state.rows.reverse();
+    // clearing resolves every flag of the line, then re-reads the song
+    const songsBefore = songListCalls;
+    await test.clearFlags(test.state.songs[0], row.phone_flag_ids.slice()); await flush();
+    assert.deepEqual(resolvePosts.map(post => post.flag_id), ['f1', 'f2'], 'one resolve per flag, by id (nothing is deleted)');
+    assert.ok(songListCalls > songsBefore, 'the song is re-read afterwards');
+    assert.equal(test.state.rows.find(item => item.row.entry === 1).row.phone_flag, undefined, 'the chip is gone after the re-read');
+    // a flag whose line no longer exists is shown with the song, not dropped
+    test.state.songs[0].detail.flags = {active:1, unmatched:[{flag_id:'f9', position_s:5, note:'消失', line_key:'3:abc', entry:3}]};
+    song.detail.flags = test.state.songs[0].detail.flags;
+    documentMock.getElementById('queue').children = []; test.render();
+    const orphan = documentMock.getElementById('queue').children.find(child => /pf-orphans/.test(child.className));
+    assert.ok(orphan, 'the unmatched flag is listed at the top of the song');
+    assert.match(orphan.innerHTML, /找不到對應的句子[^<]*消失/);
+    resolvePosts.length = 0;
+    orphan.children[0].dispatch('click'); await flush();
+    assert.deepEqual(resolvePosts, [{flag_id:'f9'}], 'its button clears it with a resolve record');
+    test.state.rows.pop(); test.state.songs[0].detail.flags = {active:0, unmatched:[]};
+    delete song.detail.flags;
+    Object.assign(row, {review:'REVIEW', risk:'normal'});
+    test.state.showAll = true; test.state.selected = 0; documentMock.getElementById('queue').children = []; documentMock.getElementById('rail').children = [];
+    console.log('review page phone flag tests: PASS');
+  }
+
+  // ---- A4: pairing panel (only on the PC's own address) ----
+  {
+    const open = documentMock.getElementById('remote-open'), box = documentMock.getElementById('remote-box');
+    assert.equal(open.hidden, false, 'the button is offered on 127.0.0.1');
+    open.dispatch('click'); await flush();
+    assert.equal(box.hidden, false, 'the panel opens');
+    assert.equal(documentMock.getElementById('remote-url').value, 'https://pc.test.ts.net:8446/#t=OLDTOKEN');
+    assert.equal(documentMock.getElementById('remote-qr-url').innerHTML, '<svg>url</svg>', 'the QR code of the URL is the server-made SVG');
+    assert.equal(documentMock.getElementById('remote-qr-app').innerHTML, '<svg>app</svg>');
+    assert.match(documentMock.getElementById('remote-app-link').textContent, /^chtholly:\/\/pair\?url=/);
+    assert.equal(documentMock.getElementById('remote-on').hidden, false);
+    documentMock.getElementById('remote-reset').dispatch('click');
+    assert.equal(resetPosts.length, 0, 'the first press only asks');
+    assert.match(documentMock.getElementById('remote-note').textContent, /再按一次確認/);
+    documentMock.getElementById('remote-reset').dispatch('click'); await flush();
+    assert.equal(resetPosts.length, 1, 'the second press rotates the token');
+    assert.equal(documentMock.getElementById('remote-url').value, 'https://pc.test.ts.net:8446/#t=NEWTOKEN');
+    documentMock.getElementById('remote-close').dispatch('click');
+    assert.equal(box.hidden, true);
+    assert.equal(documentMock.getElementById('remote-url').value, '', 'closing wipes the token from the field');
+    pairingInfo = {enabled:false, start_hint:'set LRC_REVIEW_REMOTE_HOSTS'};
+    open.dispatch('click'); await flush();
+    assert.equal(documentMock.getElementById('remote-on').hidden, true);
+    assert.match(documentMock.getElementById('remote-off').textContent, /沒有開啟.*LRC_REVIEW_REMOTE_HOSTS/);
+    documentMock.getElementById('remote-close').dispatch('click');
+    console.log('review page pairing tests: PASS');
+  }
+
   // ---- review lines grouped by risk: high first, low-risk lines folded and not counted ----
   const queueEl = documentMock.getElementById('queue');
   const listWrap = () => { const list = (queueEl.children || []).find(c => c.className === 'queue-list glass'); return (list && list.children && list.children[0] && list.children[0].children) || []; };
@@ -646,6 +750,17 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
     assert.equal(done.hidden, false, 'the page says 伺服器已關閉');
     assert.equal(box.hidden, true);
     assert.equal(test.state.closed, true);
+  }
+  // a page served on a remote host never offers the panel or the shutdown button (runs last: a second page instance shares the mock storage)
+  {
+    const open = documentMock.getElementById('remote-open');
+    const remoteContext = Object.assign({}, context, {location:{search:'', hash:'', hostname:'pc.test.ts.net'}});
+    remoteContext.globalThis = remoteContext;
+    open.hidden = false; documentMock.getElementById('shutdown').hidden = false;
+    vm.runInNewContext(script, remoteContext, {filename:'review_page/index.html'});
+    assert.equal(open.hidden, true, 'no pairing button on a remote page');
+    assert.equal(documentMock.getElementById('shutdown').hidden, true, 'no shutdown button on a remote page');
+    open.hidden = false; documentMock.getElementById('shutdown').hidden = false;
   }
   assert.match(fs.readFileSync('scripts/review_page/index.html','utf8'), /<body>\s*<div id="busybar"[^>]*>\s*<span id="busybar-text">載入中…<\/span>/, 'the first paint already carries the loading bar');
   console.log('review page settings tests: PASS');

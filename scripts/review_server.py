@@ -1474,6 +1474,7 @@ def _apply_flags(song):
             continue
         row["phone_flag"] = review_remote.public_flag(flags[-1])
         row["phone_flag_count"] = len(flags)
+        row["phone_flag_ids"] = [flag["flag_id"] for flag in flags]
         row["review"], row["risk"], row["risk_basis"] = "REVIEW", "high", "phone-flag"
         row["reason_codes"] = [*row.get("reason_codes", []), "phone-flag"]
         row["reason"] = ",".join(str(code) for code in row["reason_codes"])
