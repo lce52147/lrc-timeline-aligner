@@ -1486,7 +1486,12 @@ def _apply_flags(song):
 
 def _record_flag(song, body, kind):
     """POST /api/song/N/flag: append one phone flag. The client's flag_id makes it idempotent; a stale lrc_sha256 is kept and marked."""
-    fields, problem = review_remote.validate_flag(body)
+    claimed = body.get("song_id")
+    if not isinstance(claimed, str) or not claimed:
+        return 400, {"error": "song_id is required (the song_id of the lookup)"}
+    if not _same_report(claimed, song["report"]):
+        return 409, {"error": "the song list changed; look the song up again", "code": "song_changed"}
+    fields, problem = review_remote.validate_flag({key: value for key, value in body.items() if key != "song_id"})
     if problem:
         return 400, {"error": problem}
     path = review_remote.flags_path(song["edits"])
@@ -1502,9 +1507,11 @@ def _record_flag(song, body, kind):
 
 def _resolve_flag(song, body, kind):
     """POST /api/song/N/flag-resolve {flag_id}: append a resolve record (the flag line stays). Resolving twice is one record."""
-    flag_id = body.get("flag_id") if set(body) == {"flag_id"} else None
+    flag_id = body.get("flag_id") if set(body) - {"song_id"} == {"flag_id"} else None
     if not isinstance(flag_id, str):
         return 400, {"error": "body must be {flag_id}"}
+    if "song_id" in body and not _same_report(body["song_id"], song["report"]):
+        return 409, {"error": "the song list changed; nothing was written", "code": "song_changed"}
     path = review_remote.flags_path(song["edits"])
     records = review_remote.read_records(path)
     if not any(record.get("type") == "flag" and record.get("flag_id") == flag_id for record in records):
@@ -3027,15 +3034,15 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         return getattr(self.server, "remote_hosts", None) or {}
 
     def _classify(self):
-        """Remote mode off: today's rule (Host is exactly 127.0.0.1:<port>). On: an allowlisted Host is remote; a request that carries a reverse proxy's
-        marks (X-Forwarded-*, Tailscale-*) is never local, so a tailnet client cannot pass as the local page by sending Host: 127.0.0.1."""
+        """A request that carries a reverse proxy's marks (X-Forwarded-*, Forwarded, Tailscale-*) is never local, remote mode on or off, so a tailnet
+        client cannot pass as the local page by sending Host: 127.0.0.1 (a real local browser or CLI sends none). Otherwise: an allowlisted Host
+        (remote mode on only) is remote; today's rule (Host is exactly 127.0.0.1:<port>) is local."""
         host = self.headers.get("Host", "")
         hosts = self._remote_hosts()
-        if hosts:
-            if host.lower() in hosts:
-                return "remote"
-            if review_remote.is_proxied(self.headers):
-                return None
+        if hosts and host.lower() in hosts:
+            return "remote"
+        if review_remote.is_proxied(self.headers):
+            return None
         return "local" if host == f"127.0.0.1:{self.server.server_port}" else None
 
     def _host_ok(self):
@@ -3295,7 +3302,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             song = store.song(index)
             entries = [{"entry": row["entry"], "line_key": row.get("line_key"), "cs": row.get("current_cs"), "lines": list(row.get("lyrics") or [])} for row in song.get("rows", [])]
             text = _strip_marks(raw)[0].decode("utf-8", "replace").lstrip("\ufeff")
-            payload = {"index": index, "song": song["song"], "lrc_sha256": sha, "lrc_text": text, "entries": entries,
+            payload = {"index": index, "song_id": str(song["report"]), "song": song["song"], "lrc_sha256": sha, "lrc_text": text, "entries": entries,
                        "has_flags": bool((song.get("flags") or {}).get("active"))}
         self._send(200, _json_bytes(payload), "application/json; charset=utf-8", etag)
 

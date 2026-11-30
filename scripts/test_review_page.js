@@ -464,7 +464,7 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
     assert.match(orphan.innerHTML, /找不到對應的句子[^<]*消失/);
     resolvePosts.length = 0;
     orphan.children[0].dispatch('click'); await flush();
-    assert.deepEqual(resolvePosts, [{flag_id:'f9'}], 'its button clears it with a resolve record');
+    assert.deepEqual(resolvePosts, [{song_id:'demo', flag_id:'f9'}], 'its button clears it with a resolve record that names the song');
     test.state.rows.pop(); test.state.songs[0].detail.flags = {active:0, unmatched:[]};
     delete song.detail.flags;
     Object.assign(row, {review:'REVIEW', risk:'normal'});

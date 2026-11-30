@@ -290,7 +290,7 @@ class RemoteServerBase(unittest.TestCase):
 
     def flag_body(self, flag_id="flag-0001-aaaa", row=0, **extra):
         detail = self.detail()
-        base = {"flag_id": flag_id, "line_key": detail["rows"][row]["line_key"], "entry": detail["rows"][row]["entry"], "position_s": 1.25,
+        base = {"song_id": detail["report"], "flag_id": flag_id, "line_key": detail["rows"][row]["line_key"], "entry": detail["rows"][row]["entry"], "position_s": 1.25,
                 "lrc_sha256": detail["base_sha256"], "device": "XQ-FS72"}
         return {**base, **extra}
 
@@ -407,8 +407,26 @@ class RemoteOffTests(RemoteServerBase):
         self.assertEqual(self.request("GET", "/api/songs", host=REMOTE, token="")[0], 403)
         self.assertFalse(self.token_file.exists())
         self.assertEqual(self.as_local("GET", "/api/songs")[0], 200)
-        # proxy marks only matter once remote mode is on: today's local behaviour is untouched
-        self.assertEqual(self.request("GET", "/api/songs", token="local-token", headers=PROXY)[0], 200)
+        # without proxy marks today's local behaviour is untouched
+        self.assertEqual(self.request("GET", "/api/songs", token="local-token")[0], 200)
+
+    def test_proxied_request_with_a_local_host_is_refused_when_remote_is_off(self) -> None:
+        # a tailnet client behind a still-present serve entry forges Host: 127.0.0.1:<port>; the proxy marks make it non-local
+        marks = ({"X-Forwarded-For": "100.99.211.103"}, {"X-Forwarded-Host": REMOTE}, {"Forwarded": "for=1.2.3.4"}, {"Tailscale-User-Login": "me@example.com"}, PROXY)
+        body = self.flag_body("flag-off-0001")
+        self.server.hot = mock.MagicMock()
+        self.server.hot.info.return_value = {"x": 1}
+        calls = (("GET", "/api/admin/version", None), ("POST", "/api/admin/hot-update", None), ("POST", "/api/admin/shutdown", None), ("GET", "/api/songs", None),
+                 ("GET", "/api/song/0", None), ("POST", "/api/song/0/save", {"base_sha256": "0" * 64, "edits": []}), ("POST", "/api/song/0/flag", body),
+                 ("GET", "/api/remote/lookup?file=Song%20One.flac", None))
+        for headers in marks:
+            for method, path, payload in calls:
+                with self.subTest(headers=sorted(headers), path=path):
+                    origin = f"http://{self.local}" if method == "POST" else None
+                    self.assertEqual(self.request(method, path, token="local-token", origin=origin, body=payload, headers=headers)[0], 403)
+        self.assertFalse(self.flag_file().exists())
+        self.assertFalse(self.server.hot.request.called)
+        self.assertEqual(self.as_local("GET", "/api/admin/version")[0], 200)  # no proxy marks: unchanged
 
     def test_pairing_reports_off_and_reset_is_refused(self) -> None:
         status, _h, data = self.as_local("GET", "/api/remote/pairing")
@@ -565,6 +583,48 @@ class FlagTests(RemoteServerBase):
         # absent Origin is allowed only for flags: every other write still needs the page's own origin
         self.assertEqual(self.request("POST", "/api/song/0/flag-resolve", host=REMOTE, token=self.server.remote_token, body={"flag_id": "flag-orig-0001"}, headers=PROXY)[0], 403)
         self.assertEqual(self.request("POST", "/api/song/0/decision", host=REMOTE, token=self.server.remote_token, body={"entry": 1, "decision": "keep"}, headers=PROXY)[0], 403)
+
+    def test_flag_for_a_song_that_moved_is_refused_and_lands_after_a_new_lookup(self) -> None:
+        looked_up = json.loads(self.request("GET", "/api/remote/lookup?file=Song%20One.flac", host=REMOTE, token=self.server.remote_token, headers=PROXY)[2])
+        self.assertEqual((looked_up["index"], looked_up["song_id"]), (0, self.detail()["report"]))
+        # the list is rebuilt and a new song sorts before the looked-up one: index 0 is now another song
+        other_audio = self.root / "A Other.flac"
+        other_audio.write_bytes(b"x")
+        other_lrc = self.root / "A Other.lrc"
+        other_lrc.write_bytes(self.original)
+        other = self.root / "A Other.align-report.json"
+        data = json.loads(self.report.read_text(encoding="utf-8"))
+        data.update(audio_path=str(other_audio), output_path=str(other_lrc))
+        other.write_text(json.dumps(data), encoding="utf-8")
+        self.server.store = review_server.ReviewStore(self.root, [other, self.report])
+        body = {**self.flag_body("flag-moved-001"), "song_id": looked_up["song_id"], "lrc_sha256": looked_up["lrc_sha256"]}
+        status, _h, data = self.flag(body)
+        self.assertEqual((status, json.loads(data)["code"]), (409, "song_changed"))
+        self.assertEqual(sorted(path.name for path in self.root.glob("*.review-flags.jsonl")), [])
+        again = json.loads(self.request("GET", "/api/remote/lookup?file=Song%20One.flac", host=REMOTE, token=self.server.remote_token, headers=PROXY)[2])
+        self.assertEqual((again["index"], again["song_id"]), (1, looked_up["song_id"]))
+        retry = self.request("POST", f"/api/song/{again['index']}/flag", host=REMOTE, token=self.server.remote_token, body={**body, "song_id": again["song_id"]}, headers=PROXY)
+        self.assertEqual(retry[0], 200)
+        self.assertEqual([path.name for path in self.root.glob("*.review-flags.jsonl")], ["Song One.review-flags.jsonl"])
+        self.assertEqual(self.request("POST", f"/api/song/{again['index']}/flag", host=REMOTE, token=self.server.remote_token, body={**body, "song_id": again["song_id"]}, headers=PROXY)[0], 200)
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_flag_requires_song_id(self) -> None:
+        body = self.flag_body("flag-nosong-01")
+        del body["song_id"]
+        self.assertEqual(self.flag(body)[0], 400)
+        self.assertEqual(self.flag({**body, "song_id": ""})[0], 400)
+        self.assertEqual(self.flag({**body, "song_id": 5})[0], 400)
+        self.assertEqual(self.flag({**body, "song_id": str(self.root / "elsewhere.align-report.json")})[0], 409)
+        self.assertFalse(self.flag_file().exists())
+
+    def test_resolve_checks_song_id_when_sent(self) -> None:
+        self.flag(self.flag_body("flag-rsid-0001"))
+        before = self.flag_file().read_bytes()
+        status, _h, data = self.as_local("POST", "/api/song/0/flag-resolve", {"flag_id": "flag-rsid-0001", "song_id": str(self.root / "elsewhere.align-report.json")})
+        self.assertEqual((status, json.loads(data)["code"]), (409, "song_changed"))
+        self.assertEqual(self.flag_file().read_bytes(), before)
+        self.assertEqual(self.as_local("POST", "/api/song/0/flag-resolve", {"flag_id": "flag-rsid-0001", "song_id": self.detail()["report"]})[0], 200)
 
     def test_stale_sha_is_accepted_and_recorded(self) -> None:
         status, _h, data = self.flag(self.flag_body("flag-stale-001", lrc_sha256="0" * 64))

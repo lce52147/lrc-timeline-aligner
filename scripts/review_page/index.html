@@ -1397,7 +1397,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     try {
       const before = seenGeneration;
       let last = null;
-      for (const id of ids) last = await api('/api/song/' + song.index + '/flag-resolve', {method:'POST', body:JSON.stringify({flag_id:id})});
+      for (const id of ids) last = await api('/api/song/' + song.index + '/flag-resolve', {method:'POST', body:JSON.stringify({song_id:draftId(song), flag_id:id})});
       if (last && last.generation != null && before !== null && last.generation === before + ids.length) seenGeneration = last.generation;  // our own bumps are not outside changes
       await refreshSong(song.index);
     } catch (error) { state.error = '清除標記失敗：' + error.message; render(); }

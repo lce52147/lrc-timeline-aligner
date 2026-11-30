@@ -122,6 +122,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Prefetch
 2. 一次性的 Tailscale 設定（**只限 tailnet，不要用 `funnel`**；`58400` 是 Review LRC 的埠號）：
    `tailscale serve --bg --https=8446 http://127.0.0.1:58400`
    要取消時：`tailscale serve --https=8446 off`（只會移除這一條）。
+   不用遠端連線的時候請一定把這一條移除（`tailscale serve --https=8446 off`）：遠端模式關閉時，伺服器會拒絕任何帶有反向代理標記（`X-Forwarded-*`、`Forwarded`、`Tailscale-*`）的請求（403），即使它把 Host 寫成 `127.0.0.1`；本機瀏覽器和命令列不會送這些標頭，所以本機使用完全不受影響。
 
 開啟方式：在這台電腦的審核頁按右上角「手機／遠端連線」，會顯示遠端網址（`https://<名稱>:8446/#t=<遠端 token>`）、複製鈕和兩個 QR code（一個是網址，一個是給 Chtholly app 配對的 `chtholly://pair?...`），也可以按「重設遠端 token」讓舊 token 立刻失效。遠端 token 存在 `outputs\review_remote_token.txt`（已被 git 忽略，等於密碼，不要傳給別人）。
 
@@ -129,7 +130,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Prefetch
 
 ### 備份人工修改（選用）
 
-`python scripts\review_backup.py --report-dir outputs\reports --dest <備份資料夾>` 會把報告指向的所有 `.lrc`、審核紀錄（`.review-edits.json`、決定、標記、讀音）、`.orig-*.bak`／`.pre-s2tw-*.bak` 和共用讀音字典複製到 `<備份資料夾>\YYYYMMDD\`，並附 `manifest.json`（路徑、大小、sha256）。沒有改動的檔案用硬連結，所以每份快照都是完整的；超過 `--keep-days`（預設 30）的快照會被清掉（只清它自己建立的，且一定留最新一份）。來源只讀不寫；失敗時結束碼不是 0，並寫進 `<備份資料夾>\review_backup.log`。排程時請用 `pythonw.exe`，不會跳出視窗。
+`python scripts\review_backup.py --report-dir outputs\reports --dest <備份資料夾>` 會把報告指向的所有 `.lrc`、審核紀錄（`.review-edits.json`、決定、標記、讀音）、`.orig-*.bak`／`.pre-s2tw-*.bak` 和共用讀音字典複製到 `<備份資料夾>\YYYYMMDD\`，並附 `manifest.json`（路徑、大小、sha256）。沒有改動的檔案用硬連結，所以每份快照都是完整的；超過 `--keep-days`（預設 30）的快照會被清掉（只清它自己建立的，且一定留最新一份）。讀不到的來源檔（例如被別的程式鎖住）不會被丟掉：會把前一份快照裡的那份複本帶進新快照，manifest 標成 `kept-previous`（沒有前一份就標 `missing-error`），結束碼為 1；清除舊快照時，一定保留仍持有某個檔案最後一份好複本的那份快照。來源只讀不寫；失敗時結束碼不是 0，並寫進 `<備份資料夾>\review_backup.log`。排程時請用 `pythonw.exe`，不會跳出視窗。
 
 ### 審核頁快捷鍵
 
