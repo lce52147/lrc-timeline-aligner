@@ -113,6 +113,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Prefetch
 
 之後想再審，雙擊 `Review LRC.bat` 會打開所有跑過的歌：左側上方是「待確認」，還有句子沒審；下方是「已確認」，已經審完，點標題可以收合。把資料夾、FLAC 或 LRC 拖到 `Review LRC.bat`，則審核那裡的檔案。關掉黑色的主控台視窗就會停止審核頁。
 
+### 用手機或另一台電腦審核（選用，只在 Tailscale 網路內）
+
+預設完全不變：審核頁只綁 `127.0.0.1`，只有這台電腦能開。要從手機或公司電腦審核，需要兩步（都不會影響 `Review LRC.bat` 的用法）：
+
+1. 啟動前設好環境變數（網址換成你這台電腦的 Tailscale 名稱；port 要和下一步一致）：
+   `setx LRC_REVIEW_REMOTE_HOSTS "<電腦名稱>.<tailnet>.ts.net:8446"`，然後重開 Review LRC。也可以直接用 `python scripts\review_server.py --remote-host <電腦名稱>.<tailnet>.ts.net:8446`（可重複）。啟動時主控台會多印一行遠端網址（不含 token）。
+2. 一次性的 Tailscale 設定（**只限 tailnet，不要用 `funnel`**；`58400` 是 Review LRC 的埠號）：
+   `tailscale serve --bg --https=8446 http://127.0.0.1:58400`
+   要取消時：`tailscale serve --https=8446 off`（只會移除這一條）。
+
+開啟方式：在這台電腦的審核頁按右上角「手機／遠端連線」，會顯示遠端網址（`https://<名稱>:8446/#t=<遠端 token>`）、複製鈕和兩個 QR code（一個是網址，一個是給 Chtholly app 配對的 `chtholly://pair?...`），也可以按「重設遠端 token」讓舊 token 立刻失效。遠端 token 存在 `outputs\review_remote_token.txt`（已被 git 忽略，等於密碼，不要傳給別人）。
+
+遠端頁面可以審核、儲存、標讀音、轉換和匯出；**不能**關閉伺服器、熱更新、選檔、匯入或啟動對齊。窄螢幕（手機）左側清單會收起來，頂端改成下拉選單選歌。手機上的「標記這句」會顯示成紅色「手機標記」，那句會排在待審最前面並計入剩餘句數；「清除標記」只會新增一筆解除紀錄，不會刪掉原本的標記（存在 `<歌名>.review-flags.jsonl`）。
+
+### 備份人工修改（選用）
+
+`python scripts\review_backup.py --report-dir outputs\reports --dest <備份資料夾>` 會把報告指向的所有 `.lrc`、審核紀錄（`.review-edits.json`、決定、標記、讀音）、`.orig-*.bak`／`.pre-s2tw-*.bak` 和共用讀音字典複製到 `<備份資料夾>\YYYYMMDD\`，並附 `manifest.json`（路徑、大小、sha256）。沒有改動的檔案用硬連結，所以每份快照都是完整的；超過 `--keep-days`（預設 30）的快照會被清掉（只清它自己建立的，且一定留最新一份）。來源只讀不寫；失敗時結束碼不是 0，並寫進 `<備份資料夾>\review_backup.log`。排程時請用 `pythonw.exe`，不會跳出視窗。
+
 ### 審核頁快捷鍵
 
 | 按鍵 | 作用 |
