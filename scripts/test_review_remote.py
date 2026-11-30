@@ -513,7 +513,7 @@ class LookupTests(RemoteServerBase):
         payload = json.loads(data)
         detail = self.detail()
         self.assertEqual((payload["index"], payload["song"], payload["lrc_sha256"]), (0, "Song One", detail["base_sha256"]))
-        self.assertRegex(headers["ETag"], r'^"%s-0-[0-9a-f]{12}"$' % detail["base_sha256"])
+        self.assertRegex(headers["ETag"], r'^"%s-0-[0-9a-f]{12}-f0"$' % detail["base_sha256"])
         self.assertIn("[00:01.00]one", payload["lrc_text"])
         self.assertFalse(payload["lrc_text"].startswith("\ufeff"))
         self.assertEqual([item["entry"] for item in payload["entries"]], [1, 2, 3, 4])
@@ -534,6 +534,18 @@ class LookupTests(RemoteServerBase):
         status, _h, data = self.lookup("file=Song One.flac", **{"If-None-Match": tag})
         self.assertEqual(status, 200)
         self.assertNotEqual(json.loads(data)["lrc_sha256"], sha)
+
+    def test_etag_changes_when_the_flag_state_changes(self) -> None:
+        _s, headers, data = self.lookup("file=Song One.flac")
+        first, etag = json.loads(data), headers["ETag"]
+        self.assertFalse(first["has_flags"])
+        landed = self.request("POST", f"/api/song/{first['index']}/flag", host=REMOTE, token=self.server.remote_token, body={**self.flag_body("flag-etag-0002"), "song_id": first["song_id"], "lrc_sha256": first["lrc_sha256"]}, headers=PROXY)
+        self.assertEqual(landed[0], 200)
+        status, headers2, data2 = self.lookup("file=Song One.flac", **{"If-None-Match": etag})
+        self.assertEqual(status, 200, "a new flag state must not be answered with 304")
+        self.assertTrue(json.loads(data2)["has_flags"])
+        self.assertNotEqual(headers2["ETag"], etag)
+        self.assertEqual(self.lookup("file=Song One.flac", **{"If-None-Match": headers2["ETag"]})[0], 304)
 
     def test_a_caching_client_gets_the_new_index_after_a_resort(self) -> None:
         status, headers, data = self.lookup("file=Song One.flac")

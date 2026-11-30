@@ -3326,7 +3326,9 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             song_id = str(song["report"])
             # The validator covers what the 200 body says besides the text: a re-sort changes the index and the song identity, and a client
             # that kept the old validator must get the new body, not a 304 that leaves it with a stale index.
-            tag = f"{sha}-{index}-{hashlib.sha256(song_id.encode('utf-8', 'surrogatepass')).hexdigest()[:12]}"
+            song = store.song(index)
+            has_flags = bool((song.get("flags") or {}).get("active"))  # part of the 200 body, so part of the validator
+            tag = f"{sha}-{index}-{hashlib.sha256(song_id.encode('utf-8', 'surrogatepass')).hexdigest()[:12]}-f{int(has_flags)}"
             etag = {"ETag": f'"{tag}"'}
             wanted = self.headers.get("If-None-Match", "").strip()
             if wanted.startswith("W/"):
@@ -3334,11 +3336,10 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             if wanted.strip('"') == tag:
                 self._send(304, b"", "application/json; charset=utf-8", etag)
                 return
-            song = store.song(index)
             entries = [{"entry": row["entry"], "line_key": row.get("line_key"), "cs": row.get("current_cs"), "lines": list(row.get("lyrics") or [])} for row in song.get("rows", [])]
             text = _strip_marks(raw)[0].decode("utf-8", "replace").lstrip("\ufeff")
             payload = {"index": index, "song_id": song_id, "song": song["song"], "lrc_sha256": sha, "lrc_text": text, "entries": entries,
-                       "has_flags": bool((song.get("flags") or {}).get("active"))}
+                       "has_flags": has_flags}
         self._send(200, _json_bytes(payload), "application/json; charset=utf-8", etag)
 
     def do_POST(self):
