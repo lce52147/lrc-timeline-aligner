@@ -29,6 +29,8 @@ import harmony_candidates
 import paren_flag_marks
 import review_hot_update
 import review_presentation
+import review_remote
+import qr_encoder
 import zh_traditional
 import runtime_paths
 from lrc_manual_edits import review_artifact_paths
@@ -1451,7 +1453,68 @@ def _song_payload(report_path, report, anchor=None):
     _apply_paren_marks(payload)
     _apply_harmony(payload, {_sha256_bytes(current_raw), _sha256_bytes(reference_raw)} if current_raw else ())
     _apply_romaji(payload)
+    _apply_flags(payload)
     return payload
+
+
+def _apply_flags(song):
+    """Phone flags (the .review-flags.jsonl sidecar) -> rows. A flagged line is a review line even when the aligner did not mark it, ranked
+    first (``phone_flag``); a flag whose line is gone is listed in ``flags.unmatched`` for the song header instead of being dropped."""
+    song["flags"] = {"active": 0, "unmatched": []}
+    try:
+        active = review_remote.active_flags(review_remote.read_records(review_remote.flags_path(song["edits"])))
+    except (KeyError, ValueError, OSError):
+        return
+    if not active:
+        return
+    bound, unmatched = review_remote.bind_flags(song.get("rows", []), active)
+    for row in song.get("rows", []):
+        flags = bound.get(row["entry"])
+        if not flags:
+            continue
+        row["phone_flag"] = review_remote.public_flag(flags[-1])
+        row["phone_flag_count"] = len(flags)
+        row["review"], row["risk"], row["risk_basis"] = "REVIEW", "high", "phone-flag"
+        row["reason_codes"] = [*row.get("reason_codes", []), "phone-flag"]
+        row["reason"] = ",".join(str(code) for code in row["reason_codes"])
+        row["reason_kind"] = review_presentation.KIND_DETECTED
+        row["reason_text"] = "手機標記：" + (flags[-1].get("note") or "你在手機上標記了這句")
+    song["review_rows"] = sum(row.get("review") == "REVIEW" for row in song.get("rows", []))
+    song["flags"] = {"active": len(active), "unmatched": [{**review_remote.public_flag(flag), "line_key": flag.get("line_key"), "entry": flag.get("entry")} for flag in unmatched]}
+
+
+def _record_flag(song, body, kind):
+    """POST /api/song/N/flag: append one phone flag. The client's flag_id makes it idempotent; a stale lrc_sha256 is kept and marked."""
+    fields, problem = review_remote.validate_flag(body)
+    if problem:
+        return 400, {"error": problem}
+    path = review_remote.flags_path(song["edits"])
+    if any(record.get("flag_id") == fields["flag_id"] and record.get("type") == "flag" for record in review_remote.read_records(path)):
+        return 200, {"flag_id": fields["flag_id"], "duplicate": True}
+    record = review_remote.flag_record(fields, song.get("base_sha256"), kind)
+    try:
+        review_remote.append_record(path, record)
+    except OSError as exc:
+        return 500, {"error": f"cannot record flag: {exc}"}
+    return 200, {"flag_id": fields["flag_id"], "duplicate": False, "stale": record["stale"], "_changed": True}
+
+
+def _resolve_flag(song, body, kind):
+    """POST /api/song/N/flag-resolve {flag_id}: append a resolve record (the flag line stays). Resolving twice is one record."""
+    flag_id = body.get("flag_id") if set(body) == {"flag_id"} else None
+    if not isinstance(flag_id, str):
+        return 400, {"error": "body must be {flag_id}"}
+    path = review_remote.flags_path(song["edits"])
+    records = review_remote.read_records(path)
+    if not any(record.get("type") == "flag" and record.get("flag_id") == flag_id for record in records):
+        return 404, {"error": "unknown flag"}
+    if any(record.get("type") == "resolve" and record.get("flag_id") == flag_id for record in records):
+        return 200, {"flag_id": flag_id, "duplicate": True, "_changed": True}
+    try:
+        review_remote.append_record(path, review_remote.resolve_record(flag_id))
+    except OSError as exc:
+        return 500, {"error": f"cannot record resolve: {exc}"}
+    return 200, {"flag_id": flag_id, "duplicate": False, "_changed": True}
 
 
 def _song_stub(report_path, error):
@@ -2592,7 +2655,7 @@ def _folder_file_matters(name):
 _OWN_LOGS = {"export.log", "export-log.jsonl"}  # written by the server itself; never a reason to refresh
 # Sidecars the server writes beside a song (first save, every save, every decision): each belongs to its song (see _song_files),
 # so a folder listing must not count them as unknown files - that made the first save after a poll rescan every report.
-_SIDECAR_SUFFIXES = (".auto.lrc", ".review-edits.json", ".review-decisions.jsonl", ".paren_flags.json", ".harmony_cands.json")
+_SIDECAR_SUFFIXES = (".auto.lrc", ".review-edits.json", ".review-decisions.jsonl", review_remote.FLAGS_SUFFIX, ".paren_flags.json", ".harmony_cands.json")
 
 
 def _song_sidecars(song):
@@ -2601,6 +2664,7 @@ def _song_sidecars(song):
     edits = str(song.get("edits") or "")
     if edits.endswith(".review-edits.json"):
         keys.append(edits[:-len(".review-edits.json")] + ".review-decisions.jsonl")
+        keys.append(edits[:-len(".review-edits.json")] + review_remote.FLAGS_SUFFIX)
     if song.get("audio_path"):  # lyricsee's optional flag file beside the audio
         audio = pathlib.Path(song["audio_path"])
         keys.append(str(audio.with_name(audio.stem + ".paren_flags.json")))
@@ -2956,15 +3020,52 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
         return
 
+    _kind = None  # "local" | "remote" | None, decided from the Host header by _check_host
+
+    def _remote_hosts(self):
+        return getattr(self.server, "remote_hosts", None) or {}
+
+    def _classify(self):
+        """Remote mode off: today's rule (Host is exactly 127.0.0.1:<port>). On: an allowlisted Host is remote; a request that carries a reverse proxy's
+        marks (X-Forwarded-*, Tailscale-*) is never local, so a tailnet client cannot pass as the local page by sending Host: 127.0.0.1."""
+        host = self.headers.get("Host", "")
+        hosts = self._remote_hosts()
+        if hosts:
+            if host.lower() in hosts:
+                return "remote"
+            if review_remote.is_proxied(self.headers):
+                return None
+        return "local" if host == f"127.0.0.1:{self.server.server_port}" else None
+
     def _host_ok(self):
-        return self.headers.get("Host", "") == f"127.0.0.1:{self.server.server_port}"
+        self._kind = self._classify()
+        return self._kind is not None
+
+    def _own_token(self):
+        """The token this request must carry: the remote one on an allowlisted Host, the per-launch one on the local Host."""
+        token = getattr(self.server, "remote_token", "") if self._kind == "remote" else self.server.token
+        return token or None
 
     def _token_header_ok(self):
-        return _safe_compare(self.headers.get("X-Review-Token", ""), self.server.token)
+        token = self._own_token()
+        return token is not None and _safe_compare(self.headers.get("X-Review-Token", ""), token)
 
     def _token_query_ok(self, query):
         values = urllib.parse.parse_qs(query).get("t", [])
-        return bool(values) and _safe_compare(values[0], self.server.token)
+        token = self._own_token()
+        return bool(values) and token is not None and _safe_compare(values[0], token)
+
+    def _origin_ok(self, allow_absent=False):
+        """A page's own origin: http://127.0.0.1:<port> locally, https://<allowed host> remotely. Absent only where the caller says (the app's flags)."""
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return allow_absent
+        if self._kind == "local":
+            return origin == f"http://127.0.0.1:{self.server.server_port}"
+        return origin == self._remote_hosts().get(self.headers.get("Host", "").lower())
+
+    def _forbidden(self):
+        self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
 
     def _send(self, status, data=b"", content_type="application/octet-stream", extra=None, head=False):
         self.send_response(status)
@@ -2992,7 +3093,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
 
     def _admin_ok(self):
         """Admin endpoints (hot update) are for the local CLI: loopback peer, our own Host, and no Origin (a browser page always sends one)."""
-        if getattr(self.server, "hot", None) is None or self.client_address[0] != "127.0.0.1" or self.headers.get("Origin") is not None:
+        if getattr(self.server, "hot", None) is None or self._kind != "local" or self.client_address[0] != "127.0.0.1" or self.headers.get("Origin") is not None:
             self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
             return False
         return True
@@ -3000,7 +3101,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
     def _shutdown(self):
         """POST /api/admin/shutdown: loopback peer, our own Host, the token, and an Origin that is either absent (the CLI) or this page's own."""
         origin = self.headers.get("Origin")
-        if self.client_address[0] != "127.0.0.1" or not self._token_header_ok() or (origin is not None and origin != f"http://127.0.0.1:{self.server.server_port}"):
+        if self._kind != "local" or self.client_address[0] != "127.0.0.1" or not self._token_header_ok() or (origin is not None and origin != f"http://127.0.0.1:{self.server.server_port}"):
             self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
             return
         reason = review_hot_update.shutdown_reason(self.server)
@@ -3084,8 +3185,19 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                 self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
                 return
             runner = getattr(self.server, "jobs", None)
+            if self._kind == "remote":
+                runner = None  # aligning and importing touch the PC's files and start processes: never offered to a remote page
             self._json(200, {"import_enabled": runner is not None and not self.server.store.read_only,
                              "jobs": runner.snapshot() if runner is not None else []})
+            return
+        if parsed.path == "/api/remote/lookup":
+            self._lookup(parsed.query)
+            return
+        if parsed.path == "/api/remote/pairing":
+            if self._kind != "local" or not self._token_header_ok():
+                self._forbidden()
+                return
+            self._json(200, self._pairing())
             return
         if parsed.path == "/api/excluded":
             if not self._token_header_ok():
@@ -3129,6 +3241,62 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         self._send(405, b"method not allowed\n", "text/plain; charset=utf-8")
 
     _IMPORT_POSTS = ("/api/pick", "/api/import/inspect", "/api/import/lyrics", "/api/jobs")
+    _LOCAL_ONLY_POSTS = ("/api/remote/reset-token",)  # the pairing panel: never from a remote page
+
+    def _pairing(self):
+        server = self.server
+        hosts = self._remote_hosts()
+        info = review_remote.pairing_info(hosts, getattr(server, "remote_token", ""), server.server_port)
+        if info["enabled"]:
+            info["qr_url_svg"] = qr_encoder.svg(info["url"])
+            info["qr_app_svg"] = qr_encoder.svg(info["app_link"])
+        return info
+
+    def _lookup(self, query):
+        """GET /api/remote/lookup: the phone app asks for the LRC of the song it is playing. Token only (a read has no Origin)."""
+        if not self._token_header_ok():
+            self._forbidden()
+            return
+        values = urllib.parse.parse_qs(query)
+        def field(name):
+            return values.get(name, [""])[0]
+        store = self.server.store
+        with store.lock:
+            index, candidates = review_remote.match_song(store.songs, field("file"), field("title"), field("artist"), field("duration_ms") or None)
+            if index is None:
+                if candidates:
+                    self._json(409, {"error": "more than one song matches", "code": "ambiguous", "candidates": candidates})
+                else:
+                    self._json(404, {"error": "no song matches", "code": "no_match"})
+                return
+            song = store.cached_song(index)
+            output = song.get("output")
+            if output is None or not pathlib.Path(output).is_file():
+                self._json(404, {"error": "lrc-missing", "code": "lrc_missing", "index": index, "song": song["song"]})
+                return
+            refusal = _encoding_refusal(pathlib.Path(output))
+            if refusal:
+                self._json(*refusal)
+                return
+            try:
+                raw = _read_lrc(output)
+            except LrcDecodeError:
+                self._json(403, {"error": "lrc-undecodable", "code": "lrc_undecodable", "index": index})
+                return
+            sha = _sha256_bytes(raw)
+            etag = {"ETag": f'"{sha}"'}
+            wanted = self.headers.get("If-None-Match", "").strip()
+            if wanted.startswith("W/"):
+                wanted = wanted[2:]
+            if wanted.strip('"') == sha:
+                self._send(304, b"", "application/json; charset=utf-8", etag)
+                return
+            song = store.song(index)
+            entries = [{"entry": row["entry"], "line_key": row.get("line_key"), "cs": row.get("current_cs"), "lines": list(row.get("lyrics") or [])} for row in song.get("rows", [])]
+            text = _strip_marks(raw)[0].decode("utf-8", "replace").lstrip("\ufeff")
+            payload = {"index": index, "song": song["song"], "lrc_sha256": sha, "lrc_text": text, "entries": entries,
+                       "has_flags": bool((song.get("flags") or {}).get("active"))}
+        self._send(200, _json_bytes(payload), "application/json; charset=utf-8", etag)
 
     def do_POST(self):
         if not self._check_host():
@@ -3141,13 +3309,17 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/admin/shutdown":
             self._shutdown()
             return
-        match = re.fullmatch(r"/api/song/(\d+)/(save|decision|export|romaji|convert)", parsed.path)
+        match = re.fullmatch(r"/api/song/(\d+)/(save|decision|export|romaji|convert|flag|flag-resolve)", parsed.path)
         cancel = re.fullmatch(r"/api/jobs/([A-Za-z0-9_]+)/cancel", parsed.path)
-        if not match and not cancel and parsed.path not in self._IMPORT_POSTS:
+        local_only = cancel or parsed.path in self._IMPORT_POSTS or parsed.path in self._LOCAL_ONLY_POSTS
+        if not match and not local_only:
             self._send(404, b"not found\n", "text/plain; charset=utf-8")
             return
-        if not self._token_header_ok() or self.headers.get("Origin", "") != f"http://127.0.0.1:{self.server.server_port}":
-            self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
+        if local_only and self._kind != "local":
+            self._forbidden()  # a remote page may review and save; it may not import, align or pair
+            return
+        if not self._token_header_ok() or not self._origin_ok(allow_absent=bool(match and match.group(2) == "flag")):
+            self._forbidden()
             return
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             self._send(415, b"unsupported media type\n", "text/plain; charset=utf-8")
@@ -3182,9 +3354,17 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         with self.server.store.lock:
             lock_wait = round((time.perf_counter() - waited) * 1000)
             # A decision only appends to its log: it needs the rows already in memory, not a re-read of the report.
-            song = (self.server.store.cached_song if match.group(2) in ("decision", "romaji") else self.server.store.song)(int(match.group(1)))
+            song = (self.server.store.cached_song if match.group(2) in ("decision", "romaji", "flag", "flag-resolve") else self.server.store.song)(int(match.group(1)))
             if song is None or self.server.store.read_only:
                 self._json(403, {"error": "read-only"})
+                return
+            if match.group(2) in ("flag", "flag-resolve"):
+                status, result = (_record_flag if match.group(2) == "flag" else _resolve_flag)(song, body, self._kind)
+                if status == 200 and result.pop("_changed", False):
+                    result["generation"] = self.server.store.absorb_change(int(match.group(1)))
+                    if match.group(2) == "flag-resolve":
+                        result["song"] = _public_song(self.server.store.cached_song(int(match.group(1))), self.server.store.read_only)
+                self._json(status, result)
                 return
             # A song number is only a position in a list that can be re-sorted: the writes with no content check of their own
             # (decision, romaji, export) must name the song the page meant, and any other write may.
@@ -3240,6 +3420,13 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, payload)
 
     def _handle_import(self, path, cancel, body):
+        if path == "/api/remote/reset-token":
+            if not self._remote_hosts():
+                self._json(409, {"error": "remote mode is off"})
+                return
+            self.server.remote_token = review_remote.load_remote_token(rotate=True)
+            self._json(200, self._pairing())
+            return
         runner = getattr(self.server, "jobs", None)
         if runner is None or self.server.store.read_only:
             self._json(403, {"error": "import disabled"})
@@ -3448,7 +3635,8 @@ def bind_server(port, handler=None):
     return server
 
 
-def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=False, dump_summary=False, targets_file=None):
+def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=False, dump_summary=False, targets_file=None, remote_hosts=None):
+    remote_hosts = review_remote.parse_remote_hosts(remote_hosts or ())  # also reads LRC_REVIEW_REMOTE_HOSTS; a bad name stops the start before anything is bound
     report_dir = pathlib.Path(report_dir).expanduser().resolve() if report_dir else runtime_paths.reports_dir()
     explicit_targets = bool(targets) or targets_file is not None
     target_list = list(targets or [])
@@ -3497,12 +3685,16 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     server.store = store
     server.jobs = None if (read_only or os.environ.get("LRC_NO_REVIEW") == "1") else JobRunner(store, report_dir)
     server.token = (os.environ.get(review_hot_update.TOKEN_ENV) if handoff else "") or secrets.token_urlsafe(32)
+    server.remote_hosts = remote_hosts
+    server.remote_token = review_remote.load_remote_token() if remote_hosts else ""
     server.hot = review_hot_update.HotUpdater(server, log_dir=report_dir.parent, interval=float(os.environ.get("LRC_HOT_UPDATE_INTERVAL") or 5)) if os.environ.get("LRC_NO_HOT_UPDATE") != "1" else None
     if server.port_notice:
         print(server.port_notice, file=sys.stderr, flush=True)
     url = f"http://127.0.0.1:{server.server_port}/#t={urllib.parse.quote(server.token)}"
     print(json.dumps({"url": url, "token": server.token, "songs": len(store.songs), "excluded": len(store.excluded),
                       "excluded_files": [path.name for path in store.excluded]}, ensure_ascii=False), flush=True)
+    if remote_hosts and not handoff:
+        print("remote mode ON (the remote token is not printed; open the pairing panel on the local page): " + ", ".join(review_remote.base_urls(remote_hosts)), flush=True)
     if handoff:
         review_hot_update.replacement_bound()
     if not no_browser:
@@ -3535,8 +3727,10 @@ def main():
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--dump-summary", action="store_true")
     parser.add_argument("--targets-file", type=pathlib.Path)
+    parser.add_argument("--remote-host", action="append", default=[], metavar="NAME[:PORT]",
+                        help="allow remote requests that name this Host (a tailnet name behind `tailscale serve`); repeatable; also LRC_REVIEW_REMOTE_HOSTS")
     args = parser.parse_args()
-    return run_server(args.targets, args.report_dir, args.port, args.no_browser, args.read_only, args.dump_summary, args.targets_file)
+    return run_server(args.targets, args.report_dir, args.port, args.no_browser, args.read_only, args.dump_summary, args.targets_file, args.remote_host)
 
 
 if __name__ == "__main__":

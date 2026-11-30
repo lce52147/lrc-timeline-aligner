@@ -356,7 +356,7 @@ class HotUpdater:
                     fresh = review_server.bind_server(port)
                 else:
                     time.sleep(0.2)
-        for name in ("store", "jobs", "token", "port_notice", "hot"):
+        for name in ("store", "jobs", "token", "port_notice", "hot", "remote_hosts", "remote_token"):
             setattr(fresh, name, getattr(self.server, name, None))
         return fresh
 

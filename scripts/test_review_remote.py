@@ -1,0 +1,691 @@
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import qr_encoder
+import review_remote
+import review_server
+
+REMOTE = "pc.test.ts.net:8446"
+REMOTE_ORIGIN = "https://pc.test.ts.net:8446"
+PROXY = {"X-Forwarded-For": "100.99.211.103", "X-Forwarded-Host": REMOTE, "X-Forwarded-Proto": "https", "Tailscale-User-Login": "me@example.com"}
+
+
+class HostParsingTests(unittest.TestCase):
+    def test_names_ports_and_default_port(self) -> None:
+        hosts = review_remote.parse_remote_hosts(["PC.test.ts.net:8446"], env_value="other.ts.net, third.ts.net:443")
+        self.assertEqual(hosts["pc.test.ts.net:8446"], "https://pc.test.ts.net:8446")
+        self.assertEqual(hosts["other.ts.net"], "https://other.ts.net")
+        self.assertEqual(hosts["other.ts.net:443"], "https://other.ts.net")
+        self.assertEqual(hosts["third.ts.net"], "https://third.ts.net")
+        self.assertEqual(review_remote.parse_remote_hosts([], env_value=""), {})
+
+    def test_environment_variable_is_read_when_no_override(self) -> None:
+        with mock.patch.dict(os.environ, {review_remote.ENV_HOSTS: "env.ts.net:8446"}):
+            self.assertEqual(list(review_remote.parse_remote_hosts()), ["env.ts.net:8446"])
+
+    def test_unusable_entries_are_refused(self) -> None:
+        for bad in ("127.0.0.1", "127.0.0.1:58400", "localhost", "a.localhost", "10.0.0.5:8446", "bad host", "x.ts.net:0", "x.ts.net:99999", "-x.ts.net", "https://x.ts.net"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                review_remote.parse_remote_hosts([bad], env_value="")
+
+    def test_remote_token_is_persistent_and_rotates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sub" / "token.txt"
+            first = review_remote.load_remote_token(path)
+            self.assertGreaterEqual(len(first), 43)
+            self.assertEqual(review_remote.load_remote_token(path), first)
+            self.assertEqual(path.read_text(encoding="ascii").strip(), first)
+            rotated = review_remote.load_remote_token(path, rotate=True)
+            self.assertNotEqual(rotated, first)
+            self.assertEqual(review_remote.load_remote_token(path), rotated)
+            path.write_text("short", encoding="ascii")  # a damaged file is replaced, never trusted
+            self.assertGreaterEqual(len(review_remote.load_remote_token(path)), 43)
+
+    def test_token_file_is_ignored_by_git_and_outside_tracked_tree(self) -> None:
+        root = SCRIPTS.parent
+        if not (root / ".git").exists():
+            self.skipTest("not a git checkout")
+        result = subprocess.run(["git", "check-ignore", "-q", "outputs/review_remote_token.txt"], cwd=root, capture_output=True, creationflags=0x08000000 if os.name == "nt" else 0)
+        self.assertEqual(result.returncode, 0, "outputs/review_remote_token.txt must be git-ignored")
+
+
+class MatchSongTests(unittest.TestCase):
+    SONGS = [
+        {"song": "one", "audio_path": r"D:\Music\Album\01 Ｓong.flac", "duration_seconds": 200.0},
+        {"song": "two", "audio_path": "/m/Title.m4a", "duration_seconds": 100.0},
+        {"song": "three", "audio_path": "/m/other/Title.flac", "duration_seconds": 101.0},
+        {"song": "four", "audio_path": "/m/Tagged.flac", "duration_seconds": 180.0},
+        {"song": "five", "audio_path": "/m/Tagged2.flac", "duration_seconds": 250.0},
+    ]
+    TAGS = {"/m/Tagged.flac": ("Hello World", "Some Artist"), "/m/Tagged2.flac": ("Hello World", "Some Artist")}
+
+    def tags(self, path):
+        return self.TAGS.get(path.replace("\\", "/"), ("", ""))
+
+    def test_stem_match_is_case_folded_nfc_and_ignores_directory_and_extension(self) -> None:
+        for name in ("01 ｓong.FLAC", r"C:\x\01 Ｓong.flac", "/sdcard/Music/01 Ｓong.mp3", "01 Ｓong"):
+            with self.subTest(name=name):
+                self.assertEqual(review_remote.match_song(self.SONGS, file=name, tags=self.tags), (0, None))
+        composed, decomposed = "\u00e9", "e\u0301"
+        songs = [{"song": "x", "audio_path": f"/m/caf{composed}.flac", "duration_seconds": 1}]
+        self.assertEqual(review_remote.match_song(songs, file=f"CAF{decomposed}.flac", tags=self.tags), (0, None))
+
+    def test_a_shared_stem_is_ambiguous(self) -> None:
+        index, candidates = review_remote.match_song(self.SONGS, file="Title.flac", tags=self.tags)
+        self.assertIsNone(index)
+        self.assertEqual([item["index"] for item in candidates], [1, 2])
+
+    def test_title_and_artist_need_the_duration_within_two_seconds(self) -> None:
+        self.assertEqual(review_remote.match_song(self.SONGS, file="unknown.flac", title="hello world", artist="SOME ARTIST", duration_ms=180900, tags=self.tags), (3, None))
+        self.assertEqual(review_remote.match_song(self.SONGS, file="unknown.flac", title="Hello World", artist="Some Artist", duration_ms=250000, tags=self.tags), (4, None))
+        self.assertEqual(review_remote.match_song(self.SONGS, title="Hello World", artist="Some Artist", duration_ms=183100, tags=self.tags), (None, []))
+        both = review_remote.match_song(self.SONGS, title="Hello World", artist="Some Artist", tags=self.tags)  # no duration: both songs fit
+        self.assertEqual((both[0], [item["index"] for item in both[1]]), (None, [3, 4]))
+
+    def test_no_match(self) -> None:
+        self.assertEqual(review_remote.match_song(self.SONGS, file="nothing.flac", title="a", artist="b", duration_ms=1, tags=self.tags), (None, []))
+        self.assertEqual(review_remote.match_song(self.SONGS, tags=self.tags), (None, []))
+
+
+class QrTests(unittest.TestCase):
+    CAPACITY = {1: (19, 16, 13, 9), 2: (34, 28, 22, 16), 3: (55, 44, 34, 26), 4: (80, 64, 48, 36), 5: (108, 86, 62, 46),
+                6: (136, 108, 76, 60), 7: (156, 124, 88, 66), 8: (194, 154, 110, 86), 9: (232, 182, 132, 100), 10: (274, 216, 154, 122)}
+
+    def test_data_capacity_table_matches_the_standard(self) -> None:
+        for version, values in self.CAPACITY.items():
+            for level, expected in zip("LMQH", values):
+                self.assertEqual(qr_encoder.data_capacity(version, level), expected, (version, level))
+
+    @staticmethod
+    def _read_back(cells):
+        """A minimal reader: format info -> mask, unmask, zig-zag codewords, de-interleave, Reed-Solomon check, byte-mode payload."""
+        size = len(cells)
+        version = (size - 17) // 4
+        bits = 0
+        for i in range(0, 6):
+            bits |= cells[i][8] << i
+        bits |= cells[7][8] << 6 | cells[8][8] << 7 | cells[8][7] << 8
+        for i in range(9, 15):
+            bits |= cells[8][14 - i] << i
+        valid = {}
+        for ecc_bits in range(4):
+            for mask in range(8):
+                data = ecc_bits << 3 | mask
+                rem = data
+                for _ in range(10):
+                    rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+                valid[((data << 10) | rem) ^ 0x5412] = (ecc_bits, mask)
+        ecc_bits, mask = valid[bits]
+        level = {1: "L", 0: "M", 3: "Q", 2: "H"}[ecc_bits]
+        matrix = qr_encoder._Matrix(version)
+        matrix.draw_functions()
+        matrix.cells = [list(row) for row in cells]
+        matrix.apply_mask(mask)
+        stream, index = [], 0
+        for right in range(size - 1, 0, -2):
+            if right <= 6:
+                right -= 1
+            for vert in range(size):
+                for j in range(2):
+                    x, y = right - j, (size - 1 - vert) if ((right + 1) & 2) == 0 else vert
+                    if not matrix.reserved[y][x]:
+                        stream.append(int(matrix.cells[y][x]))
+        words = [int("".join(map(str, stream[i:i + 8])), 2) for i in range(0, len(stream) - 7, 8)]
+        row = qr_encoder._ECL_ROW[level]
+        blocks, ecc_len, raw = qr_encoder._BLOCKS[row][version], qr_encoder._ECC_PER_BLOCK[row][version], qr_encoder._raw_codewords(version)
+        short, short_len = blocks - raw % blocks, raw // blocks
+        lengths = [short_len + (0 if i < short else 1) for i in range(blocks)]
+        parts = [[] for _ in range(blocks)]
+        pos = 0
+        # data columns first, then ecc columns (the standard order)
+        data_len = [lengths[j] - ecc_len for j in range(blocks)]
+        for i in range(max(data_len)):
+            for j in range(blocks):
+                if i < data_len[j]:
+                    parts[j].append(words[pos])
+                    pos += 1
+        for i in range(ecc_len):
+            for j in range(blocks):
+                parts[j].append(words[pos])
+                pos += 1
+        divisor = qr_encoder._rs_divisor(ecc_len)
+        data = []
+        for j in range(blocks):
+            body, parity = parts[j][:data_len[j]], parts[j][data_len[j]:]
+            assert qr_encoder._rs_remainder(body, divisor) == parity, "Reed-Solomon check failed"
+            data += body
+        bit_text = "".join(f"{byte:08b}" for byte in data)
+        assert bit_text[:4] == "0100"
+        count_bits = 8 if version < 10 else 16
+        count = int(bit_text[4:4 + count_bits], 2)
+        payload = bytes(int(bit_text[4 + count_bits + 8 * i:4 + count_bits + 8 * i + 8], 2) for i in range(count))
+        return payload.decode("utf-8"), version, level
+
+    def test_matrices_read_back_for_every_level_and_version(self) -> None:
+        for level in "LMQH":
+            for version in range(1, 11):
+                capacity = qr_encoder.data_capacity(version, level) - (2 if version < 10 else 3)
+                for length in (capacity, max(1, capacity - 5)):
+                    text = ("lrc/é漢-" * 60)[:length]
+                    while len(text.encode()) > capacity:
+                        text = text[:-1]
+                    with self.subTest(level=level, version=version, length=length):
+                        got, read_version, read_level = self._read_back(qr_encoder.encode(text, level))
+                        self.assertEqual((got, read_level), (text, level))
+                        self.assertLessEqual(read_version, version)
+
+    def test_pairing_sized_text_and_function_patterns(self) -> None:
+        text = "https://pc.test.ts.net:8446/#t=" + "A" * 43
+        cells = qr_encoder.encode(text)
+        self.assertEqual(self._read_back(cells)[0], text)
+        size = len(cells)
+        for x0, y0 in ((0, 0), (size - 7, 0), (0, size - 7)):  # finder patterns
+            for dy in range(7):
+                for dx in range(7):
+                    ring = max(abs(dx - 3), abs(dy - 3))
+                    self.assertEqual(cells[y0 + dy][x0 + dx], ring != 2, (x0, y0, dx, dy))
+        self.assertTrue(cells[size - 8][8])  # the fixed dark module
+
+    def test_svg_is_standalone_and_too_long_text_is_refused(self) -> None:
+        markup = qr_encoder.svg("chtholly://pair?url=https%3A%2F%2Fpc.test.ts.net%3A8446&t=" + "B" * 43)
+        self.assertTrue(markup.startswith("<svg ") and markup.endswith("</svg>"))
+        self.assertNotIn("http://", markup.replace("http://www.w3.org/2000/svg", ""))
+        self.assertEqual(markup, qr_encoder.svg("chtholly://pair?url=https%3A%2F%2Fpc.test.ts.net%3A8446&t=" + "B" * 43))
+        with self.assertRaises(ValueError):
+            qr_encoder.svg("x" * 400)
+
+
+class RemoteServerBase(unittest.TestCase):
+    remote_on = True
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {"LRC_EXPORT_ARCHIVE_DIR": "off"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.token_file = self.root / "remote-token.txt"
+        patcher = mock.patch.dict(os.environ, {review_remote.ENV_TOKEN_FILE: str(self.token_file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.output = self.root / "Song One.lrc"
+        self.audio = self.root / "Song One.flac"
+        self.stem = self.root / "Song One-stem.wav"
+        lines = [b"[ar:test]", b"[00:00.00]title", b"[00:01.00]one", b"[00:02.00]two", b"[00:03.00]three", b"[00:04.00]four", b""]
+        self.original = b"\xef\xbb\xbf" + b"\n".join(lines)
+        self.output.write_bytes(self.original)
+        self.audio.write_bytes(b"0123456789")
+        self.stem.write_bytes(b"stem-audio")
+        assignments = [{"entry": n, "lrc_tag": f"[00:0{n}.00]", "review_required": True, "verification_status": "review-required",
+                        "candidates": [{"time": n + 0.4, "source": "ctc", "score": .9}]} for n in range(1, 5)]
+        self.report = self.root / "Song One.align-report.json"
+        self.report.write_text(json.dumps({"audio_path": str(self.audio), "ctc_audio_path": str(self.stem), "output_path": str(self.output),
+                                           "display_lines": 5, "timing_entries": 4, "duration_seconds": 100.0,
+                                           "published_lrc_sha256": hashlib.sha256(self.original).hexdigest(), "assignments": assignments}), encoding="utf-8")
+        self.store = review_server.ReviewStore(self.root, [self.report])
+        self.server = review_server.http.server.ThreadingHTTPServer(("127.0.0.1", 0), review_server.ReviewHandler)
+        self.server.store = self.store
+        self.server.token = "local-token"
+        if self.remote_on:
+            self.server.remote_hosts = review_remote.parse_remote_hosts([REMOTE], env_value="")
+            self.server.remote_token = review_remote.load_remote_token()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+        self.local = f"127.0.0.1:{self.server.server_port}"
+
+    def _stop(self) -> None:
+        self.server.shutdown()
+        self.thread.join(timeout=3)
+        self.server.server_close()
+
+    def request(self, method, path, host=None, token=None, origin=None, body=None, headers=None):
+        merged = {"Host": host or self.local}
+        if token is not None:
+            merged["X-Review-Token"] = token
+        if origin is not None:
+            merged["Origin"] = origin
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            merged["Content-Type"] = "application/json"
+        merged.update(headers or {})
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        connection.request(method, path, body=data, headers=merged)
+        response = connection.getresponse()
+        payload = response.read()
+        result = response.status, dict(response.getheaders()), payload
+        connection.close()
+        return result
+
+    def as_remote(self, method, path, body=None, token=None, origin=REMOTE_ORIGIN, headers=None):
+        return self.request(method, path, host=REMOTE, token=self.server.remote_token if token is None else token, origin=origin if method == "POST" else None,
+                            body=body, headers={**PROXY, **(headers or {})})
+
+    def as_local(self, method, path, body=None, token="local-token", origin="auto", headers=None):
+        if origin == "auto":
+            origin = f"http://{self.local}" if method == "POST" else None
+        return self.request(method, path, token=token, origin=origin, body=body, headers=headers)
+
+    def detail(self):
+        return json.loads(self.as_local("GET", "/api/song/0")[2])
+
+    def flag_body(self, flag_id="flag-0001-aaaa", row=0, **extra):
+        detail = self.detail()
+        base = {"flag_id": flag_id, "line_key": detail["rows"][row]["line_key"], "entry": detail["rows"][row]["entry"], "position_s": 1.25,
+                "lrc_sha256": detail["base_sha256"], "device": "XQ-FS72"}
+        return {**base, **extra}
+
+    def flag_file(self):
+        return self.root / "Song One.review-flags.jsonl"
+
+
+class AccessMatrixTests(RemoteServerBase):
+    def test_token_matrix_on_every_read(self) -> None:
+        remote = self.server.remote_token
+        self.assertEqual(self.as_local("GET", "/api/songs")[0], 200)
+        self.assertEqual(self.as_remote("GET", "/api/songs")[0], 200)
+        self.assertEqual(self.as_remote("GET", "/api/songs", token="local-token")[0], 403, "the local token must not work on the remote host")
+        self.assertEqual(self.as_local("GET", "/api/songs", token=remote)[0], 403, "the remote token must not work on the local host")
+        self.assertEqual(self.as_remote("GET", "/api/songs", token="")[0], 403)
+        self.assertEqual(self.as_local("GET", "/api/songs", token=None)[0], 403)
+
+    def test_unknown_and_spoofed_hosts(self) -> None:
+        for host in ("evil.example", "pc.test.ts.net", "pc.test.ts.net:9999", "127.0.0.1:1", "localhost:%d" % self.server.server_port):
+            with self.subTest(host=host):
+                self.assertEqual(self.request("GET", "/api/songs", host=host, token="local-token")[0], 403)
+                self.assertEqual(self.request("GET", "/", host=host)[0], 403)
+        # a client that reached us through the proxy and says Host: 127.0.0.1 is not the local page
+        self.assertEqual(self.request("GET", "/api/songs", token="local-token", headers=PROXY)[0], 403)
+        self.assertEqual(self.request("GET", "/api/songs", token="local-token", headers={"X-Forwarded-For": "1.2.3.4"})[0], 403)
+        self.assertEqual(self.request("GET", "/", headers={"Tailscale-User-Login": "x@y"})[0], 403)
+
+    def test_host_header_is_case_insensitive_for_the_allowlist(self) -> None:
+        status, _h, _d = self.request("GET", "/api/songs", host=REMOTE.upper(), token=self.server.remote_token, headers=PROXY)
+        self.assertEqual(status, 200)
+
+    def test_audio_and_peaks_use_the_token_of_their_host(self) -> None:
+        remote = self.server.remote_token
+        status, headers, data = self.request("GET", f"/audio/0/flac?t={remote}", host=REMOTE, headers={**PROXY, "Range": "bytes=2-5"})
+        self.assertEqual((status, data, headers["Content-Range"]), (206, b"2345", "bytes 2-5/10"))
+        self.assertEqual(self.request("GET", "/audio/0/flac?t=local-token", host=REMOTE, headers=PROXY)[0], 403)
+        self.assertEqual(self.request("GET", f"/audio/0/flac?t={remote}")[0], 403)
+        self.assertEqual(self.request("GET", "/audio/0/flac?t=local-token", headers={"Range": "bytes=0-1"})[0], 206)
+        self.assertEqual(self.request("HEAD", f"/audio/0/flac?t={remote}", host=REMOTE, headers=PROXY)[0], 200)
+
+    def test_post_origin_matrix(self) -> None:
+        body = {"entry": 1, "decision": "keep"}
+        path = "/api/song/0/decision"
+        self.assertEqual(self.as_remote("POST", path, body)[0], 200)
+        self.assertEqual(self.as_remote("POST", path, body, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.as_remote("POST", path, body, origin=f"http://{self.local}")[0], 403, "the local origin is not valid on the remote host")
+        self.assertEqual(self.as_remote("POST", path, body, origin="http://pc.test.ts.net:8446")[0], 403, "http scheme is refused")
+        self.assertEqual(self.as_remote("POST", path, body, origin=None)[0], 403, "a decision needs an Origin")
+        self.assertEqual(self.as_remote("POST", path, body, token="local-token")[0], 403)
+        self.assertEqual(self.as_local("POST", path, body)[0], 200)
+        self.assertEqual(self.as_local("POST", path, body, origin=REMOTE_ORIGIN)[0], 403, "the remote origin is not valid on the local host")
+        self.assertEqual(self.as_local("POST", path, body, origin=None)[0], 403)
+        self.assertEqual(self.as_local("POST", path, body, token=self.server.remote_token)[0], 403)
+
+    def test_remote_save_and_stale_save(self) -> None:
+        detail = self.detail()
+        edits = [{"entry": 1, "cs": 150, "source": "manual", "nudge_cs": 10, "line_key": detail["rows"][0]["line_key"]}]
+        status, _h, data = self.as_remote("POST", "/api/song/0/save", {"base_sha256": detail["base_sha256"], "edits": edits})
+        self.assertEqual(status, 200, data)
+        self.assertIn(b"[00:01.50]one", self.output.read_bytes())
+        status, _h, data = self.as_local("POST", "/api/song/0/save", {"base_sha256": detail["base_sha256"], "edits": edits})
+        self.assertEqual(status, 409, "a save with the old base is stale")
+        self.assertIn(b"[00:01.50]one", self.output.read_bytes())
+
+    def test_admin_and_import_endpoints_are_not_reachable_remotely(self) -> None:
+        self.server.hot = mock.MagicMock()
+        self.server.jobs = mock.MagicMock()
+        self.addCleanup(setattr, self.server, "hot", None)
+        for method, path, body in (("GET", "/api/admin/version", None), ("POST", "/api/admin/hot-update", None), ("POST", "/api/admin/shutdown", None),
+                                   ("POST", "/api/pick", {"kind": "audio"}), ("POST", "/api/import/inspect", {"paths": ["x"]}),
+                                   ("POST", "/api/import/lyrics", {"audio": "x", "text": "y"}), ("POST", "/api/jobs", {"items": []}),
+                                   ("POST", "/api/jobs/abc/cancel", {}), ("POST", "/api/remote/reset-token", {})):
+            with self.subTest(path=path):
+                self.assertEqual(self.as_remote(method, path, body)[0], 403)
+                self.assertEqual(self.as_remote(method, path, body, headers={"Origin": REMOTE_ORIGIN})[0], 403)
+        self.server.jobs.enqueue.assert_not_called()
+        self.assertFalse(self.server.hot.request.called)
+        self.assertEqual(self.as_remote("GET", "/api/remote/pairing")[0], 403)
+        status, _h, data = self.as_remote("GET", "/api/jobs")
+        self.assertEqual((status, json.loads(data)), (200, {"import_enabled": False, "jobs": []}))
+
+    def test_local_admin_still_works_with_the_local_header_set(self) -> None:
+        self.server.hot = mock.MagicMock()
+        self.server.hot.info.return_value = {"x": 1}
+        self.addCleanup(setattr, self.server, "hot", None)
+        status, _h, data = self.request("GET", "/api/admin/version")
+        self.assertEqual((status, json.loads(data)), (200, {"x": 1}))
+        self.assertEqual(self.request("GET", "/api/admin/version", headers=PROXY)[0], 403)
+
+    def test_enabling_remote_does_not_change_local_responses(self) -> None:
+        plain = review_server.http.server.ThreadingHTTPServer(("127.0.0.1", 0), review_server.ReviewHandler)
+        plain.store, plain.token = self.store, "local-token"
+        thread = threading.Thread(target=plain.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (plain.shutdown(), thread.join(timeout=3), plain.server_close()))
+        def fetch(server, path, token="local-token"):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            connection.request("GET", path, headers={"Host": f"127.0.0.1:{server.server_port}", "X-Review-Token": token})
+            response = connection.getresponse()
+            data = response.read()
+            connection.close()
+            return response.status, data.replace(str(server.server_port).encode(), b"PORT")
+        for path in ("/api/songs", "/api/song/0", "/api/song/9", "/api/excluded", "/nope"):
+            with self.subTest(path=path):
+                self.assertEqual(fetch(self.server, path), fetch(plain, path))
+        self.assertEqual(fetch(self.server, "/api/songs", "bad"), fetch(plain, "/api/songs", "bad"))
+
+
+class RemoteOffTests(RemoteServerBase):
+    remote_on = False
+
+    def test_default_off_refuses_remote_hosts_and_creates_no_token(self) -> None:
+        self.assertEqual(self.request("GET", "/api/songs", host=REMOTE, token="x", headers=PROXY)[0], 403)
+        self.assertEqual(self.request("GET", "/api/songs", host=REMOTE, token="")[0], 403)
+        self.assertFalse(self.token_file.exists())
+        self.assertEqual(self.as_local("GET", "/api/songs")[0], 200)
+        # proxy marks only matter once remote mode is on: today's local behaviour is untouched
+        self.assertEqual(self.request("GET", "/api/songs", token="local-token", headers=PROXY)[0], 200)
+
+    def test_pairing_reports_off_and_reset_is_refused(self) -> None:
+        status, _h, data = self.as_local("GET", "/api/remote/pairing")
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(data)["enabled"])
+        self.assertEqual(self.as_local("POST", "/api/remote/reset-token", {})[0], 409)
+        self.assertFalse(self.token_file.exists())
+
+    def test_empty_remote_token_never_authenticates(self) -> None:
+        self.server.remote_hosts = review_remote.parse_remote_hosts([REMOTE], env_value="")
+        self.server.remote_token = ""
+        self.assertEqual(self.request("GET", "/api/songs", host=REMOTE, token="", headers=PROXY)[0], 403)
+
+
+class PairingTests(RemoteServerBase):
+    def test_local_pairing_panel_data(self) -> None:
+        status, _h, data = self.as_local("GET", "/api/remote/pairing")
+        info = json.loads(data)
+        self.assertEqual(status, 200)
+        token = self.server.remote_token
+        self.assertEqual(info["base_url"], REMOTE_ORIGIN)
+        self.assertEqual(info["url"], f"{REMOTE_ORIGIN}/#t={token}")
+        self.assertEqual(info["app_link"], f"chtholly://pair?url=https%3A%2F%2Fpc.test.ts.net%3A8446&t={token}")
+        self.assertTrue(info["qr_url_svg"].startswith("<svg") and info["qr_app_svg"].startswith("<svg"))
+        self.assertNotEqual(info["qr_url_svg"], info["qr_app_svg"])
+        self.assertEqual(self.as_local("GET", "/api/remote/pairing", token="nope")[0], 403)
+        self.assertEqual(self.as_local("GET", "/api/remote/pairing", token=token)[0], 403)
+
+    def test_the_remote_token_never_reaches_a_remote_response(self) -> None:
+        token = self.server.remote_token
+        self.assertNotIn(token.encode(), self.as_remote("GET", "/api/songs")[2] + self.as_remote("GET", "/api/song/0")[2] + self.as_remote("GET", "/api/status")[2]
+                         + self.as_remote("GET", "/api/version")[2] + self.request("GET", "/", host=REMOTE, headers=PROXY)[2])
+
+    def test_reset_rotates_the_token_at_once(self) -> None:
+        old = self.server.remote_token
+        status, _h, data = self.as_local("POST", "/api/remote/reset-token", {})
+        self.assertEqual(status, 200)
+        new = json.loads(data)["url"].split("#t=")[1]
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.token_file.read_text(encoding="ascii").strip(), new)
+        self.assertEqual(self.as_remote("GET", "/api/songs", token=old)[0], 403)
+        self.assertEqual(self.as_remote("GET", "/api/songs", token=new)[0], 200)
+        self.assertEqual(self.as_local("POST", "/api/remote/reset-token", {}, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.as_local("POST", "/api/remote/reset-token", {}, token="bad")[0], 403)
+
+
+class LookupTests(RemoteServerBase):
+    def lookup(self, query, remote=True, **headers):
+        query = query.replace(" ", "%20")
+        if remote:
+            return self.request("GET", "/api/remote/lookup?" + query, host=REMOTE, token=self.server.remote_token, headers={**PROXY, **headers})
+        return self.request("GET", "/api/remote/lookup?" + query, token="local-token", headers=headers)
+
+    def test_lookup_by_file_name_returns_text_entries_and_etag(self) -> None:
+        status, headers, data = self.lookup("file=song%20ONE.flac")
+        self.assertEqual(status, 200)
+        payload = json.loads(data)
+        detail = self.detail()
+        self.assertEqual((payload["index"], payload["song"], payload["lrc_sha256"]), (0, "Song One", detail["base_sha256"]))
+        self.assertEqual(headers["ETag"], f'"{detail["base_sha256"]}"')
+        self.assertIn("[00:01.00]one", payload["lrc_text"])
+        self.assertFalse(payload["lrc_text"].startswith("\ufeff"))
+        self.assertEqual([item["entry"] for item in payload["entries"]], [1, 2, 3, 4])
+        self.assertEqual(payload["entries"][0], {"entry": 1, "line_key": detail["rows"][0]["line_key"], "cs": 100, "lines": ["one"]})
+        self.assertFalse(payload["has_flags"])
+        self.assertEqual(json.loads(self.lookup("file=Song One.flac", remote=False)[2])["lrc_sha256"], payload["lrc_sha256"])
+
+    def test_if_none_match_gives_304_until_the_lrc_changes(self) -> None:
+        sha = json.loads(self.lookup("file=Song One.flac")[2])["lrc_sha256"]
+        for value in (sha, f'"{sha}"', f'W/"{sha}"'):
+            with self.subTest(value=value):
+                status, headers, data = self.lookup("file=Song One.flac", **{"If-None-Match": value})
+                self.assertEqual((status, data), (304, b""))
+                self.assertEqual(headers["ETag"], f'"{sha}"')
+        self.output.write_bytes(self.original.replace(b"one", b"uno"))
+        status, _h, data = self.lookup("file=Song One.flac", **{"If-None-Match": sha})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(json.loads(data)["lrc_sha256"], sha)
+
+    def test_lookup_needs_the_right_token_and_no_origin(self) -> None:
+        self.assertEqual(self.request("GET", "/api/remote/lookup?file=x", host=REMOTE, token="local-token", headers=PROXY)[0], 403)
+        self.assertEqual(self.request("GET", "/api/remote/lookup?file=Song%20One.flac", token=self.server.remote_token)[0], 403)
+        self.assertEqual(self.request("GET", "/api/remote/lookup?file=Song%20One.flac", host=REMOTE, headers=PROXY)[0], 403)
+        self.assertEqual(self.request("GET", "/api/remote/lookup?file=Song%20One.flac", host="evil.example", token=self.server.remote_token)[0], 403)
+
+    def test_no_match_is_404_and_ambiguous_is_409(self) -> None:
+        status, _h, data = self.lookup("file=nothing.flac")
+        self.assertEqual((status, json.loads(data)["code"]), (404, "no_match"))
+        other = self.root / "sub"
+        other.mkdir()
+        (other / "Song One.flac").write_bytes(b"x")
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        report.update(audio_path=str(other / "Song One.flac"), output_path=str(other / "Song One.lrc"))
+        (other / "Song One.lrc").write_bytes(self.original)
+        (other / "Song One.align-report.json").write_text(json.dumps(report), encoding="utf-8")
+        self.server.store = review_server.ReviewStore(self.root, [self.report, other / "Song One.align-report.json"])
+        status, _h, data = self.lookup("file=Song One.flac")
+        payload = json.loads(data)
+        self.assertEqual((status, payload["code"], [item["index"] for item in payload["candidates"]]), (409, "ambiguous", [0, 1]))
+
+    def test_title_and_artist_with_duration_when_the_file_name_is_unknown(self) -> None:
+        with mock.patch.object(review_remote, "_tags_of", return_value=("Some Title", "Some Artist")):
+            self.assertEqual(self.lookup("file=renamed.mp3&title=some%20title&artist=SOME%20ARTIST&duration_ms=101500")[0], 200)
+            self.assertEqual(self.lookup("file=renamed.mp3&title=some%20title&artist=SOME%20ARTIST&duration_ms=104000")[0], 404)
+
+    def test_encoding_uncertain_lrc_gets_the_existing_409_body(self) -> None:
+        with mock.patch.object(review_server, "lrc_encoding_uncertain", return_value=True):
+            status, _h, data = self.lookup("file=Song One.flac")
+        payload = json.loads(data)
+        self.assertEqual((status, payload["code"]), (409, "encoding_uncertain"))
+        self.assertEqual(payload["message"], review_server.ENCODING_UNCERTAIN_MESSAGE)
+
+    def test_missing_lrc_is_reported(self) -> None:
+        self.output.unlink()
+        status, _h, data = self.lookup("file=Song One.flac")
+        self.assertEqual((status, json.loads(data)["code"]), (404, "lrc_missing"))
+
+
+class FlagTests(RemoteServerBase):
+    def flag(self, body, remote=True, **kwargs):
+        if remote:
+            return self.request("POST", "/api/song/0/flag", host=REMOTE, token=self.server.remote_token, origin=kwargs.get("origin"), body=body, headers=PROXY)
+        return self.request("POST", "/api/song/0/flag", token="local-token", origin=kwargs.get("origin"), body=body)
+
+    def lines(self):
+        return [json.loads(line) for line in self.flag_file().read_bytes().split(b"\n") if line]
+
+    def test_flag_is_idempotent_and_appends_one_record(self) -> None:
+        body = self.flag_body(note="音が遅い")
+        status, _h, data = self.flag(body)
+        self.assertEqual((status, json.loads(data)["duplicate"], json.loads(data)["stale"]), (200, False, False))
+        first = self.flag_file().read_bytes()
+        status, _h, data = self.flag(body)
+        self.assertEqual((status, json.loads(data)["duplicate"]), (200, True))
+        self.assertEqual(self.flag_file().read_bytes(), first)
+        record = self.lines()[0]
+        self.assertEqual((record["type"], record["flag_id"], record["note"], record["device"], record["via"]), ("flag", "flag-0001-aaaa", "音が遅い", "XQ-FS72", "remote"))
+        self.assertEqual(self.flag(self.flag_body("flag-0002-bbbb"), remote=False)[0], 200)
+        self.assertEqual([item["via"] for item in self.lines()], ["remote", "local"])
+        self.assertEqual(first, self.flag_file().read_bytes()[:len(first)], "old lines are never rewritten")
+
+    def test_origin_rules_for_flags(self) -> None:
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0001"), origin=None)[0], 200)
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0002"), origin=REMOTE_ORIGIN)[0], 200)
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0003"), origin="https://evil.example")[0], 403)
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0004"), origin=f"http://{self.local}")[0], 403)
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0005"), remote=False, origin=None)[0], 200)
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0006"), remote=False, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.flag(self.flag_body("flag-orig-0007"), remote=False, origin=REMOTE_ORIGIN)[0], 403)
+        self.assertEqual([item["flag_id"] for item in self.lines()], ["flag-orig-0001", "flag-orig-0002", "flag-orig-0005"])
+        # token still required, and the local token does not work on the remote host
+        self.assertEqual(self.request("POST", "/api/song/0/flag", host=REMOTE, token="local-token", body=self.flag_body("flag-orig-0008"), headers=PROXY)[0], 403)
+        self.assertEqual(self.request("POST", "/api/song/0/flag", host=REMOTE, body=self.flag_body("flag-orig-0009"), headers=PROXY)[0], 403)
+        # absent Origin is allowed only for flags: every other write still needs the page's own origin
+        self.assertEqual(self.request("POST", "/api/song/0/flag-resolve", host=REMOTE, token=self.server.remote_token, body={"flag_id": "flag-orig-0001"}, headers=PROXY)[0], 403)
+        self.assertEqual(self.request("POST", "/api/song/0/decision", host=REMOTE, token=self.server.remote_token, body={"entry": 1, "decision": "keep"}, headers=PROXY)[0], 403)
+
+    def test_stale_sha_is_accepted_and_recorded(self) -> None:
+        status, _h, data = self.flag(self.flag_body("flag-stale-001", lrc_sha256="0" * 64))
+        self.assertEqual((status, json.loads(data)["stale"]), (200, True))
+        self.assertTrue(self.lines()[0]["stale"])
+        self.assertTrue(self.detail()["rows"][0]["phone_flag"]["stale"])
+
+    def test_validation(self) -> None:
+        good = self.flag_body("flag-valid-001")
+        for change in ({"flag_id": "short"}, {"flag_id": "has space in it"}, {"flag_id": 7}, {"entry": 0}, {"entry": True}, {"entry": "1"}, {"position_s": -1},
+                       {"position_s": 1e9}, {"position_s": "1"}, {"lrc_sha256": "abc"}, {"device": ""}, {"device": "x" * 65}, {"note": "n" * 201}, {"note": 5},
+                       {"line_key": ""}, {"extra": 1}):
+            with self.subTest(change=change):
+                status, _h, _d = self.flag({**good, **change})
+                self.assertEqual(status, 400)
+        missing = dict(good)
+        del missing["device"]
+        self.assertEqual(self.flag(missing)[0], 400)
+        self.assertFalse(self.flag_file().exists())
+
+    def test_flagged_row_joins_the_review_queue_and_counts(self) -> None:
+        self.assertEqual(self.flag(self.flag_body("flag-queue-001", row=1, note="x"))[0], 200)
+        detail = self.detail()
+        flagged = detail["rows"][1]
+        self.assertEqual((flagged["review"], flagged["risk"], flagged["risk_basis"]), ("REVIEW", "high", "phone-flag"))
+        self.assertIn("phone-flag", flagged["reason_codes"])
+        self.assertEqual((flagged["phone_flag"]["flag_id"], flagged["phone_flag"]["note"], flagged["phone_flag"]["position_s"]), ("flag-queue-001", "x", 1.25))
+        self.assertNotIn("phone_flag", detail["rows"][0])
+        self.assertEqual(detail["flags"], {"active": 1, "unmatched": []})
+        self.assertEqual(detail["review_rows"], sum(row["review"] == "REVIEW" for row in detail["rows"]))
+        listing = json.loads(self.as_local("GET", "/api/songs")[2])[0]
+        self.assertEqual(listing["review_rows"], detail["review_rows"])
+
+    def test_flag_raises_an_unmarked_row_to_review(self) -> None:
+        song = {"edits": str(self.root / "x.review-edits.json"), "rows": [
+            {"entry": 1, "line_key": "0:aa", "review": "OK", "risk": "low", "reason_codes": [], "reason": ""},
+            {"entry": 2, "line_key": "1:bb", "review": "OK", "risk": "low", "reason_codes": [], "reason": ""}], "review_rows": 0}
+        review_remote.append_record(review_remote.flags_path(song["edits"]), {"type": "flag", "flag_id": "flag-unmark-01", "line_key": "1:bb", "entry": 2, "position_s": 3.0, "note": "", "device": "d"})
+        review_server._apply_flags(song)
+        self.assertEqual([row["review"] for row in song["rows"]], ["OK", "REVIEW"])
+        self.assertEqual(song["review_rows"], 1)
+        self.assertEqual(song["rows"][1]["risk"], "high")
+
+    def test_resolve_appends_and_clears_the_chip_but_keeps_the_flag(self) -> None:
+        self.flag(self.flag_body("flag-res-0001"))
+        size = len(self.flag_file().read_bytes())
+        status, _h, data = self.as_local("POST", "/api/song/0/flag-resolve", {"flag_id": "flag-res-0001"})
+        payload = json.loads(data)
+        self.assertEqual((status, payload["duplicate"], payload["song"]["flags"]["active"]), (200, False, 0))
+        self.assertNotIn("phone_flag", payload["song"]["rows"][0])
+        self.assertEqual(self.lines()[0]["type"], "flag")
+        self.assertEqual(self.lines()[1]["type"], "resolve")
+        self.assertEqual(self.lines()[1]["flag_id"], "flag-res-0001")
+        self.assertIn("resolved_at", self.lines()[1])
+        self.assertEqual(len(self.flag_file().read_bytes()) > size, True)
+        before = self.flag_file().read_bytes()
+        self.assertEqual(json.loads(self.as_local("POST", "/api/song/0/flag-resolve", {"flag_id": "flag-res-0001"})[2])["duplicate"], True)
+        self.assertEqual(self.flag_file().read_bytes(), before)
+        self.assertEqual(self.as_local("POST", "/api/song/0/flag-resolve", {"flag_id": "never-seen-id"})[0], 404)
+        self.assertEqual(self.as_local("POST", "/api/song/0/flag-resolve", {"flag_id": 5})[0], 400)
+        self.assertEqual(self.as_remote("POST", "/api/song/0/flag-resolve", {"flag_id": "flag-res-0001"})[0], 200)  # remote page may resolve (has Origin)
+        self.assertEqual(self.detail()["flags"]["active"], 0)
+
+    def test_flags_survive_a_restart_and_an_lrc_save(self) -> None:
+        self.flag(self.flag_body("flag-keep-0001", row=2))
+        self.server.store = review_server.ReviewStore(self.root, [self.report])  # a restarted server
+        self.assertEqual(self.detail()["rows"][2]["phone_flag"]["flag_id"], "flag-keep-0001")
+        detail = self.detail()
+        edits = [{"entry": 1, "cs": 110, "source": "manual", "nudge_cs": 10, "line_key": detail["rows"][0]["line_key"]}]
+        self.assertEqual(self.as_local("POST", "/api/song/0/save", {"base_sha256": detail["base_sha256"], "edits": edits})[0], 200)
+        after = self.detail()
+        self.assertEqual(after["rows"][2]["phone_flag"]["flag_id"], "flag-keep-0001")
+        self.assertEqual(after["flags"]["active"], 1)
+
+    def test_flag_follows_its_line_when_the_index_shifts_and_is_listed_when_the_line_is_gone(self) -> None:
+        self.flag(self.flag_body("flag-move-0001", row=2))
+        self.flag(self.flag_body("flag-gone-0001", row=3))
+        raw = self.output.read_bytes()
+        self.output.write_bytes(raw.replace(b"[00:04.00]four\n", b"").replace(b"[00:01.00]one\n", b"[00:01.00]one\n[00:01.50]inserted\n"))
+        self.store.song(0)  # the page's version poll would do this
+        detail = self.detail()
+        bound = {row["phone_flag"]["flag_id"]: row for row in detail["rows"] if "phone_flag" in row}
+        self.assertEqual(list(bound), ["flag-move-0001"])
+        self.assertIn("three", bound["flag-move-0001"]["lyric"])
+        self.assertEqual([item["flag_id"] for item in detail["flags"]["unmatched"]], ["flag-gone-0001"])
+        self.assertEqual(detail["flags"]["active"], 2)
+        self.assertEqual(self.flag_file().read_bytes().count(b"\n"), 2, "nothing was dropped from the sidecar")
+
+    def test_torn_last_line_is_skipped_and_not_rewritten(self) -> None:
+        self.flag(self.flag_body("flag-torn-0001"))
+        with self.flag_file().open("ab") as handle:
+            handle.write(b'{"type": "flag", "flag_id": "half')
+        self.assertEqual(self.detail()["flags"]["active"], 1)
+        self.assertEqual(self.flag(self.flag_body("flag-torn-0002"))[0], 200)
+        self.assertEqual([item["flag_id"] for item in review_remote.active_flags(review_remote.read_records(self.flag_file()))], ["flag-torn-0001", "flag-torn-0002"])
+
+    def test_read_only_server_refuses_flags(self) -> None:
+        self.server.store.read_only = True
+        self.assertEqual(self.flag(self.flag_body("flag-ro-00001"))[0], 403)
+        self.assertFalse(self.flag_file().exists())
+
+    def test_flags_and_token_never_reach_the_exported_tag(self) -> None:
+        try:
+            import mutagen.flac
+        except ImportError:
+            self.skipTest("needs mutagen")
+        if shutil.which(review_server.runtime_paths.ffmpeg()) is None:
+            self.skipTest("needs ffmpeg")
+        subprocess.run([review_server.runtime_paths.ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "flac", str(self.audio)],
+                       check=True, creationflags=review_server.lyrics_tag_export.PROC_FLAGS)
+        self.server.store.refresh_if_changed()
+        self.flag(self.flag_body("flag-tag-00001", note="secret-note-text"))
+        lrc_before = self.output.read_bytes()
+        status, _h, data = self.as_remote("POST", "/api/song/0/export", {"audio": "Song One.flac", "song_id": str(self.store.songs[0]["report"])})
+        self.assertEqual(status, 200, data)
+        text = mutagen.flac.FLAC(str(self.audio))["LYRICS"][0]
+        self.assertEqual(text, review_server.lyrics_tag_export.lrc_text(lrc_before))
+        for forbidden in ("secret-note-text", "flag-tag-00001", self.server.remote_token, "phone", "XQ-FS72"):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(self.output.read_bytes(), lrc_before)
+
+
+if __name__ == "__main__":
+    unittest.main()
