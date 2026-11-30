@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
@@ -152,6 +153,89 @@ class BackupTests(unittest.TestCase):
         file_as_dest.write_bytes(b"x")
         self.assertEqual(review_backup.run(self.reports, file_as_dest, 30, None, "20261201")[0], 1)
         self.assertEqual(review_backup.run(Path(self.temp.name) / "nope", self.dest, 30, None, "20261201")[0], 1)
+
+    def unreadable(self, *paths):
+        """Make ``review_backup._read`` fail for these source files (the process cannot really lock a file it owns on every platform)."""
+        real = review_backup._read
+        blocked = {str(Path(os.path.abspath(path))) for path in paths}
+        def fake(path):
+            if str(path) in blocked:
+                raise PermissionError(13, "locked by another process")
+            return real(path)
+        patcher = mock.patch.object(review_backup, "_read", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return patcher
+
+    def entry(self, day: str, path: str) -> dict:
+        return next(item for item in self.manifest(day)["files"] if item["path"] == path)
+
+    def test_same_day_rerun_with_an_unreadable_file_keeps_the_earlier_copy(self) -> None:
+        self.run_backup("20261130")
+        old = (self.dest / "20261130" / "reports" / "alpha.lrc").read_bytes()
+        self.files["alpha.lrc"].write_bytes(b"[00:01.10]alpha v2\n")
+        self.assertEqual(self.run_backup("20261130")[0], 0)  # the same day again picks up v2
+        v2 = (self.dest / "20261130" / "reports" / "alpha.lrc").read_bytes()
+        self.assertEqual(v2, b"[00:01.10]alpha v2\n")
+        self.files["alpha.lrc"].write_bytes(b"[00:01.20]alpha v3\n")
+        self.unreadable(self.files["alpha.lrc"])
+        code, stats = self.run_backup("20261130")
+        self.assertEqual((code, stats["kept"]), (1, 1))
+        self.assertTrue(any("cannot read" in text and "alpha.lrc" in text for text in stats["errors"]))
+        kept = self.entry("20261130", "reports/alpha.lrc")
+        self.assertEqual((kept["status"], kept["sha256"], kept["size"]), ("kept-previous", sha(v2), len(v2)))
+        self.assertIn("locked by another process", kept["error"])
+        self.assertEqual((self.dest / "20261130" / "reports" / "alpha.lrc").read_bytes(), v2, "the same-day snapshot still holds v2")
+        self.assertNotEqual(v2, old)
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir() if p.is_dir()), ["20261130"], "no temp or replaced folder is left")
+        self.assertTrue(all(item["status"] != "missing-error" for item in self.manifest("20261130")["files"]))
+
+    def test_unreadable_file_with_no_previous_copy_is_recorded_as_missing_error(self) -> None:
+        self.unreadable(self.files["beta.review-edits.json"])
+        code, stats = self.run_backup("20261130")
+        self.assertEqual((code, stats["kept"]), (1, 0))
+        item = self.entry("20261130", "reports/beta.review-edits.json")
+        self.assertEqual((item["status"], item["sha256"]), ("missing-error", None))
+        self.assertFalse((self.dest / "20261130" / "reports" / "beta.review-edits.json").exists())
+        # a day later it still fails: still recorded, never silently absent
+        code, _stats = self.run_backup("20261201")
+        self.assertEqual((code, self.entry("20261201", "reports/beta.review-edits.json")["status"]), (1, "missing-error"))
+
+    def test_a_file_failing_every_day_keeps_its_last_good_copy_through_pruning(self) -> None:
+        for day in ("20261001", "20261002"):
+            self.run_backup(day, keep_days=7)
+        good = (self.dest / "20261002" / "reports" / "alpha.lrc").read_bytes()
+        self.files["alpha.lrc"].write_bytes(b"[00:01.30]changed after the last good run\n")
+        self.unreadable(self.files["alpha.lrc"])
+        for day in ("20261010", "20261020", "20261105", "20261130"):
+            code, stats = self.run_backup(day, keep_days=7)
+            self.assertEqual(code, 1)
+            self.assertEqual(self.entry(day, "reports/alpha.lrc")["status"], "kept-previous")
+            self.assertEqual((self.dest / day / "reports" / "alpha.lrc").read_bytes(), good)
+        self.assertTrue((self.dest / "20261130" / "manifest.json").exists())
+        # the last snapshot that wrote a copy of it is protected from pruning even though it is older than keep-days
+        self.assertTrue((self.dest / "20261002" / "manifest.json").exists())
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir() if p.is_dir()), ["20261002", "20261130"])
+        # if the carried copy ever goes missing from the newest snapshot, the protected one is what is left
+        self.assertEqual((self.dest / "20261002" / "reports" / "alpha.lrc").read_bytes(), good)
+        # once the file reads again the next snapshot takes it and the old one can age out
+        self.files["alpha.lrc"].write_bytes(b"[00:01.40]fresh\n")
+        mock.patch.stopall()
+        code, _stats = self.run_backup("20261201", keep_days=7)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.entry("20261201", "reports/alpha.lrc")["status"], "copied")
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir() if p.is_dir()), ["20261130", "20261201"])
+
+    def test_unreadable_report_keeps_its_lrc_from_the_previous_snapshot(self) -> None:
+        self.run_backup("20261130")
+        text = self.files["alpha.report"].read_bytes()
+        self.files["alpha.report"].write_bytes(b"{not json")
+        code, stats = self.run_backup("20261201")
+        self.assertEqual(code, 1)
+        for path in ("reports/alpha.lrc", "reports/alpha.lrc.orig-1234abcd.bak"):
+            self.assertEqual(self.entry("20261201", path)["status"], "kept-previous", path)
+            self.assertTrue((self.dest / "20261201" / path).is_file())
+        self.files["alpha.report"].write_bytes(text)
 
     def test_missing_lrc_is_a_warning_not_a_failure(self) -> None:
         self.files["alpha.lrc"].unlink()

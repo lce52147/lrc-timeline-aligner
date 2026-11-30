@@ -5,6 +5,8 @@
 Each run writes ``<dest>/YYYYMMDD/`` (a complete snapshot with ``manifest.json``: path, size, sha256 of every file). A file that did not change since
 the previous snapshot is a hard link to it (a plain copy where the file system cannot link), so a snapshot is complete without storing a file twice.
 Snapshots older than ``--keep-days`` are removed, only directories this script made (recognised by their manifest) and never the newest one.
+A source that cannot be read is never dropped: the copy the previous snapshot holds is hard-linked (or copied) into the new one and its manifest entry says
+``kept-previous`` with the error; with no previous copy the entry says ``missing-error``. Either way the run exits 1.
 Sources are only ever opened for reading. Exit code 0 = done (warnings are in the log and manifest), 1 = something could not be backed up, 2 = bad arguments.
 Runs under ``pythonw``: nothing is written to stdout/stderr unless they exist; the log is ``<dest>/review_backup.log``.
 """
@@ -28,6 +30,7 @@ REPORT_SUFFIX = ".align-report.json"
 SIDECAR_SUFFIXES = (".review-edits.json", ".review-decisions.jsonl", ".review-deleted-fallback.jsonl", ".review-flags.jsonl", ".auto.lrc", ".romaji-overrides.json")
 _DAY_RE = re.compile(r"^\d{8}$")
 _MAX_BYTES = 256 * 1024 * 1024
+COPY_STATUSES = ("copied", "linked", "kept-previous")
 
 
 class BackupError(Exception):
@@ -164,6 +167,36 @@ def _put(source_bytes, target, link_from):
     return "copied"
 
 
+def _keep_previous(temp, relative, source, old, previous_dir, error):
+    """Manifest entry for a source that could not be read: carry the previous snapshot's copy forward (hard link, else copy) or record that none exists."""
+    entry = {"path": str(relative), "source": source, "error": error}
+    old_path = previous_dir / relative if previous_dir is not None and old and old.get("status") in COPY_STATUSES else None
+    if old_path is not None and old_path.is_file():
+        target = temp / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            try:
+                os.link(old_path, target)
+            except OSError:
+                shutil.copyfile(old_path, target)
+            return {**entry, "size": old.get("size"), "sha256": old.get("sha256"), "status": "kept-previous"}
+        except OSError as exc:
+            entry["error"] += f"; previous copy could not be carried forward: {exc}"
+    return {**entry, "size": None, "sha256": None, "status": "missing-error"}
+
+
+def _protected(found):
+    """Snapshot directories prune must keep: for every path, the newest snapshot that holds a copy written for it (``copied`` / ``linked``).
+    The newest snapshot of all is always kept; this adds the older one that holds the last good copy of a file whose newer entries are only
+    ``kept-previous`` / ``missing-error`` (a source that keeps failing), so aging out the days between can never remove its last good copy."""
+    newest = {}
+    for day, _directory, manifest in found:  # oldest first, so a later snapshot overwrites
+        for item in manifest["files"]:
+            if item.get("status") in ("copied", "linked"):
+                newest[item.get("path")] = day
+    return set(newest.values())
+
+
 def _remove_tree(path):
     def retry(function, target, _info):
         os.chmod(target, 0o700)
@@ -179,8 +212,9 @@ def prune(dest, keep_days, today, log=lambda text: None):
     removed = []
     found = snapshots(dest)
     cutoff = (today - timedelta(days=keep_days)).strftime("%Y%m%d")
+    protected = _protected(found)
     for day, directory, _manifest in found[:-1]:
-        if day < cutoff:
+        if day < cutoff and day not in protected:
             _remove_tree(directory)
             removed.append(day)
             log(f"pruned {day}")
@@ -201,7 +235,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
     report_dir, dest = pathlib.Path(os.path.abspath(report_dir)), pathlib.Path(os.path.abspath(dest))
     today = datetime.strptime(day, "%Y%m%d") if day else datetime.now()
     day = today.strftime("%Y%m%d")
-    stats = {"day": day, "files": 0, "copied": 0, "linked": 0, "bytes_copied": 0, "warnings": [], "errors": [], "pruned": []}
+    stats = {"day": day, "files": 0, "copied": 0, "linked": 0, "bytes_copied": 0, "kept": 0, "warnings": [], "errors": [], "pruned": []}
     if not report_dir.is_dir():
         stats["errors"].append(f"report folder not found: {report_dir}")
         return 1, stats
@@ -216,6 +250,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
     log = lambda text: _log(dest, text)
     reading = default_reading_dict() if reading_dict == "default" else reading_dict
     sources = collect_sources(report_dir, reading, stats["warnings"], stats["errors"])
+    report_unreadable = bool(stats["errors"])  # a report that cannot be read hides its LRC and baks from the collection, not only itself
     previous = snapshots(dest)
     previous_dir, previous_files = (previous[-1][1], {item["path"]: item for item in previous[-1][2]["files"]}) if previous else (None, {})
     final = dest / day
@@ -229,6 +264,9 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                 data = _read(source)
             except (OSError, BackupError) as exc:
                 stats["errors"].append(f"cannot read {source}: {exc}")
+                entry = _keep_previous(temp, relative, source, previous_files.get(str(relative)), previous_dir, str(exc))
+                stats["kept"] += entry["status"] == "kept-previous"
+                entries.append(entry)
                 continue
             sha = hashlib.sha256(data).hexdigest()
             old = previous_files.get(str(relative))
@@ -245,9 +283,16 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             if outcome == "copied":
                 stats["bytes_copied"] += len(data)
             entries.append({"path": str(relative), "source": source, "size": len(data), "sha256": sha, "status": outcome})
+        if report_unreadable:
+            collected = {str(relative) for relative in sources.values()}
+            for path, old in sorted(previous_files.items()):
+                if path not in collected and old.get("status") in COPY_STATUSES:
+                    entry = _keep_previous(temp, pathlib.PurePosixPath(path), old.get("source", ""), old, previous_dir, "not collected: a report could not be read")
+                    stats["kept"] += entry["status"] == "kept-previous"
+                    entries.append(entry)
         stats["files"] = len(entries)
         manifest = {"created_by": MARKER, "version": 1, "created": datetime.now().isoformat(timespec="seconds"), "day": day, "report_dir": str(report_dir),
-                    "files": entries, "copied": stats["copied"], "linked": stats["linked"], "warnings": stats["warnings"], "errors": stats["errors"]}
+                    "files": entries, "copied": stats["copied"], "linked": stats["linked"], "kept": stats["kept"], "warnings": stats["warnings"], "errors": stats["errors"]}
         (temp / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
         (temp / TMP_MARK).unlink()
         replaced = None
@@ -286,7 +331,7 @@ def main(argv=None):
     if args.keep_days < 1 or (args.date and not _DAY_RE.match(args.date)):
         return 2
     code, stats = run(args.report_dir, args.dest, args.keep_days, args.reading_dict or "default", args.date)
-    summary = {key: stats[key] for key in ("day", "files", "copied", "linked", "bytes_copied", "pruned")}
+    summary = {key: stats[key] for key in ("day", "files", "copied", "linked", "kept", "bytes_copied", "pruned")}
     if os.path.isdir(args.dest):
         _log(args.dest, ("OK " if code == 0 else "FAILED ") + json.dumps(summary))
         for text in stats["warnings"]:
