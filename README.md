@@ -130,7 +130,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Prefetch
 
 ### 備份人工修改（選用）
 
-`python scripts\review_backup.py --report-dir outputs\reports --dest <備份資料夾>` 會把報告指向的所有 `.lrc`、審核紀錄（`.review-edits.json`、決定、標記、讀音）、`.orig-*.bak`／`.pre-s2tw-*.bak` 和共用讀音字典複製到 `<備份資料夾>\YYYYMMDD\`，並附 `manifest.json`（路徑、大小、sha256）。沒有改動的檔案用硬連結，所以每份快照都是完整的；超過 `--keep-days`（預設 30）的快照會被清掉（只清它自己建立的，且一定留最新一份）。讀不到的來源檔（例如被別的程式鎖住）不會被丟掉：會把前一份快照裡的那份複本帶進新快照，manifest 標成 `kept-previous`（沒有前一份就標 `missing-error`），結束碼為 1；清除舊快照時，一定保留仍持有某個檔案最後一份好複本的那份快照。來源只讀不寫；失敗時結束碼不是 0，並寫進 `<備份資料夾>\review_backup.log`。排程時請用 `pythonw.exe`，不會跳出視窗。
+`python scripts\review_backup.py --report-dir outputs\reports --dest <備份資料夾>` 會把報告指向的所有 `.lrc`、審核紀錄（`.review-edits.json`、決定、標記、讀音）、`.orig-*.bak`／`.pre-s2tw-*.bak` 和共用讀音字典複製到 `<備份資料夾>\YYYYMMDD\`，並附 `manifest.json`（路徑、大小、sha256）。沒有改動的檔案用硬連結，所以每份快照都是完整的；超過 `--keep-days`（預設 30）的快照會被清掉（只清它自己建立的，且一定留最新一份）。讀不到或寫不進去的來源檔（例如被別的程式鎖住）不會被丟掉，也不會讓其他檔案停下來：會把前一份快照裡的那份複本帶進新快照，manifest 標成 `kept-previous`（沒有前一份就標 `missing-error`），結束碼為 1。原本有、現在找不到的檔案（刪掉的歌、離線的硬碟）同樣沿用前一份複本，標成 `vanished`（附 `vanished_since`）並寫警告，結束碼仍為 0，超過 `--keep-days` 就不再沿用。清除舊快照時，只額外保留「最新一份快照裡標成 kept-previous／missing-error／vanished 的檔案」所對應的最後一份好複本，所以保留期限仍由 `--keep-days` 決定。備份資料夾裡若已有同日期、但不是本程式建立的資料夾，絕不覆蓋或刪除，新快照改放在 `YYYYMMDD-HHMMSS`，結束碼為 1。報告資料夾以外的檔案放在 `_external\<完整路徑 sha1 前 12 碼>\<檔名>`（完整來源路徑記在 manifest），避免路徑過長。來源只讀不寫；失敗時結束碼不是 0，並寫進 `<備份資料夾>\review_backup.log`。排程時請用 `pythonw.exe`，不會跳出視窗。
 
 ### 審核頁快捷鍵
 

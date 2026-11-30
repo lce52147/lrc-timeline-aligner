@@ -266,6 +266,180 @@ class BackupTests(unittest.TestCase):
             sys.stdout = original
         self.assertTrue((self.dest / "review_backup.log").exists())
 
+    def by_source(self, day: str, source: Path) -> dict:
+        return next(item for item in self.manifest(day)["files"] if item["source"] == str(Path(os.path.abspath(source))))
+
+    def dirs(self) -> list:
+        return sorted(p.name for p in self.dest.iterdir() if p.is_dir())
+
+    def test_a_same_day_folder_this_script_did_not_make_is_never_touched(self) -> None:
+        foreign = self.dest / "20261130"
+        foreign.mkdir(parents=True)
+        (foreign / "keep.txt").write_bytes(b"mine")
+        (foreign / "manifest.json").write_text("{corrupt", encoding="utf-8")
+        code, stats = self.run_backup("20261130")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("20261130" in text and "was not made by review_backup.py" in text for text in stats["errors"]))
+        self.assertEqual((foreign / "keep.txt").read_bytes(), b"mine")
+        self.assertEqual((foreign / "manifest.json").read_text(encoding="utf-8"), "{corrupt")
+        extra = [name for name in self.dirs() if name != "20261130"]
+        self.assertEqual(len(extra), 1)
+        self.assertRegex(extra[0], r"^20261130-\d{6}$")
+        self.assertTrue((self.dest / extra[0] / "manifest.json").exists(), "the new snapshot is complete under its own name")
+        self.assertTrue((self.dest / extra[0] / "reports" / "alpha.lrc").exists())
+        self.assertFalse(any(".tmp-" in name for name in os.listdir(self.dest)))
+
+    def test_a_foreign_folder_without_any_manifest_survives_the_cli_with_exit_1(self) -> None:
+        foreign = self.dest / "20261130"
+        foreign.mkdir(parents=True)
+        (foreign / "notes.txt").write_bytes(b"not a snapshot")
+        flags = 0x08000000 if os.name == "nt" else 0
+        argv = [sys.executable, "-X", "utf8", str(SCRIPTS / "review_backup.py"), "--report-dir", str(self.reports), "--dest", str(self.dest), "--reading-dict", str(self.dictionary), "--date", "20261130"]
+        done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", creationflags=flags, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual((foreign / "notes.txt").read_bytes(), b"not a snapshot")
+        self.assertIn("was not made by review_backup.py", (self.dest / "review_backup.log").read_text(encoding="utf-8"))
+
+    def test_one_file_that_cannot_be_written_does_not_stop_the_others(self) -> None:
+        self.run_backup("20261130")
+        self.files["alpha.lrc"].write_bytes(b"[00:01.10]alpha v2\n")
+        self.files["beta.review-edits.json"].write_bytes(b'{"changed": 1}')
+        self.files["beta.review-decisions.jsonl"].write_bytes(b'{"changed": 2}\n')
+        real = review_backup._put
+        def failing(data, target, link_from):
+            if target.name in ("alpha.lrc", "beta.review-edits.json"):
+                raise OSError(206, "The filename or extension is too long")
+            return real(data, target, link_from)
+        with mock.patch.object(review_backup, "_put", failing):
+            code, stats = self.run_backup("20261201")
+        self.assertEqual((code, stats["kept"]), (1, 2))
+        self.assertTrue(any("cannot write reports/alpha.lrc" in text for text in stats["errors"]))
+        item = self.entry("20261201", "reports/alpha.lrc")
+        self.assertEqual((item["status"], item["sha256"]), ("kept-previous", sha(b"[00:01.00]alpha\n")))
+        self.assertIn("write failed", item["error"])
+        self.assertEqual((self.dest / "20261201" / "reports" / "alpha.lrc").read_bytes(), b"[00:01.00]alpha\n")
+        self.assertEqual(self.entry("20261201", "reports/beta.review-edits.json")["status"], "kept-previous")
+        self.assertEqual((self.dest / "20261201" / "reports" / "beta.review-decisions.jsonl").read_bytes(), b'{"changed": 2}\n', "the other files were still backed up")
+        self.assertEqual(self.entry("20261201", "reports/beta.review-decisions.jsonl")["status"], "copied")
+        # a file with no earlier copy that cannot be written is recorded, not dropped
+        (self.reports / "gamma.review-edits.json").write_bytes(b"{}")
+        (self.reports / "gamma.align-report.json").write_text(json.dumps({"output_path": str(self.reports / "gamma.lrc")}), encoding="utf-8")
+        with mock.patch.object(review_backup, "_put", lambda data, target, link_from: (_ for _ in ()).throw(OSError("disk full")) if target.name == "gamma.review-edits.json" else real(data, target, link_from)):
+            code, stats = self.run_backup("20261202")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.entry("20261202", "reports/gamma.review-edits.json")["status"], "missing-error")
+        self.assertEqual(self.entry("20261202", "reports/alpha.lrc")["status"], "copied")
+
+    def test_a_deep_source_path_is_mirrored_under_a_short_name(self) -> None:
+        deep = self.music
+        for _ in range(5):
+            deep = deep / ("a-long-directory-name-" + "x" * 8)
+        deep.mkdir(parents=True)
+        lrc = deep / "Deep Song.lrc"
+        lrc.write_bytes(b"[00:01.00]deep\n")
+        (self.reports / "deep.align-report.json").write_text(json.dumps({"output_path": str(lrc)}), encoding="utf-8")
+        deep_dest = self.dest / ("d" * 40)
+        code, stats = review_backup.run(self.reports, deep_dest, 30, self.dictionary, "20261130")
+        self.assertEqual((code, stats["errors"]), (0, []))
+        item = next(entry for entry in json.loads((deep_dest / "20261130" / "manifest.json").read_text(encoding="utf-8"))["files"] if entry["source"] == str(lrc))
+        self.assertRegex(item["path"], r"^_external/[0-9a-f]{12}/Deep Song\.lrc$")
+        self.assertEqual((deep_dest / "20261130" / item["path"]).read_bytes(), b"[00:01.00]deep\n")
+        mirrored_the_old_way = len(str(deep_dest / "20261130.tmp-12345" / "_external" / "C")) + len(str(lrc))
+        self.assertGreater(mirrored_the_old_way, 260, "the old full-path layout would have overrun MAX_PATH here")
+        self.assertLess(len(str(deep_dest / "20261130.tmp-12345" / item["path"])), 200)
+        again = review_backup.run(self.reports, deep_dest, 30, self.dictionary, "20261201")
+        self.assertEqual(again[0], 0)
+        self.assertEqual(json.loads((deep_dest / "20261201" / "manifest.json").read_text(encoding="utf-8"))["copied"], 0, "the layout is stable, so nothing is copied twice")
+
+    def test_long_path_prefix_is_used_near_max_path(self) -> None:
+        short = r"C:\short\path"
+        self.assertEqual(review_backup._lp(short), short)
+        if os.name == "nt":
+            long_path = "C:\\" + "\\".join(["d" * 30] * 9) + "\\file.txt"
+            self.assertEqual(review_backup._lp(long_path), "\\\\?\\" + long_path)
+            self.assertEqual(review_backup._lp("\\\\?\\" + long_path), "\\\\?\\" + long_path)
+
+    def test_a_deleted_bak_and_a_deleted_sidecar_are_carried_as_vanished(self) -> None:
+        self.run_backup("20261001")
+        bak = self.files["alphaalpha.lrc.orig-1234abcd.bak"]
+        edits = self.files["alpha.review-edits.json"]
+        bak.unlink()
+        edits.unlink()
+        code, stats = self.run_backup("20261010")
+        self.assertEqual((code, stats["errors"], stats["vanished"]), (0, [], 2))
+        for path in ("reports/alpha.lrc.orig-1234abcd.bak", "reports/alpha.review-edits.json"):
+            item = self.entry("20261010", path)
+            self.assertEqual((item["status"], item["vanished_since"]), ("vanished", "20261010"), path)
+            self.assertTrue((self.dest / "20261010" / path).is_file(), path)
+            self.assertTrue(any(path in text and "gone since 20261010" in text for text in stats["warnings"]), path)
+        code, stats = self.run_backup("20261020")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.entry("20261020", "reports/alpha.review-edits.json")["vanished_since"], "20261010", "the first day it was missing is kept")
+        self.assertEqual((self.dest / "20261020" / "reports" / "alpha.review-edits.json").read_bytes(), b"{}")
+        # past --keep-days it is no longer carried
+        code, stats = self.run_backup("20261120", keep_days=30)
+        self.assertEqual(code, 0)
+        paths = [item["path"] for item in self.manifest("20261120")["files"]]
+        self.assertNotIn("reports/alpha.review-edits.json", paths)
+        self.assertNotIn("reports/alpha.lrc.orig-1234abcd.bak", paths)
+        self.assertTrue(any("no longer kept" in text for text in stats["warnings"]))
+
+    def test_a_vanished_file_that_comes_back_is_backed_up_again(self) -> None:
+        self.run_backup("20261001")
+        text = self.files["alpha.review-edits.json"].read_bytes()
+        self.files["alpha.review-edits.json"].unlink()
+        self.run_backup("20261002")
+        self.files["alpha.review-edits.json"].write_bytes(text)
+        self.run_backup("20261003")
+        item = self.entry("20261003", "reports/alpha.review-edits.json")
+        self.assertEqual(item["status"], "linked")
+        self.assertNotIn("vanished_since", item)
+
+    def test_deleted_sources_do_not_pin_old_snapshots_two_years_later(self) -> None:
+        for day in ("20261001",):
+            self.run_backup(day)
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        for day in ("20261010", "20261020", "20261101", "20261129", "20261130"):
+            self.assertEqual(self.run_backup(day, keep_days=30)[0], 0)
+        self.assertIn("20261001", self.dirs() + ["20261001"])
+        code, stats = self.run_backup("20280101", keep_days=30)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.dirs(), ["20280101"], "retention is bounded by keep-days again")
+        self.assertNotIn("reports/alpha.lrc.orig-1234abcd.bak", [item["path"] for item in self.manifest("20280101")["files"]])
+
+    def test_protected_pins_only_what_the_newest_snapshot_lost(self) -> None:
+        def manifest(*items):
+            return {"files": [{"path": path, "status": status} for path, status in items]}
+        found = [("20260101", None, manifest(("a", "copied"), ("gone", "copied"), ("b", "copied"))),
+                 ("20260102", None, manifest(("a", "linked"), ("gone", "linked"), ("b", "linked"))),
+                 ("20260103", None, manifest(("a", "kept-previous"), ("b", "missing-error"), ("c", "vanished"))),
+                 ("20260110", None, manifest(("a", "kept-previous"), ("b", "linked"), ("c", "vanished")))]
+        self.assertEqual(review_backup._protected(found), {"20260102"}, "a is lost in the newest snapshot; gone and b pin nothing")
+        self.assertEqual(review_backup._protected([]), set())
+
+    def test_lrc_on_an_offline_drive_for_three_days_keeps_a_copy_throughout(self) -> None:
+        self.run_backup("20261101", keep_days=2)
+        offline = self.music.with_name("music-offline")
+        self.music.rename(offline)
+        try:
+            for day in ("20261102", "20261103", "20261104"):
+                code, stats = self.run_backup(day, keep_days=2)
+                self.assertEqual((code, stats["errors"]), (0, []), day)
+                self.assertTrue(any("LRC not found" in text for text in stats["warnings"]), day)
+                lrc = next(item for item in self.manifest(day)["files"] if item["source"].endswith("beta.lrc"))
+                self.assertEqual(lrc["status"], "vanished", day)
+                self.assertEqual((self.dest / day / lrc["path"]).read_bytes(), b"[00:01.00]beta\n", day)
+                baks = [item for item in self.manifest(day)["files"] if item["source"].endswith(".bak") and "beta" in item["source"]]
+                self.assertEqual(len(baks), 2, day)
+                self.assertTrue(all((self.dest / day / item["path"]).is_file() for item in baks), day)
+        finally:
+            offline.rename(self.music)
+        code, _stats = self.run_backup("20261105", keep_days=2)
+        self.assertEqual(code, 0)
+        lrc = next(item for item in self.manifest("20261105")["files"] if item["source"].endswith("beta.lrc"))
+        self.assertEqual(lrc["status"], "linked")
+        self.assertEqual((self.dest / "20261105" / lrc["path"]).read_bytes(), b"[00:01.00]beta\n")
+
 
 if __name__ == "__main__":
     unittest.main()
