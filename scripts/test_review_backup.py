@@ -440,6 +440,113 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(lrc["status"], "linked")
         self.assertEqual((self.dest / "20261105" / lrc["path"]).read_bytes(), b"[00:01.00]beta\n")
 
+    def check_snapshot_matches_sources(self, day: str) -> None:
+        for item in self.manifest(day)["files"]:
+            if item.get("sha256"):
+                self.assertEqual(sha((self.dest / day / item["path"]).read_bytes()), item["sha256"], item["path"])
+
+    @unittest.skipUnless(os.name == "nt", "case-only renames are the same file only on a case-insensitive file system")
+    def test_a_case_only_rename_of_the_report_and_lrc_keeps_the_new_bytes(self) -> None:
+        self.run_backup("20261101")
+        lrc, report = self.files["alpha.lrc"], self.files["alpha.report"]
+        renamed, renamed_report = lrc.with_name("ALPHA.lrc"), report.with_name("Alpha.align-report.json")
+        os.rename(lrc, renamed)
+        os.rename(report, renamed_report)
+        renamed.write_bytes(b"[00:01.00]alpha NEW\n")
+        renamed_report.write_text(json.dumps({"output_path": str(renamed)}), encoding="utf-8")
+        code, stats = self.run_backup("20261102")
+        self.assertEqual((code, stats["errors"], stats["vanished"]), (0, [], 0))
+        files = self.manifest("20261102")["files"]
+        self.assertFalse([item for item in files if item["status"] == "vanished"])
+        entry = next(item for item in files if item["path"].lower() == "reports/alpha.lrc")
+        self.assertEqual(entry["sha256"], sha(b"[00:01.00]alpha NEW\n"))
+        self.assertEqual((self.dest / "20261102" / entry["path"]).read_bytes(), b"[00:01.00]alpha NEW\n")
+        self.assertEqual(len([item for item in files if item["path"].lower() == "reports/alpha.lrc"]), 1)
+        self.check_snapshot_matches_sources("20261102")
+        self.assertEqual((self.dest / "20261101" / "reports" / "alpha.lrc").read_bytes(), b"[00:01.00]alpha\n")
+
+    @unittest.skipUnless(os.name == "nt", "case-only renames are the same file only on a case-insensitive file system")
+    def test_a_case_change_of_an_external_lrc_name_keeps_the_new_bytes(self) -> None:
+        self.run_backup("20261101")
+        lrc = self.files["beta.lrc"]
+        renamed = lrc.with_name("Beta.lrc")
+        os.rename(lrc, renamed)
+        renamed.write_bytes(b"[00:01.00]beta NEW\n")
+        self.files["beta.report"].write_text(json.dumps({"output_path": str(renamed)}), encoding="utf-8")
+        code, stats = self.run_backup("20261102")
+        self.assertEqual((code, stats["errors"], stats["vanished"]), (0, [], 0))
+        files = [item for item in self.manifest("20261102")["files"] if item["source"].lower().endswith("beta.lrc")]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["sha256"], sha(b"[00:01.00]beta NEW\n"))
+        self.assertEqual((self.dest / "20261102" / files[0]["path"]).read_bytes(), b"[00:01.00]beta NEW\n")
+        self.check_snapshot_matches_sources("20261102")
+
+    def test_carry_never_replaces_an_existing_target(self) -> None:
+        old = Path(self.temp.name) / "old.bin"
+        target = Path(self.temp.name) / "snap" / "t.bin"
+        old.write_bytes(b"OLD")
+        target.parent.mkdir()
+        target.write_bytes(b"NEW")
+        with self.assertRaises(FileExistsError):
+            review_backup._carry(old, target)
+        self.assertEqual(target.read_bytes(), b"NEW")
+        with mock.patch.object(review_backup.os, "link", side_effect=OSError("no links")):  # the copy fallback is no way around it
+            with self.assertRaises(FileExistsError):
+                review_backup._carry(old, target)
+            self.assertEqual(target.read_bytes(), b"NEW")
+            fresh = target.with_name("fresh.bin")
+            review_backup._carry(old, fresh)
+            self.assertEqual(fresh.read_bytes(), b"OLD")
+        with self.assertRaises(FileExistsError):
+            review_backup._put(b"x", target, None)
+        self.assertEqual(target.read_bytes(), b"NEW")
+
+    def test_a_corrupted_snapshot_file_is_caught_before_publishing_and_nothing_is_lost(self) -> None:
+        self.run_backup("20261101")
+        before = (self.dest / "20261101" / "reports" / "alpha.lrc").read_bytes()
+        real = review_backup._put
+
+        def corrupt(data, target, link_from):
+            outcome = real(data, target, link_from)
+            if target.name == "alpha.review-edits.json":
+                os.unlink(target)  # a hard link shares its inode with the older snapshot: replace the file, never write through it
+                target.write_bytes(b"corrupt")
+            return outcome
+        self.files["alpha.review-edits.json"].write_bytes(b'{"changed": 1}')
+        with mock.patch.object(review_backup, "_put", corrupt):
+            code, stats = self.run_backup("20261102")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("alpha.review-edits.json" in text and text.startswith("verify:") for text in stats["errors"]), stats["errors"])
+        self.assertFalse((self.dest / "20261102").exists(), "a snapshot that fails verification is not published")
+        self.assertEqual([p.name for p in self.dest.iterdir() if p.is_dir()], ["20261101"])
+        self.assertEqual((self.dest / "20261101" / "reports" / "alpha.lrc").read_bytes(), before)
+        self.assertIn("verify:", (self.dest / "review_backup.log").read_text(encoding="utf-8"))
+
+    def test_the_newest_snapshot_is_the_one_made_last_not_the_one_sorting_last(self) -> None:
+        early, late = "2026-11-29T08:00:00", "2026-11-29T12:00:00"
+        self.run_backup("20261129")
+        first = self.dest / "20261129"
+        morning = self.dest / "20261129-080000"
+        os.rename(first, morning)  # the morning run was the suffixed one
+        manifest = json.loads((morning / "manifest.json").read_text(encoding="utf-8"))
+        manifest["created"] = early
+        (morning / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.files["alpha.lrc"].write_bytes(b"[00:01.00]alpha noon\n")
+        self.run_backup("20261129")  # a later plain same-day snapshot: noon copy
+        noon = json.loads((self.dest / "20261129" / "manifest.json").read_text(encoding="utf-8"))
+        noon["created"] = late
+        (self.dest / "20261129" / "manifest.json").write_text(json.dumps(noon), encoding="utf-8")
+        self.assertEqual([item[0] for item in review_backup.snapshots(self.dest)], ["20261129-080000", "20261129"])
+        self.files["alpha.lrc"].unlink()  # unchanged noon copy must be what the next day carries
+        code, stats = self.run_backup("20261130")
+        self.assertEqual(code, 0)
+        entry = self.entry("20261130", "reports/alpha.lrc")
+        self.assertEqual(entry["status"], "vanished")
+        self.assertEqual((self.dest / "20261130" / "reports" / "alpha.lrc").read_bytes(), b"[00:01.00]alpha noon\n")
+        self.assertEqual(entry["sha256"], sha(b"[00:01.00]alpha noon\n"))
+        # names without a manifest time still order by the time in the name
+        self.assertLess(review_backup._snapshot_time("20261129", {}), review_backup._snapshot_time("20261129-080000", {}))
+
 
 if __name__ == "__main__":
     unittest.main()

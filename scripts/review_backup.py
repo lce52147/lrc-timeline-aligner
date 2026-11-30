@@ -145,8 +145,25 @@ def _manifest_of(directory):
     return data if isinstance(data, dict) and data.get("created_by") == MARKER and isinstance(data.get("files"), list) else None
 
 
+def _key(path):
+    """Snapshot paths compare the way the file system does (case-insensitive on Windows)."""
+    return os.path.normcase(str(path))
+
+
+def _snapshot_time(name, manifest):
+    """When a snapshot was made: the manifest ``created`` stamp, else the time in its folder name (a plain ``YYYYMMDD`` folder is not older than ``YYYYMMDD-HHMMSS``)."""
+    try:
+        return datetime.fromisoformat(manifest["created"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        return datetime.strptime(name, "%Y%m%d-%H%M%S" if "-" in name else "%Y%m%d")
+    except ValueError:
+        return datetime.min
+
+
 def snapshots(dest):
-    """[(day, directory, manifest)] of the snapshots this script made, oldest first."""
+    """[(day, directory, manifest)] of the snapshots this script made, oldest first (by the manifest ``created`` time, then by name)."""
     result = []
     try:
         names = sorted(os.listdir(dest))
@@ -158,16 +175,22 @@ def snapshots(dest):
             manifest = _manifest_of(directory)
             if manifest is not None:
                 result.append((name, directory, manifest))
+    result.sort(key=lambda item: (_snapshot_time(item[0], item[2]), item[0]))
     return result
 
 
 def _carry(old_path, target):
-    """Hard link ``old_path`` as ``target`` (a plain copy where the file system cannot link)."""
+    """Hard link ``old_path`` as ``target`` (a plain copy where the file system cannot link). Never replaces an existing ``target``: FileExistsError."""
     pathlib.Path(_lp(target.parent)).mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(_lp(target)):
+        raise FileExistsError(f"{target} already exists in the new snapshot")
     try:
         os.link(_lp(old_path), _lp(target))
+    except FileExistsError:
+        raise
     except OSError:
-        shutil.copyfile(_lp(old_path), _lp(target))
+        with open(_lp(old_path), "rb") as src, open(_lp(target), "xb") as out:  # "x": a target that appeared meanwhile is an error, not overwritten
+            shutil.copyfileobj(src, out)
 
 
 def _put(source_bytes, target, link_from):
@@ -177,9 +200,11 @@ def _put(source_bytes, target, link_from):
         try:
             _carry(link_from, target)  # no hard links here: still a complete copy, without re-reading the source
             return "linked"
+        except FileExistsError:
+            raise
         except OSError:
             pass
-    with open(_lp(target), "wb") as handle:
+    with open(_lp(target), "xb") as handle:  # never replaces a file already in the new snapshot
         handle.write(source_bytes)
         handle.flush()
         os.fsync(handle.fileno())
@@ -217,8 +242,26 @@ def _protected(found):
     for day, _directory, manifest in found:  # oldest first, so a later snapshot overwrites
         for item in manifest["files"]:
             if item.get("status") in REAL_STATUSES:
-                last_real[item.get("path")] = day
-    return {last_real[item.get("path")] for item in found[-1][2]["files"] if item.get("status") in LOST_STATUSES and item.get("path") in last_real}
+                last_real[_key(item.get("path"))] = day
+    return {last_real[_key(item.get("path"))] for item in found[-1][2]["files"] if item.get("status") in LOST_STATUSES and _key(item.get("path")) in last_real}
+
+
+def _verify(temp, entries):
+    """Problems found re-reading every file the new snapshot holds against the sha256 in its manifest entry."""
+    problems = []
+    for entry in entries:
+        if not entry.get("sha256"):
+            continue
+        target = temp / entry["path"]
+        try:
+            with open(_lp(target), "rb") as handle:
+                found = hashlib.sha256(handle.read()).hexdigest()
+        except OSError as exc:
+            problems.append(f"verify: cannot read {entry['path']}: {exc}")
+            continue
+        if found != entry["sha256"]:
+            problems.append(f"verify: {entry['path']} holds {found} but the manifest says {entry['sha256']}")
+    return problems
 
 
 def _remove_tree(path):
@@ -238,7 +281,7 @@ def prune(dest, keep_days, today, log=lambda text: None):
     cutoff = (today - timedelta(days=keep_days)).strftime("%Y%m%d")
     protected = _protected(found)
     for day, directory, _manifest in found[:-1]:
-        if day < cutoff and day not in protected:
+        if day[:8] < cutoff and day not in protected:
             _remove_tree(directory)
             removed.append(day)
             log(f"pruned {day}")
@@ -276,7 +319,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
     sources = collect_sources(report_dir, reading, stats["warnings"], stats["errors"])
     report_unreadable = bool(stats["errors"])  # a report that cannot be read hides its LRC and baks from the collection, not only itself
     previous = snapshots(dest)
-    previous_dir, previous_files = (previous[-1][1], {item["path"]: item for item in previous[-1][2]["files"]}) if previous else (None, {})
+    previous_dir, previous_files = (previous[-1][1], {_key(item["path"]): item for item in previous[-1][2]["files"]}) if previous else (None, {})
     final = dest / day
     if final.exists() and _manifest_of(final) is None:  # not ours (or its manifest is damaged): never replaced, never deleted
         final = dest / (day + datetime.now().strftime("-%H%M%S"))
@@ -290,27 +333,33 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
         temp.mkdir()
         (temp / TMP_MARK).write_text("temporary snapshot of review_backup.py; safe to delete when no backup is running\n", encoding="ascii")
         entries = []
+        made = set()  # normcased snapshot paths already in the new snapshot
         for source, relative in sorted(sources.items(), key=lambda pair: str(pair[1])):
+            if _key(relative) in made:  # two sources that differ in case only share one file name on this file system
+                stats["errors"].append(f"{source}: snapshot path {relative} collides with another source (case-insensitive); not copied")
+                continue
+            made.add(_key(relative))
             try:
                 data = _read(source)
             except (OSError, BackupError) as exc:
                 stats["errors"].append(f"cannot read {source}: {exc}")
-                entry = _keep_previous(temp, relative, source, previous_files.get(str(relative)), previous_dir, str(exc))
+                entry = _keep_previous(temp, relative, source, previous_files.get(_key(relative)), previous_dir, str(exc))
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
             sha = hashlib.sha256(data).hexdigest()
-            old = previous_files.get(str(relative))
+            old = previous_files.get(_key(relative))
             old_path = previous_dir / relative if previous_dir is not None else None
             same = bool(old and old.get("sha256") == sha and old.get("size") == len(data) and old_path is not None and pathlib.Path(_lp(old_path)).is_file() and os.stat(_lp(old_path)).st_size == len(data))
             try:
                 outcome = _put(data, temp / relative, old_path if same else None)
             except OSError as exc:  # one file that cannot be written must not stop the others
                 stats["errors"].append(f"cannot write {relative}: {exc}")
-                try:
-                    os.unlink(_lp(temp / relative))
-                except OSError:
-                    pass
+                if not isinstance(exc, FileExistsError):  # a file that was already there is not ours to remove
+                    try:
+                        os.unlink(_lp(temp / relative))
+                    except OSError:
+                        pass
                 entry = _keep_previous(temp, relative, source, old, previous_dir, f"write failed: {exc}")
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
@@ -325,10 +374,11 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             if outcome == "copied":
                 stats["bytes_copied"] += len(data)
             entries.append({"path": str(relative), "source": source, "size": len(data), "sha256": sha, "status": outcome})
-        collected = {str(relative) for relative in sources.values()}
+        collected = {_key(relative) for relative in sources.values()}
         expiry = (today - timedelta(days=keep_days)).strftime("%Y%m%d")
-        for path, old in sorted(previous_files.items()):
-            if path in collected or old.get("status") not in COPY_STATUSES:
+        for old in sorted(previous_files.values(), key=lambda item: item["path"]):
+            path = old["path"]
+            if _key(path) in collected or _key(path) in made or old.get("status") not in COPY_STATUSES:
                 continue
             relative = pathlib.PurePosixPath(path)
             if report_unreadable:  # the report that names it could not be read: not a deletion, an error
@@ -348,11 +398,18 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             except OSError as exc:
                 stats["warnings"].append(f"{path}: gone since {since} and its previous copy could not be carried forward ({exc})")
                 continue
+            made.add(_key(path))
             stats["warnings"].append(f"{path}: source not found (gone since {since}); keeping the previous copy")
             stats["vanished"] += 1
             entries.append({"path": path, "source": old.get("source", ""), "size": old.get("size"), "sha256": old.get("sha256"), "status": "vanished", "vanished_since": since})
         stats["files"] = len(entries)
-        manifest = {"created_by": MARKER, "version": 1, "created": datetime.now().isoformat(timespec="seconds"), "day": day, "report_dir": str(report_dir),
+        bad = _verify(temp, entries)
+        if bad:  # not published; the folders already there (the previous snapshots, a same-day one) stay as they are
+            stats["errors"].extend(bad)
+            for text in bad:
+                log("error: " + text)
+            raise BackupError(f"{len(bad)} file(s) do not match the manifest; snapshot not published")
+        manifest = {"created_by": MARKER, "version": 1, "created": datetime.combine(today.date(), datetime.now().time()).isoformat(timespec="seconds"), "day": day, "report_dir": str(report_dir),
                     "files": entries, "copied": stats["copied"], "linked": stats["linked"], "kept": stats["kept"], "vanished": stats["vanished"], "warnings": stats["warnings"], "errors": stats["errors"]}
         (temp / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
         (temp / TMP_MARK).unlink()
