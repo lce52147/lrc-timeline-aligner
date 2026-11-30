@@ -13,10 +13,13 @@ warns and exits 1 until the copy can be read again. An ``unverified`` entry keep
 recovery to ``vanished``. Pinning has no time bound while the copy stays unreadable: past ``--keep-days`` the run still pins and escalates the warning (``ESCALATION``);
 an unverified copy is never deleted automatically, only once it reads back is the normal ``--keep-days`` rule applied to it.
 A read error on a source whose old copy is itself unreadable gives the same ``unverified`` entry (never ``missing-error``). A ``missing-error`` entry whose older snapshots
-still hold a copy is searched like an ``unverified`` one when its source is gone. For a vanished file the newest holder is tried first, then every older holder: the first
-one that reads back to its own manifest sha256 is carried, and only when every holder is damaged is the file dropped with a warning.
+still hold a copy is searched like an ``unverified`` one when its source is gone. For a vanished file (or a source that cannot be read) the versions its snapshots hold are walked
+newest first, the version the previous manifest entry names first: the first version with a holder that reads back to its own manifest sha256 is carried; a version whose every
+holder was read and does not match is skipped; a version that has a holder that could only not be read (and none that reads ok) stops the walk: the entry is ``unverified`` for
+THAT version, every snapshot holding a copy of the file stays pinned, and no older version is carried. Carrying anything but the newest version warns naming every skipped version
+and exits 1; only when every version was read and damaged is the file dropped with a warning.
 A source that is no longer found (a deleted song, an offline drive) is carried forward the same way with status ``vanished`` and ``vanished_since``, a warning and
-exit 0, until ``vanished_since`` is older than ``--keep-days``. A folder named like today's snapshot that this script did not make is never touched: the new
+exit 0 (exit 1 when an older version was carried, see above), until ``vanished_since`` is older than ``--keep-days``. A folder named like today's snapshot that this script did not make is never touched: the new
 snapshot goes to ``YYYYMMDD-HHMMSS`` and the run exits 1.
 Sources are only ever opened for reading. Exit code 0 = done (warnings are in the log and manifest), 1 = something could not be backed up, 2 = bad arguments.
 Runs under ``pythonw``: nothing is written to stdout/stderr unless they exist; the log is ``<dest>/review_backup.log``.
@@ -283,25 +286,37 @@ def _holders(found, relative):
 
 
 def _carry_vanished(old, found, relative):
-    """(path, item, state) for a source that is gone: the newest holder that reads back to its own manifest sha256 of the version ``old`` names.
-    Holders of that version are searched first and alone: if one of them was only unreadable the state is "unreadable" and no older version is tried
-    (an unreadable copy says nothing about its bytes). Only when every holder of that version was read and found damaged (or none is left) is an older
-    version carried; the caller compares item["sha256"] with ``old`` to warn about it.
-    state is "ok", "damaged" (every holder read and none matched), "unreadable" (no holder is ok and a holder of the preferred version, or of an older one when no preferred one is left, could not be read) or "none" (no holder)."""
-    holders = _holders(found, relative)
+    """(path, item, state, skipped) for a source that is gone: walk the versions (one sha256 each) the older snapshots hold, newest first, the version ``old`` names first.
+    A version with a holder that reads back to its own manifest sha256 is carried (``skipped`` lists the shas of the newer versions passed over, all read and damaged). A version
+    whose every holder was read and does not match is skipped. A version with a holder that was only unreadable (and none ok) stops the walk (an unreadable copy says nothing
+    about its bytes): state "unreadable", ``item`` is a holder of that version, no older version is tried.
+    state is "ok", "damaged" (every holder of every version read and none matched), "unreadable" or "none" (no holder)."""
+    versions = {}
+    for pair in _holders(found, relative):
+        versions.setdefault(pair[1].get("sha256"), []).append(pair)
     wanted = old.get("sha256")
-    preferred = [pair for pair in holders if pair[1].get("sha256") == wanted] if wanted else []
-    rest = [pair for pair in holders if pair not in preferred]
-    states = []
-    for group in (preferred, rest):
-        for path, item in group:
+    order = [wanted] + [sha for sha in versions if sha != wanted] if wanted and wanted in versions else list(versions)
+    skipped = []
+    for sha in order:
+        unreadable = None
+        for path, item in versions[sha]:
             state = _check(path, item)
             if state == "ok":
-                return path, item, "ok"
-            states.append(state)
-        if "unreadable" in states:
-            return None, None, "unreadable"
-    return None, None, "damaged" if states else "none"
+                return path, item, "ok", skipped
+            if state == "unreadable" and unreadable is None:
+                unreadable = item
+        if unreadable is not None:
+            return None, unreadable, "unreadable", skipped
+        skipped.append(sha)
+    return None, None, "damaged" if skipped else "none", skipped
+
+
+def _skipped_text(relative, old, item, skipped):
+    """The warning for a carried version that is not the newest one, or None when it is the one ``old`` names."""
+    if not skipped or not item or old.get("sha256") == item.get("sha256"):
+        return None
+    names = ", ".join(str(sha)[:12] for sha in skipped)
+    return f"{relative}: every copy of the newer version(s) ({names}) was read and found damaged; an older version ({str(item.get('sha256'))[:12]}) was carried instead"
 
 
 def _keep_previous(temp, relative, source, old, found, error, warnings):
@@ -309,11 +324,14 @@ def _keep_previous(temp, relative, source, old, found, error, warnings):
     (``unverified``, no file in this snapshot), never dropped; ``missing-error`` only when no older snapshot holds a copy that could be good."""
     entry = {"path": str(relative), "source": source, "error": error}
     old = old or {}
-    path, item, state = _carry_vanished(old, found, relative)
+    path, item, state, skipped = _carry_vanished(old, found, relative)
     lost = {"size": old.get("size"), "sha256": old.get("sha256")}
+    if state == "unreadable" and item:  # the version that could not be read is the one pinned
+        lost = {"size": item.get("size"), "sha256": item.get("sha256")}
     if state == "ok":
-        if old.get("sha256") and item.get("sha256") != old["sha256"]:
-            warnings.append(f"{relative}: every copy of the newest version ({old['sha256'][:12]}) was read and found damaged; an older version ({str(item.get('sha256'))[:12]}) was carried instead")
+        text = _skipped_text(relative, old, item, skipped)
+        if text:
+            warnings.append(text)
         try:
             _carry(path, temp / relative)
             return {**entry, "size": item.get("size"), "sha256": item.get("sha256"), "status": "kept-previous"}
@@ -508,7 +526,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             if expired and old.get("status") != "unverified":  # an unverified copy is never expired unread: it is checked below
                 stats["warnings"].append(f"{path}: gone since {since}, no longer kept (older than {keep_days} days)")
                 continue
-            old_path, item, state = _carry_vanished(old, previous, relative)
+            old_path, item, state, skipped = _carry_vanished(old, previous, relative)
             if state == "unreadable":  # not "damaged": nothing was read, so the only copy stays where it is and is pinned against pruning
                 text = f"{path}: gone since {since} and its previous copy could not be read to verify it; no file was carried, the older snapshot(s) holding it are kept"
                 if expired:
@@ -516,7 +534,8 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                 stats["warnings"].append(text)
                 stats["errors"].append(text)
                 made.add(_key(path))
-                entries.append({"path": path, "source": old.get("source", ""), "size": old.get("size"), "sha256": old.get("sha256"), "status": "unverified", "vanished_since": since})
+                pinned = item or old
+                entries.append({"path": path, "source": old.get("source", ""), "size": pinned.get("size"), "sha256": pinned.get("sha256"), "status": "unverified", "vanished_since": since})
                 continue
             if expired:  # readable (or gone) again: the normal rule
                 stats["warnings"].append(f"{path}: gone since {since}, no longer kept (older than {keep_days} days)")
@@ -532,8 +551,8 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             except OSError as exc:
                 stats["warnings"].append(f"{path}: gone since {since} and its previous copy could not be carried forward ({exc})")
                 continue
-            if old.get("sha256") and item.get("sha256") != old["sha256"]:
-                text = f"{path}: every copy of the newest version ({old['sha256'][:12]}) was read and found damaged; an older version ({str(item.get('sha256'))[:12]}) was carried instead"
+            text = _skipped_text(path, old, item, skipped)
+            if text:
                 stats["warnings"].append(text)
                 stats["errors"].append(text)
             old = {**old, "size": item.get("size"), "sha256": item.get("sha256")}

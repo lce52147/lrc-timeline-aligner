@@ -761,6 +761,27 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(self.entry_of("20261103", name)["sha256"], sha(b'{"v":1}'))
         self.assertTrue(any(sha(b'{"v":2}')[:12] in text and sha(b'{"v":1}')[:12] in text and "damaged" in text for text in stats["warnings"]), stats["warnings"])
 
+    def test_an_unreadable_middle_version_stops_the_fallback_below_a_damaged_newest_one(self) -> None:
+        name = "alpha.review-edits.json"
+        source = self.files[name]
+        for day, data in (("20261101", b'{"v":0}'), ("20261102", b'{"v":1}'), ("20261103", b'{"v":2}')):
+            source.write_bytes(data)
+            self.run_backup(day)
+        source.unlink()
+        (self.dest / "20261103" / "reports" / name).write_bytes(b"zzzzzzz")  # v2: read, damaged
+        stack, sleeps = self.unreadable_day(name, "20261102")  # v1: only unreadable
+        with stack, sleeps:
+            code, stats = self.run_backup("20261104", 3)
+        self.assertEqual(code, 1)
+        entry = self.entry_of("20261104", name)
+        self.assertEqual((entry["status"], entry["sha256"]), ("unverified", sha(b'{"v":1}')))
+        self.assertFalse((self.dest / "20261104" / "reports" / name).exists(), "v0 was not carried past the unreadable v1")
+        self.assertTrue((self.dest / "20261102" / "reports" / name).exists(), "the unreadable v1 holder stays pinned")
+        code, stats = self.run_backup("20261105", 3)  # v1 readable again: it is carried, v2 stays skipped
+        self.assertEqual((self.dest / "20261105" / "reports" / name).read_bytes(), b'{"v":1}')
+        self.assertEqual(self.entry_of("20261105", name)["sha256"], sha(b'{"v":1}'))
+        self.assertEqual((code, stats["errors"]), (0, []))  # v1 is the version the unverified entry names
+
     def test_a_read_error_on_the_same_path_loses_nothing(self) -> None:
         name = "alpha.review-edits.json"
         self.run_backup("20261101")
