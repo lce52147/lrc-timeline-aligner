@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -603,6 +604,97 @@ class BackupTests(unittest.TestCase):
         self.assertEqual((self.dest / "20261105" / "reports" / bak).read_bytes(), b"old alpha")
         entry = next(item for item in self.manifest("20261105")["files"] if item["path"].endswith(bak))
         self.assertEqual((entry["status"], entry["sha256"]), ("vanished", sha(b"old alpha")))
+
+    def locked_source(self, name: str):
+        """Patch review_backup._read so the source file called ``name`` cannot be opened."""
+        real = review_backup._read
+
+        def read(path):
+            if Path(path).name == name:
+                raise PermissionError(13, "locked by another process")
+            return real(path)
+        return mock.patch.object(review_backup, "_read", read)
+
+    def test_a_source_read_error_with_an_unreadable_old_copy_never_records_missing_error_and_loses_nothing(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        self.run_backup("20261101")
+        stack, sleeps = self.unreadable_in_snapshots(bak)
+        with stack, sleeps, self.locked_source(bak):
+            code, stats = self.run_backup("20261102", 1)
+        self.assertEqual(code, 1)
+        entry = next(item for item in self.manifest("20261102")["files"] if item["path"].endswith(bak))
+        self.assertEqual((entry["status"], entry["sha256"]), ("unverified", sha(b"old alpha")))
+        self.assertTrue(any(bak in text and "could not be read" in text for text in stats["warnings"]), stats["warnings"])
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        code, stats = self.run_backup("20261103", 1)  # readable again, the source is gone
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertEqual((self.dest / "20261103" / "reports" / bak).read_bytes(), b"old alpha")
+        self.run_backup("20261104", 1)
+        self.assertTrue(any((d / "reports" / bak).exists() for d in self.dest.iterdir() if d.is_dir()), "a snapshot still holds the file")
+
+    def test_a_missing_error_entry_whose_older_snapshot_holds_a_copy_is_carried_when_the_source_vanishes(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        self.run_backup("20261101")
+        later = self.dest / "20261102"
+        shutil.copytree(self.dest / "20261101", later)
+        data = json.loads((later / "manifest.json").read_text(encoding="utf-8"))
+        data["created"] = "2026-11-02T08:00:00"
+        for item in data["files"]:
+            if item["path"].endswith(bak):
+                item.update(status="missing-error", sha256=None, size=None)
+        (later / "reports" / bak).unlink()
+        (later / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        code, stats = self.run_backup("20261103")
+        self.assertEqual((self.dest / "20261103" / "reports" / bak).read_bytes(), b"old alpha")
+        entry = next(item for item in self.manifest("20261103")["files"] if item["path"].endswith(bak))
+        self.assertEqual((entry["status"], entry["sha256"]), ("vanished", sha(b"old alpha")))
+
+    def test_vanished_since_survives_unverified_runs_and_the_recovery(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        self.run_backup("20261101")
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        self.run_backup("20261102")
+        for day in ("20261103", "20261104", "20261105"):
+            stack, sleeps = self.unreadable_in_snapshots(bak)
+            with stack, sleeps:
+                code, stats = self.run_backup(day)
+            self.assertEqual(code, 1)
+            entry = next(item for item in self.manifest(day)["files"] if item["path"].endswith(bak))
+            self.assertEqual((entry["status"], entry["vanished_since"]), ("unverified", "20261102"))
+        code, stats = self.run_backup("20261106")
+        entry = next(item for item in self.manifest("20261106")["files"] if item["path"].endswith(bak))
+        self.assertEqual((entry["status"], entry["vanished_since"]), ("vanished", "20261102"))
+
+    def test_an_unverified_copy_past_keep_days_is_still_pinned_and_escalated_never_deleted(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        self.run_backup("20261101", 2)
+        self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+        self.run_backup("20261102", 2)
+        for day in ("20261103", "20261110", "20261120"):
+            stack, sleeps = self.unreadable_in_snapshots(bak)
+            with stack, sleeps:
+                code, stats = self.run_backup(day, 2)
+            self.assertEqual(code, 1, day)
+            self.assertTrue(any("ESCALATION" in text for text in stats["warnings"]) == (day != "20261103"), stats["warnings"])
+            self.assertTrue((self.dest / "20261101" / "reports" / bak).exists(), day)
+        code, stats = self.run_backup("20261121", 2)  # reads back: now the normal rule applies, it is past keep-days
+        self.assertTrue(any("no longer kept" in text for text in stats["warnings"]), stats["warnings"])
+
+    def test_a_damaged_newest_copy_of_a_vanished_file_falls_back_to_an_intact_older_one(self) -> None:
+        bak = "alpha.lrc.orig-1234abcd.bak"
+        with mock.patch.object(review_backup.os, "link", side_effect=OSError("no hard links here")):
+            self.run_backup("20261101")
+            self.run_backup("20261102")
+            (self.dest / "20261102" / "reports" / bak).write_bytes(b"xxx")
+            self.files["alphaalpha.lrc.orig-1234abcd.bak"].unlink()
+            code, stats = self.run_backup("20261103", 1)
+        self.assertEqual(code, 0, stats["errors"])
+        self.assertEqual((self.dest / "20261103" / "reports" / bak).read_bytes(), b"old alpha")
+        entry = next(item for item in self.manifest("20261103")["files"] if item["path"].endswith(bak))
+        self.assertEqual((entry["status"], entry["sha256"]), ("vanished", sha(b"old alpha")))
+        self.run_backup("20261104", 1)
+        self.assertTrue(any((d / "reports" / bak).exists() for d in self.dest.iterdir() if d.is_dir()), "the intact copy survives pruning")
 
     def test_a_read_error_on_the_same_path_loses_nothing(self) -> None:
         name = "alpha.review-edits.json"

@@ -9,7 +9,12 @@ A source that cannot be read or written is never dropped: the copy the previous 
 ``kept-previous`` with the error; with no previous copy the entry says ``missing-error``. Either way the run exits 1.
 An older copy that cannot be read (as opposed to one that was read and does not match its manifest) is never judged damaged: a vanished file whose old copy stays
 unreadable after a few retries gets the entry ``unverified`` (no file in the new snapshot), every snapshot that holds a copy of it is kept from pruning, and every run
-warns and exits 1 until the copy can be read again.
+warns and exits 1 until the copy can be read again. An ``unverified`` entry keeps the real ``vanished_since`` (when the source was first missing), also through the
+recovery to ``vanished``. Pinning has no time bound while the copy stays unreadable: past ``--keep-days`` the run still pins and escalates the warning (``ESCALATION``);
+an unverified copy is never deleted automatically, only once it reads back is the normal ``--keep-days`` rule applied to it.
+A read error on a source whose old copy is itself unreadable gives the same ``unverified`` entry (never ``missing-error``). A ``missing-error`` entry whose older snapshots
+still hold a copy is searched like an ``unverified`` one when its source is gone. For a vanished file the newest holder is tried first, then every older holder: the first
+one that reads back to its own manifest sha256 is carried, and only when every holder is damaged is the file dropped with a warning.
 A source that is no longer found (a deleted song, an offline drive) is carried forward the same way with status ``vanished`` and ``vanished_since``, a warning and
 exit 0, until ``vanished_since`` is older than ``--keep-days``. A folder named like today's snapshot that this script did not make is never touched: the new
 snapshot goes to ``YYYYMMDD-HHMMSS`` and the run exits 1.
@@ -268,41 +273,53 @@ def _old_copy(old, previous_dir, relative, warnings=None):
 
 
 def _holders(found, relative):
-    """Every older snapshot file that holds ``relative``, newest first. Used for an ``unverified`` entry, whose own snapshot holds no file."""
+    """[(path, manifest item)] of every older snapshot file that holds ``relative``, newest first. Used for an entry whose own snapshot holds no file."""
     result = []
     for _day, directory, manifest in reversed(found):
         for item in manifest["files"]:
             if _key(item.get("path")) == _key(relative) and item.get("status") in COPY_STATUSES and pathlib.Path(_lp(directory / relative)).is_file():
-                result.append(directory / relative)
+                result.append((directory / relative, item))
     return result
 
 
-def _carry_vanished(old, previous_dir, found, relative):
-    """(path to carry or None, "ok" | "damaged" | "unreadable" | "none") for a source that vanished: the first old copy that reads back to its manifest sha256."""
-    if old.get("status") == "unverified":
-        candidates = _holders(found, relative)
-    else:
-        path = previous_dir / relative if previous_dir is not None and old.get("status") in COPY_STATUSES else None
-        candidates = [path] if path is not None and pathlib.Path(_lp(path)).is_file() else []
+def _carry_vanished(old, found, relative):
+    """(path, item, state) for a source that is gone: the newest holder that reads back to its own manifest sha256, preferring the version ``old`` names.
+    state is "ok", "damaged" (every holder read and none matched), "unreadable" (no holder is ok and at least one could not be read) or "none" (no holder)."""
+    holders = _holders(found, relative)
+    if old.get("sha256"):
+        holders.sort(key=lambda pair: pair[1].get("sha256") != old["sha256"])  # stable: newest first within each group
     states = []
-    for path in candidates:
-        state = _check(path, old)
+    for path, item in holders:
+        state = _check(path, item)
         if state == "ok":
-            return path, "ok"
+            return path, item, "ok"
         states.append(state)
-    return None, "unreadable" if "unreadable" in states else "damaged" if states else "none"
+    return None, None, "unreadable" if "unreadable" in states else "damaged" if states else "none"
 
 
-def _keep_previous(temp, relative, source, old, previous_dir, error, warnings=None):
-    """Manifest entry for a source that could not be read or written: carry the previous snapshot's copy forward or record that none exists."""
+def _keep_previous(temp, relative, source, old, found, error, warnings):
+    """Manifest entry for a source that could not be read or written: carry the newest intact older copy forward; a copy that cannot be read is pinned
+    (``unverified``, no file in this snapshot), never dropped; ``missing-error`` only when no older snapshot holds a copy that could be good."""
     entry = {"path": str(relative), "source": source, "error": error}
-    old_path = _old_copy(old, previous_dir, relative, warnings)
-    if old_path is not None:
+    old = old or {}
+    path, item, state = _carry_vanished(old, found, relative)
+    lost = {"size": old.get("size"), "sha256": old.get("sha256")}
+    if state == "ok":
         try:
-            _carry(old_path, temp / relative)
-            return {**entry, "size": old.get("size"), "sha256": old.get("sha256"), "status": "kept-previous"}
+            _carry(path, temp / relative)
+            return {**entry, "size": item.get("size"), "sha256": item.get("sha256"), "status": "kept-previous"}
         except OSError as exc:
             entry["error"] += f"; previous copy could not be carried forward: {exc}"
+            state = "unreadable"
+            warnings.append(f"{path}: the older snapshot's copy could not be carried forward ({exc}); it stays pinned")
+    elif state == "unreadable":
+        warnings.append(f"{relative}: the older snapshot's copy could not be read to check it (read error, the bytes are not known to be bad); it was left untouched and stays pinned")
+    elif state == "damaged":
+        warnings.append(f"{relative}: every older snapshot's copy no longer matches its manifest (damaged); none was carried into the new snapshot")
+    if state == "unreadable":
+        if old.get("vanished_since"):
+            entry["vanished_since"] = old["vanished_since"]
+        return {**entry, **lost, "status": "unverified"}
     return {**entry, "size": None, "sha256": None, "status": "missing-error"}
 
 
@@ -432,7 +449,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                 data = _read(source)
             except (OSError, BackupError) as exc:
                 stats["errors"].append(f"cannot read {source}: {exc}")
-                entry = _keep_previous(temp, relative, source, previous_files.get(_key(relative)), previous_dir, str(exc), stats["warnings"])
+                entry = _keep_previous(temp, relative, source, previous_files.get(_key(relative)), previous, str(exc), stats["warnings"])
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
@@ -451,7 +468,7 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                         os.unlink(_lp(temp / relative))
                     except OSError:
                         pass
-                entry = _keep_previous(temp, relative, source, old, previous_dir, f"write failed: {exc}", stats["warnings"])
+                entry = _keep_previous(temp, relative, source, old, previous, f"write failed: {exc}", stats["warnings"])
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
@@ -469,28 +486,36 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
         expiry = (today - timedelta(days=keep_days)).strftime("%Y%m%d")
         for old in sorted(previous_files.values(), key=lambda item: item["path"]):
             path = old["path"]
-            if _key(path) in collected or _key(path) in made or old.get("status") not in COPY_STATUSES + ("unverified",):
+            if _key(path) in collected or _key(path) in made or old.get("status") not in COPY_STATUSES + ("unverified", "missing-error"):
                 continue
             relative = pathlib.PurePosixPath(path)
             if report_unreadable and old.get("status") != "unverified":  # the report that names it could not be read: not a deletion, an error
-                entry = _keep_previous(temp, relative, old.get("source", ""), old, previous_dir, "not collected: a report could not be read", stats["warnings"])
+                entry = _keep_previous(temp, relative, old.get("source", ""), old, previous, "not collected: a report could not be read", stats["warnings"])
                 stats["kept"] += entry["status"] == "kept-previous"
                 entries.append(entry)
                 continue
-            since = old.get("vanished_since") if old.get("status") == "vanished" and old.get("vanished_since") else day
-            if since < expiry:
+            since = old.get("vanished_since") if old.get("status") in ("vanished", "unverified") and old.get("vanished_since") else day
+            expired = since < expiry
+            if expired and old.get("status") != "unverified":  # an unverified copy is never expired unread: it is checked below
                 stats["warnings"].append(f"{path}: gone since {since}, no longer kept (older than {keep_days} days)")
                 continue
-            old_path, state = _carry_vanished(old, previous_dir, previous, relative)
+            old_path, item, state = _carry_vanished(old, previous, relative)
             if state == "unreadable":  # not "damaged": nothing was read, so the only copy stays where it is and is pinned against pruning
                 text = f"{path}: gone since {since} and its previous copy could not be read to verify it; no file was carried, the older snapshot(s) holding it are kept"
+                if expired:
+                    text = f"ESCALATION: {path}: gone since {since}, past --keep-days {keep_days}, and its previous copy STILL could not be read; it is never deleted automatically, the older snapshot(s) holding it stay pinned until it reads back or you remove it by hand"
                 stats["warnings"].append(text)
                 stats["errors"].append(text)
                 made.add(_key(path))
                 entries.append({"path": path, "source": old.get("source", ""), "size": old.get("size"), "sha256": old.get("sha256"), "status": "unverified", "vanished_since": since})
                 continue
+            if expired:  # readable (or gone) again: the normal rule
+                stats["warnings"].append(f"{path}: gone since {since}, no longer kept (older than {keep_days} days)")
+                continue
+            if state == "none" and old.get("status") == "missing-error":  # it never had a copy: nothing to carry, nothing lost
+                continue
             if state == "damaged":
-                stats["warnings"].append(f"{path}: the older snapshot's copy no longer matches its manifest (damaged); it was left untouched and not carried into the new snapshot")
+                stats["warnings"].append(f"{path}: every older snapshot's copy no longer matches its manifest (damaged); it was left untouched and not carried into the new snapshot")
             try:
                 if old_path is None:
                     raise OSError("no previous copy")
@@ -498,6 +523,9 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             except OSError as exc:
                 stats["warnings"].append(f"{path}: gone since {since} and its previous copy could not be carried forward ({exc})")
                 continue
+            if old.get("sha256") and item.get("sha256") != old["sha256"]:
+                stats["warnings"].append(f"{path}: the newest copy was damaged; an older version of the file was carried instead")
+            old = {**old, "size": item.get("size"), "sha256": item.get("sha256")}
             made.add(_key(path))
             stats["warnings"].append(f"{path}: source not found (gone since {since}); keeping the previous copy")
             stats["vanished"] += 1
