@@ -547,6 +547,73 @@ class BackupTests(unittest.TestCase):
         # names without a manifest time still order by the time in the name
         self.assertLess(review_backup._snapshot_time("20261129", {}), review_backup._snapshot_time("20261129-080000", {}))
 
+    # --- r4 fixes ---------------------------------------------------------------------------------------------------------------------------
+
+    def test_baks_of_a_name_with_brackets_are_collected(self) -> None:
+        for name in ("Song [Live]", "[MV] Other", "Plain [feat. X] [1]"):
+            lrc = self.music / f"{name}.lrc"
+            lrc.write_bytes(b"[00:01.00]x\n")
+            baks = [lrc.with_name(lrc.name + ".orig-1234abcd.bak"), lrc.with_name(lrc.name + ".pre-s2tw-deadbeef.bak")]
+            for bak in baks:
+                bak.write_bytes(b"old " + name.encode())
+            (self.reports / f"{name}.align-report.json").write_text(json.dumps({"output_path": str(lrc)}), encoding="utf-8")
+            with self.subTest(name=name):
+                found = review_backup.collect_sources(self.reports, None, [], [])
+                sources = {Path(key).name for key in found}
+                self.assertTrue({bak.name for bak in baks} <= sources, sources)
+        # a bracket name must not pull in the .bak of a neighbour that a character class would have matched
+        near = self.music / "Song L.lrc"
+        near.write_bytes(b"x")
+        (self.music / "Song L.lrc.orig-1234abcd.bak").write_bytes(b"neighbour")
+        found = review_backup.collect_sources(self.reports, None, [], [])
+        self.assertNotIn("Song L.lrc.orig-1234abcd.bak", {Path(key).name for key in found})
+
+    @staticmethod
+    def _long_tree(base: Path) -> Path:
+        deep = base
+        for _ in range(8):
+            deep = deep / ("long-directory-name-" + "y" * 20)
+        os.makedirs(review_backup._lp(deep))
+        with open(review_backup._lp(deep / "file.txt"), "wb") as handle:
+            handle.write(b"x")
+        return base
+
+    @unittest.skipUnless(os.name == "nt", "extended-length paths are a Windows matter")
+    def test_remove_tree_handles_paths_past_max_path(self) -> None:
+        tree = self._long_tree(self.dest / "20260101")
+        self.assertGreater(len(str(tree)) + 8 * len("\long-directory-name-" + "y" * 20) + len("\file.txt"), 260)
+        review_backup._remove_tree(tree)
+        self.assertFalse(os.path.exists(review_backup._lp(tree)))
+
+    @unittest.skipUnless(os.name == "nt", "extended-length paths are a Windows matter")
+    def test_prune_removes_a_snapshot_with_a_long_path(self) -> None:
+        self.run_backup("20260101")
+        self._long_tree(self.dest / "20260101" / "deep")
+        self.assertEqual(self.run_backup("20261201")[0], 0)
+        self.assertFalse((self.dest / "20260101").exists())
+
+    def test_failing_to_remove_the_replaced_folder_is_a_warning_not_a_failed_run(self) -> None:
+        self.assertEqual(self.run_backup("20261130")[0], 0)
+        real = review_backup._remove_tree
+        def failing(path):
+            if ".tmp-replaced-" in str(path):
+                raise OSError(5, "Access is denied")
+            return real(path)
+        with mock.patch.object(review_backup, "_remove_tree", failing):
+            code, stats = self.run_backup("20261130")  # same day: the earlier snapshot is replaced
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertTrue(any("could not remove the replaced folder" in text for text in stats["warnings"]), stats["warnings"])
+        self.assertTrue((self.dest / "20261130" / "manifest.json").is_file(), "the new snapshot is published")
+        left = [item for item in self.dest.iterdir() if ".tmp-replaced-" in item.name]
+        self.assertEqual(len(left), 1)
+        self.assertEqual(self.run_backup("20261201")[0], 0)  # the next run cleans it (only folders this script made)
+        self.assertEqual([item for item in self.dest.iterdir() if ".tmp-replaced-" in item.name], [])
+        foreign = self.dest / "20260102.tmp-replaced-9"
+        foreign.mkdir()
+        (foreign / "keep.txt").write_bytes(b"not ours")
+        self.assertEqual(self.run_backup("20261202")[0], 0)
+        self.assertEqual((foreign / "keep.txt").read_bytes(), b"not ours")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1467,7 +1467,7 @@ def _apply_flags(song):
         return
     if not active:
         return
-    bound, unmatched = review_remote.bind_flags(song.get("rows", []), active)
+    bound, unmatched = review_remote.bind_flags(song.get("rows", []), active, song.get("base_sha256"))
     for row in song.get("rows", []):
         flags = bound.get(row["entry"])
         if not flags:
@@ -1497,12 +1497,24 @@ def _record_flag(song, body, kind):
     path = review_remote.flags_path(song["edits"])
     if any(record.get("flag_id") == fields["flag_id"] and record.get("type") == "flag" for record in review_remote.read_records(path)):
         return 200, {"flag_id": fields["flag_id"], "duplicate": True}
-    record = review_remote.flag_record(fields, song.get("base_sha256"), kind)
+    unique = review_remote.text_unique_in(song.get("rows", []), fields["line_key"]) if fields["lrc_sha256"] == song.get("base_sha256") else None
+    record = review_remote.flag_record(fields, song.get("base_sha256"), kind, unique)
     try:
         review_remote.append_record(path, record)
     except OSError as exc:
         return 500, {"error": f"cannot record flag: {exc}"}
     return 200, {"flag_id": fields["flag_id"], "duplicate": False, "stale": record["stale"], "_changed": True}
+
+
+def _record_rebind(song, from_sha, to_sha, key_map):
+    """After an LRC save that changed the file's hash: tell the flag sidecar where each line went (old key -> new key, null = deleted), so a phone
+    flag follows the line EvanOG flagged. Nothing is written for a song without flags; a failed append leaves the flags unverified (unmatched), never wrong."""
+    try:
+        path = review_remote.flags_path(song["edits"])
+        if path.is_file() and from_sha != to_sha:
+            review_remote.append_record(path, review_remote.rebind_record(from_sha, to_sha, key_map))
+    except (KeyError, OSError):
+        pass
 
 
 def _resolve_flag(song, body, kind):
@@ -2024,9 +2036,7 @@ def _save_song(song, body):
                 taken.add(new_entry)
         _rebind_harmony(song, (_sha256_bytes(current), _sha256_bytes(auto_bytes)), (after_sha, _sha256_bytes(auto_bytes)),
                         len(mapping), len(firsts), entry_map)
-    result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
-    if adjusted:
-        result["adjusted_cs"] = adjusted
+    key_map = None
     if deleted:
         # Every line below a deleted one moves up and the line_key carries the line index: old key -> new key (null = deleted),
         # so the page can carry its 已確認 marks and drafts across the save.
@@ -2036,6 +2046,11 @@ def _save_song(song, body):
             old_key = _line_key(original_lines, group)
             shift = sum(1 for index in removed_sorted if index < group[0])
             key_map[old_key] = None if position in deleted else f"{group[0] - shift}:{old_key.split(':', 1)[1]}"
+    _record_rebind(song, _sha256_bytes(current), after_sha, key_map)   # before the payload, so the returned rows bind the phone flags to the new file
+    result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
+    if adjusted:
+        result["adjusted_cs"] = adjusted
+    if key_map is not None:
         result["line_key_map"] = key_map
     return 200, result
 
@@ -2221,13 +2236,15 @@ def _convert_song(song, body):
     new_reference = _sha256_bytes(auto_updated) if auto_updated is not None else (
         old_reference if auto.is_file() else _sha256_bytes(updated))
     _rebind_harmony(song, (_sha256_bytes(current), old_reference), (_sha256_bytes(updated), new_reference), len(mapping), len(mapping))
-    result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
-    result["converted"] = converted
     # A converted row's line_key hash follows its text: old key -> new key, so the page can carry its 已確認 marks across.
-    result["line_key_map"] = {
+    key_map = {
         _line_key(original_lines, group): _line_key(lines, group)
         for group in mapping if _line_key(original_lines, group) != _line_key(lines, group)
     }
+    _record_rebind(song, _sha256_bytes(current), _sha256_bytes(updated), key_map)
+    result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
+    result["converted"] = converted
+    result["line_key_map"] = key_map
     return 200, result
 
 
@@ -3300,8 +3317,20 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         def field(name):
             return values.get(name, [""])[0]
         store = self.server.store
+        def identity(i):
+            return (str(store.songs[i].get("report")), str(store.songs[i].get("audio_path"))) if 0 <= i < len(store.songs) else None
         with store.lock:
-            index, candidates = review_remote.match_song(store.songs, field("file"), field("title"), field("artist"), field("duration_ms") or None)
+            index, candidates = review_remote.stem_match(store.songs, field("file"))
+            snapshot = review_remote.tag_snapshot(store.songs, field("duration_ms") or None) if index is None and not candidates else None
+            chosen = identity(index) if index is not None else None
+        if snapshot is not None:
+            # The title + artist fallback opens audio files: read the tags with the store lock free, then check the list did not change.
+            index, candidates = review_remote.tag_match(snapshot, field("title"), field("artist"))
+            chosen = next(((item[1], item[2]) for item in snapshot if item[0] == index), None) if index is not None else None
+        with store.lock:
+            if index is not None and identity(index) != chosen:
+                self._json(409, {"error": "the song list changed; look the song up again", "code": "song_changed"})
+                return
             if index is None:
                 if candidates:
                     self._json(409, {"error": "more than one song matches", "code": "ambiguous", "candidates": candidates})

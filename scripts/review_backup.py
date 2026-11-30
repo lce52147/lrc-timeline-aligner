@@ -16,6 +16,7 @@ Runs under ``pythonw``: nothing is written to stdout/stderr unless they exist; t
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -52,6 +53,15 @@ def _lp(path):
     """Windows extended-length form (the question-mark prefix) for a path near MAX_PATH; any other path as it is."""
     text = str(path)
     if os.name != "nt" or len(text) < 240 or text.startswith("\\\\?\\"):
+        return text
+    text = os.path.abspath(text)
+    return "\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text
+
+
+def _extended(path):
+    """The extended-length form whatever the length: removing a tree meets paths longer than the root it was given."""
+    text = str(path)
+    if os.name != "nt" or text.startswith("\\\\?\\"):
         return text
     text = os.path.abspath(text)
     return "\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text
@@ -116,7 +126,7 @@ def collect_sources(report_dir, reading_dict, warnings, errors):
                 warnings.append(f"{report.name}: LRC not found ({value})")
                 continue
             output = beside
-        for pattern in (output.name + ".orig-*.bak", output.name + ".pre-s2tw-*.bak"):
+        for pattern in (glob.escape(output.name) + ".orig-*.bak", glob.escape(output.name) + ".pre-s2tw-*.bak"):  # [Live] is a name, not a character class
             for backup in sorted(output.parent.glob(pattern)):
                 add(backup)
     if reading_dict is not None:
@@ -268,6 +278,7 @@ def _remove_tree(path):
     def retry(function, target, _info):
         os.chmod(target, 0o700)
         function(target)
+    path = _extended(path)  # a snapshot can hold paths past MAX_PATH (every file operation of the copy goes through _lp)
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=retry)
     else:
@@ -291,8 +302,12 @@ def prune(dest, keep_days, today, log=lambda text: None):
         names = []
     for name in names:
         directory = pathlib.Path(dest) / name
-        if ".tmp-" in name and (directory / TMP_MARK).exists() and time.time() - directory.stat().st_mtime > 86400:
-            _remove_tree(directory)
+        if ".tmp-" in name and (directory / TMP_MARK).exists() and (".tmp-replaced-" in name or time.time() - directory.stat().st_mtime > 86400):  # a replaced folder is finished business
+            try:
+                _remove_tree(directory)
+            except OSError as exc:  # left for the next run; a stuck leftover is no reason to fail the snapshot
+                log(f"warning: could not remove abandoned {name} ({exc})")
+                continue
             log(f"removed abandoned {name}")
     return removed
 
@@ -418,8 +433,15 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
             replaced = dest / f"{day}.tmp-replaced-{os.getpid()}"
             os.rename(final, replaced)
         os.rename(temp, final)
-        if replaced is not None:
-            _remove_tree(replaced)
+        if replaced is not None:  # the new snapshot is published; failing to clear the old folder is a warning, never a failed run
+            try:
+                with open(_lp(replaced / TMP_MARK), "w", encoding="ascii") as mark:  # _lp: a long --dest is the case this folder is left behind in
+                    mark.write("replaced snapshot of review_backup.py; safe to delete when no backup is running\n")
+                _remove_tree(replaced)
+            except OSError as exc:
+                warning = f"could not remove the replaced folder {replaced.name} ({exc}); the next run removes it"
+                stats["warnings"].append(warning)
+                log("warning: " + warning)
     except Exception as exc:  # any failure leaves the previous snapshots as they were
         stats["errors"].append(f"snapshot failed: {exc}")
         if temp.exists():

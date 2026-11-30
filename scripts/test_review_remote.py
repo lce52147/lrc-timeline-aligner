@@ -599,6 +599,42 @@ class LookupTests(RemoteServerBase):
             self.assertEqual(self.lookup("file=renamed.mp3&title=some%20title&artist=SOME%20ARTIST&duration_ms=101500")[0], 200)
             self.assertEqual(self.lookup("file=renamed.mp3&title=some%20title&artist=SOME%20ARTIST&duration_ms=104000")[0], 404)
 
+    def _lock_is_free(self) -> bool:
+        """True when ANOTHER thread can take the store lock now (an RLock is always free to the thread that holds it)."""
+        got = []
+        def probe():
+            if self.server.store.lock.acquire(timeout=1):
+                got.append(True)
+                self.server.store.lock.release()
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join(5)
+        return bool(got)
+
+    def test_title_artist_fallback_reads_tags_outside_the_store_lock_and_caches_them(self) -> None:
+        seen = []
+        def tags(path):
+            seen.append((path, self._lock_is_free()))
+            return "Some Title", "Some Artist"
+        query = "file=renamed.mp3&title=some%20title&artist=SOME%20ARTIST&duration_ms=101500"
+        with mock.patch.object(review_remote, "_tags_of", tags):
+            self.assertEqual(self.lookup(query)[0], 200)
+            self.assertEqual(self.lookup(query)[0], 200)
+        self.assertEqual(seen, [(str(self.audio), True)], "one read, with the lock free; the second lookup used the cache")
+        self.audio.write_bytes(b"0123456789-changed")  # size and mtime change: read again
+        with mock.patch.object(review_remote, "_tags_of", tags):
+            self.assertEqual(self.lookup(query)[0], 200)
+        self.assertEqual([free for _p, free in seen], [True, True])
+
+    def test_song_list_changing_during_the_tag_reads_gives_song_changed(self) -> None:
+        store = self.server.store
+        def tags(path):
+            store.songs.insert(0, {**store.songs[0], "report": str(self.root / "A Other.align-report.json")})  # a re-sort while the tags are being read
+            return "Some Title", "Some Artist"
+        with mock.patch.object(review_remote, "_tags_of", tags):
+            status, _h, body = self.lookup("file=renamed.mp3&title=some%20title&artist=SOME%20ARTIST&duration_ms=101500")
+        self.assertEqual((status, json.loads(body)["code"]), (409, "song_changed"))
+
     def test_encoding_uncertain_lrc_gets_the_existing_409_body(self) -> None:
         with mock.patch.object(review_server, "lrc_encoding_uncertain", return_value=True):
             status, _h, data = self.lookup("file=Song One.flac")
@@ -697,7 +733,9 @@ class FlagTests(RemoteServerBase):
         status, _h, data = self.flag(self.flag_body("flag-stale-001", lrc_sha256="0" * 64))
         self.assertEqual((status, json.loads(data)["stale"]), (200, True))
         self.assertTrue(self.lines()[0]["stale"])
-        self.assertTrue(self.detail()["rows"][0]["phone_flag"]["stale"])
+        detail = self.detail()  # a hash that matches no LRC of this song proves nothing: the flag is listed on the song header, never put on a line
+        self.assertNotIn("phone_flag", detail["rows"][0])
+        self.assertEqual([(item["flag_id"], item["stale"]) for item in detail["flags"]["unmatched"]], [("flag-stale-001", True)])
 
     def test_validation(self) -> None:
         good = self.flag_body("flag-valid-001")
@@ -730,7 +768,8 @@ class FlagTests(RemoteServerBase):
         song = {"edits": str(self.root / "x.review-edits.json"), "rows": [
             {"entry": 1, "line_key": "0:aa", "review": "OK", "risk": "low", "reason_codes": [], "reason": ""},
             {"entry": 2, "line_key": "1:bb", "review": "OK", "risk": "low", "reason_codes": [], "reason": ""}], "review_rows": 0}
-        review_remote.append_record(review_remote.flags_path(song["edits"]), {"type": "flag", "flag_id": "flag-unmark-01", "line_key": "1:bb", "entry": 2, "position_s": 3.0, "note": "", "device": "d"})
+        review_remote.append_record(review_remote.flags_path(song["edits"]), {"type": "flag", "flag_id": "flag-unmark-01", "line_key": "1:bb", "entry": 2, "position_s": 3.0, "note": "", "device": "d", "lrc_sha256": "a" * 64})
+        song["base_sha256"] = "a" * 64
         review_server._apply_flags(song)
         self.assertEqual([row["review"] for row in song["rows"]], ["OK", "REVIEW"])
         self.assertEqual(song["review_rows"], 1)
@@ -780,6 +819,122 @@ class FlagTests(RemoteServerBase):
         self.assertEqual([item["flag_id"] for item in detail["flags"]["unmatched"]], ["flag-gone-0001"])
         self.assertEqual(detail["flags"]["active"], 2)
         self.assertEqual(self.flag_file().read_bytes().count(b"\n"), 2, "nothing was dropped from the sidecar")
+
+    # --- r4 fixes: a phone flag is never shown on a line EvanOG did not flag ---------------------------------------------------------------
+
+    SHA0, SHA1, SHA2 = "0" * 64, "1" * 64, "2" * 64
+
+    @staticmethod
+    def _rows(*keys):
+        return [{"entry": n, "line_key": key} for n, key in enumerate(keys, start=1)]
+
+    def _flag(self, flag_id, key, sha, **extra):
+        return {"type": "flag", "flag_id": flag_id, "line_key": key, "entry": 1, "position_s": 1.0, "lrc_sha256": sha, "device": "d", **extra}
+
+    def _bind(self, records, rows, current):
+        return review_remote.bind_flags(rows, review_remote.active_flags(records), current)
+
+    def test_repeated_chorus_flag_follows_the_flagged_repetition_through_a_rebind(self) -> None:
+        # claude-21 probe A: lines 3 and 4 are both "la la" (hash h); the first one is flagged, then line 1 is deleted by a save.
+        records = [self._flag("f1", "3:h", self.SHA0), review_remote.rebind_record(self.SHA0, self.SHA1, {"1:a": None, "2:b": "1:b", "3:h": "2:h", "4:h": "3:h"})]
+        bound, unmatched = self._bind(records, self._rows("0:z", "1:b", "2:h", "3:h"), self.SHA1)
+        self.assertEqual(({k: [f["flag_id"] for f in v] for k, v in bound.items()}, unmatched), ({3: ["f1"]}, []))
+        # without the record the same file is unverified and a repeated text is not guessed
+        bound, unmatched = self._bind(records[:1], self._rows("0:z", "1:b", "2:h", "3:h"), self.SHA1)
+        self.assertEqual((bound, [f["flag_id"] for f in unmatched]), ({}, ["f1"]))
+
+    def test_a_deleted_line_is_unmatched_even_when_its_text_is_elsewhere(self) -> None:
+        # claude-21 probe B: the flagged line 2:h is deleted, the same lyric stays once at 9:h
+        records = [self._flag("f2", "2:h", self.SHA0, text_unique=False), review_remote.rebind_record(self.SHA0, self.SHA1, {"2:h": None, "10:h": "9:h"})]
+        bound, unmatched = self._bind(records, self._rows("0:a", "9:h"), self.SHA1)
+        self.assertEqual((bound, [f["flag_id"] for f in unmatched]), ({}, ["f2"]))
+        # a unique text does not rescue a flag whose line was deleted by a save either
+        records[0]["text_unique"] = True
+        self.assertEqual(self._bind(records, self._rows("0:a", "9:h"), self.SHA1)[0], {})
+
+    def test_text_fallback_needs_a_text_that_was_unique_at_flag_time(self) -> None:
+        # claude-22 F3 trace: the flag on the second chorus line (5:chorus) must not move to the only remaining copy
+        rows = self._rows("0:aaa", "1:chorus", "2:bbb")
+        for extra in ({}, {"text_unique": None}, {"text_unique": False}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self._bind([self._flag("f3", "5:chorus", self.SHA0, **extra)], rows, self.SHA1)[0], {})
+        bound, _u = self._bind([self._flag("f3", "5:chorus", self.SHA0, text_unique=True)], rows, self.SHA1)
+        self.assertEqual(list(bound), [2])  # unique then and unique now: the hand edit is followed
+        twice = self._rows("0:aaa", "1:chorus", "2:chorus")
+        self.assertEqual(self._bind([self._flag("f3", "5:chorus", self.SHA0, text_unique=True)], twice, self.SHA1)[0], {})
+
+    def test_exact_key_with_a_different_hash_is_unverified(self) -> None:
+        rows = self._rows("0:aa", "1:h", "2:h")
+        self.assertEqual(self._bind([self._flag("f4", "1:h", self.SHA0)], rows, self.SHA1)[0], {})
+        self.assertEqual(list(self._bind([self._flag("f4", "1:h", self.SHA1)], rows, self.SHA1)[0]), [2])  # the hash it was made against is current
+
+    def test_rebinds_chain_in_order_and_a_late_flag_made_on_an_old_hash_follows_them(self) -> None:
+        records = [self._flag("f5", "3:h", self.SHA0),
+                   review_remote.rebind_record(self.SHA0, self.SHA1, {"3:h": "2:h", "4:h": "3:h"}),
+                   review_remote.rebind_record(self.SHA1, self.SHA2, {"2:h": "1:h", "3:h": "2:h"}),
+                   self._flag("f6", "4:h", self.SHA0)]  # a phone that had loaded the old text
+        bound, unmatched = self._bind(records, self._rows("0:z", "1:h", "2:h"), self.SHA2)
+        self.assertEqual(({k: [f["flag_id"] for f in v] for k, v in bound.items()}, unmatched), ({2: ["f5"], 3: ["f6"]}, []))
+        before = [json.dumps(r, sort_keys=True) for r in records]
+        review_remote.active_flags(records)
+        self.assertEqual(before, [json.dumps(r, sort_keys=True) for r in records], "the original records are not changed")
+
+    def _chorus_song(self):
+        lines = [b"[ar:test]", b"[00:00.00]title", b"[00:01.00]one", b"[00:02.00]la la", b"[00:03.00]la la", b"[00:04.00]four", b""]
+        self.output.write_bytes(b"\xef\xbb\xbf" + b"\n".join(lines))
+        self.server.store = review_server.ReviewStore(self.root, [self.report])
+
+    def _save(self, edits=(), deletes=()):
+        detail = self.detail()
+        body = {"base_sha256": detail["base_sha256"], "edits": list(edits)}
+        if deletes:
+            body["deletes"] = [{"entry": entry, "line_key": detail["rows"][entry - 1]["line_key"]} for entry in deletes]
+        status, _h, data = self.as_local("POST", "/api/song/0/save", body)
+        self.assertEqual(status, 200, data)
+        return json.loads(data)
+
+    def _flags_on(self, detail):
+        return {row["entry"]: row["phone_flag"]["flag_id"] for row in detail["rows"] if "phone_flag" in row}
+
+    def test_delete_above_a_flagged_repetition_keeps_the_flag_on_it(self) -> None:
+        self._chorus_song()
+        self.assertEqual(self.flag(self.flag_body("flag-chor-0001", row=1))[0], 200)  # the first "la la"
+        self.assertEqual(self._flags_on(self.detail()), {2: "flag-chor-0001"})
+        result = self._save(deletes=[1])
+        self.assertEqual(self._flags_on(result), {1: "flag-chor-0001"})
+        self.assertEqual(result["flags"]["unmatched"], [])
+        self.assertEqual(self._flags_on(self.detail()), {1: "flag-chor-0001"})
+        self.assertEqual([r["type"] for r in self.lines()], ["flag", "rebind"])
+        self.assertEqual(set(self.lines()[1]), {"type", "from_sha256", "to_sha256", "map", "recorded_at"})
+
+    def test_deleting_the_flagged_repetition_lists_the_flag_instead_of_moving_it(self) -> None:
+        self._chorus_song()
+        self.flag(self.flag_body("flag-chor-0002", row=1))
+        result = self._save(deletes=[2])
+        self.assertEqual(self._flags_on(result), {})
+        self.assertEqual([item["flag_id"] for item in result["flags"]["unmatched"]], ["flag-chor-0002"])
+        self.assertEqual([item["flag_id"] for item in self.detail()["flags"]["unmatched"]], ["flag-chor-0002"])
+
+    def test_rebind_across_two_successive_saves_and_a_timing_only_save(self) -> None:
+        self._chorus_song()
+        self.flag(self.flag_body("flag-chor-0003", row=2))  # the second "la la"
+        self.flag(self.flag_body("flag-uniq-0001", row=3))  # "four", a unique line
+        self._save(deletes=[1])
+        after_two = self._save(edits=[{"entry": 1, "cs": 210, "source": "manual", "nudge_cs": 10, "line_key": self.detail()["rows"][0]["line_key"]}])
+        self.assertEqual(self._flags_on(after_two), {2: "flag-chor-0003", 3: "flag-uniq-0001"})
+        result = self._save(deletes=[1])  # the first "la la" goes too
+        self.assertEqual(self._flags_on(result), {1: "flag-chor-0003", 2: "flag-uniq-0001"})
+        self.assertEqual([r["type"] for r in self.lines()], ["flag", "flag", "rebind", "rebind", "rebind"])
+        self.assertEqual(self._flags_on(self.detail()), {1: "flag-chor-0003", 2: "flag-uniq-0001"})
+
+    def test_flag_on_a_unique_line_survives_an_insert_above_it(self) -> None:
+        self.flag(self.flag_body("flag-ins-00001", row=3))
+        self.output.write_bytes(self.output.read_bytes().replace(b"[00:01.00]one\n", b"[00:01.00]one\n[00:01.50]inserted\n"))
+        self.store.song(0)
+        detail = self.detail()
+        self.assertEqual(self._flags_on(detail), {5: "flag-ins-00001"})
+        self.assertIn("four", detail["rows"][4]["lyric"])
+        self.assertEqual(detail["flags"]["unmatched"], [])
 
     def test_torn_last_line_is_skipped_and_not_rewritten(self) -> None:
         self.flag(self.flag_body("flag-torn-0001"))
