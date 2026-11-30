@@ -283,18 +283,25 @@ def _holders(found, relative):
 
 
 def _carry_vanished(old, found, relative):
-    """(path, item, state) for a source that is gone: the newest holder that reads back to its own manifest sha256, preferring the version ``old`` names.
-    state is "ok", "damaged" (every holder read and none matched), "unreadable" (no holder is ok and at least one could not be read) or "none" (no holder)."""
+    """(path, item, state) for a source that is gone: the newest holder that reads back to its own manifest sha256 of the version ``old`` names.
+    Holders of that version are searched first and alone: if one of them was only unreadable the state is "unreadable" and no older version is tried
+    (an unreadable copy says nothing about its bytes). Only when every holder of that version was read and found damaged (or none is left) is an older
+    version carried; the caller compares item["sha256"] with ``old`` to warn about it.
+    state is "ok", "damaged" (every holder read and none matched), "unreadable" (no holder is ok and a holder of the preferred version, or of an older one when no preferred one is left, could not be read) or "none" (no holder)."""
     holders = _holders(found, relative)
-    if old.get("sha256"):
-        holders.sort(key=lambda pair: pair[1].get("sha256") != old["sha256"])  # stable: newest first within each group
+    wanted = old.get("sha256")
+    preferred = [pair for pair in holders if pair[1].get("sha256") == wanted] if wanted else []
+    rest = [pair for pair in holders if pair not in preferred]
     states = []
-    for path, item in holders:
-        state = _check(path, item)
-        if state == "ok":
-            return path, item, "ok"
-        states.append(state)
-    return None, None, "unreadable" if "unreadable" in states else "damaged" if states else "none"
+    for group in (preferred, rest):
+        for path, item in group:
+            state = _check(path, item)
+            if state == "ok":
+                return path, item, "ok"
+            states.append(state)
+        if "unreadable" in states:
+            return None, None, "unreadable"
+    return None, None, "damaged" if states else "none"
 
 
 def _keep_previous(temp, relative, source, old, found, error, warnings):
@@ -305,6 +312,8 @@ def _keep_previous(temp, relative, source, old, found, error, warnings):
     path, item, state = _carry_vanished(old, found, relative)
     lost = {"size": old.get("size"), "sha256": old.get("sha256")}
     if state == "ok":
+        if old.get("sha256") and item.get("sha256") != old["sha256"]:
+            warnings.append(f"{relative}: every copy of the newest version ({old['sha256'][:12]}) was read and found damaged; an older version ({str(item.get('sha256'))[:12]}) was carried instead")
         try:
             _carry(path, temp / relative)
             return {**entry, "size": item.get("size"), "sha256": item.get("sha256"), "status": "kept-previous"}
@@ -524,7 +533,9 @@ def run(report_dir, dest, keep_days=30, reading_dict="default", day=None):
                 stats["warnings"].append(f"{path}: gone since {since} and its previous copy could not be carried forward ({exc})")
                 continue
             if old.get("sha256") and item.get("sha256") != old["sha256"]:
-                stats["warnings"].append(f"{path}: the newest copy was damaged; an older version of the file was carried instead")
+                text = f"{path}: every copy of the newest version ({old['sha256'][:12]}) was read and found damaged; an older version ({str(item.get('sha256'))[:12]}) was carried instead"
+                stats["warnings"].append(text)
+                stats["errors"].append(text)
             old = {**old, "size": item.get("size"), "sha256": item.get("sha256")}
             made.add(_key(path))
             stats["warnings"].append(f"{path}: source not found (gone since {since}); keeping the previous copy")

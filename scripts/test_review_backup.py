@@ -696,6 +696,71 @@ class BackupTests(unittest.TestCase):
         self.run_backup("20261104", 1)
         self.assertTrue(any((d / "reports" / bak).exists() for d in self.dest.iterdir() if d.is_dir()), "the intact copy survives pruning")
 
+    def two_versions(self, name: str):
+        """Backups of ``name`` as v1 on 20261101 and v2 on 20261102; returns the source path."""
+        source = self.files[name]
+        source.write_bytes(b'{"v":1}')
+        self.run_backup("20261101")
+        source.write_bytes(b'{"v":2}')
+        self.run_backup("20261102")
+        return source
+
+    def unreadable_day(self, name: str, day: str):
+        """Patch review_backup._sha_of so ``name`` inside the ``day`` snapshot cannot be read."""
+        real = review_backup._sha_of
+
+        def sha_of(path):
+            if Path(path).name == name and Path(path).parent.parent.name == day:
+                return None
+            return real(path)
+        return mock.patch.object(review_backup, "_sha_of", sha_of), mock.patch.object(review_backup, "READ_RETRY_DELAYS", (0, 0))
+
+    def entry_of(self, day: str, name: str) -> dict:
+        return next(item for item in self.manifest(day)["files"] if item["path"].endswith(name))
+
+    def test_an_unreadable_newest_copy_of_a_vanished_file_never_falls_back_to_an_older_version(self) -> None:
+        name = "alpha.review-edits.json"
+        self.two_versions(name).unlink()
+        stack, sleeps = self.unreadable_day(name, "20261102")
+        with stack, sleeps:
+            code, stats = self.run_backup("20261103", 3)
+        self.assertEqual(code, 1)
+        entry = self.entry_of("20261103", name)
+        self.assertEqual((entry["status"], entry["sha256"]), ("unverified", sha(b'{"v":2}')))
+        self.assertFalse((self.dest / "20261103" / "reports" / name).exists(), "the older version was not carried")
+        self.assertTrue((self.dest / "20261102" / "reports" / name).exists(), "the unreadable newest copy stays pinned")
+        self.assertFalse(any("damaged" in text for text in stats["warnings"]), stats["warnings"])
+        code, stats = self.run_backup("20261104", 3)  # readable again: the newest version is carried
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertEqual((self.dest / "20261104" / "reports" / name).read_bytes(), b'{"v":2}')
+        self.assertEqual(self.entry_of("20261104", name)["sha256"], sha(b'{"v":2}'))
+
+    def test_a_source_read_error_with_an_unreadable_newest_copy_never_keeps_an_older_version(self) -> None:
+        name = "alpha.review-edits.json"
+        self.two_versions(name)
+        stack, sleeps = self.unreadable_day(name, "20261102")
+        with stack, sleeps, self.locked_source(name):
+            code, stats = self.run_backup("20261103", 3)
+        self.assertEqual(code, 1)
+        entry = self.entry_of("20261103", name)
+        self.assertEqual((entry["status"], entry["sha256"]), ("unverified", sha(b'{"v":2}')))
+        self.assertFalse((self.dest / "20261103" / "reports" / name).exists(), "the older version was not kept")
+        self.assertTrue(any(name in text and "could not be read" in text for text in stats["warnings"]), stats["warnings"])
+        code, stats = self.run_backup("20261104", 3)  # source and copy readable again
+        self.assertEqual((code, stats["errors"]), (0, []))
+        self.assertEqual((self.dest / "20261104" / "reports" / name).read_bytes(), b'{"v":2}')
+
+    def test_a_damaged_newest_copy_with_an_intact_older_one_carries_the_older_with_a_warning_and_exit_1(self) -> None:
+        name = "alpha.review-edits.json"
+        source = self.two_versions(name)
+        source.unlink()
+        (self.dest / "20261102" / "reports" / name).write_bytes(b"zzzzzzz")  # read, does not match its manifest
+        code, stats = self.run_backup("20261103", 3)
+        self.assertEqual(code, 1)
+        self.assertEqual((self.dest / "20261103" / "reports" / name).read_bytes(), b'{"v":1}')
+        self.assertEqual(self.entry_of("20261103", name)["sha256"], sha(b'{"v":1}'))
+        self.assertTrue(any(sha(b'{"v":2}')[:12] in text and sha(b'{"v":1}')[:12] in text and "damaged" in text for text in stats["warnings"]), stats["warnings"])
+
     def test_a_read_error_on_the_same_path_loses_nothing(self) -> None:
         name = "alpha.review-edits.json"
         self.run_backup("20261101")
