@@ -539,6 +539,82 @@ class PeaksCacheTests(unittest.TestCase):
         self.assertTrue(numpy_equal(peaks, expected))  # restarted from frame 0: nothing lost or repeated
         self.assertGreaterEqual(len(live), 3)  # probe, first sequential handle, restarted one
 
+    def test_an_intermittently_busy_20_minute_unseekable_pass_completes_and_equals_an_unbothered_one(self) -> None:
+        import random
+        import soundfile
+        gsm = self._gsm(20)
+        expected = review_peaks.compute_peaks(gsm)[2]
+        rng = random.Random(7)
+        polls = {"true": 0}
+
+        def busy():
+            hit = rng.random() < 0.1  # a user scrubbing: busy at about one block boundary in ten
+            polls["true"] += int(hit)
+            return hit
+
+        real = soundfile.SoundFile
+        opens = []
+
+        def counting(*args, **kwargs):
+            opens.append(1)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(soundfile, "SoundFile", counting), mock.patch.object(review_peaks, "_BUSY_NAP", 0.0):
+            peaks = review_peaks.compute_peaks(gsm, busy=busy)[2]
+        self.assertGreater(polls["true"], 0)
+        self.assertTrue(numpy_equal(peaks, expected))
+        self.assertLessEqual(len(opens), 2 + review_peaks._MAX_RESTARTS)  # probe + first handle + at most the allowed reopens
+
+    def test_a_pass_that_is_interrupted_over_and_over_gives_up_as_transient_with_no_handle_left(self) -> None:
+        import soundfile
+        gsm = self._gsm(6)  # 12 blocks, busy after every one: more interruptions than _MAX_RESTARTS
+        real = soundfile.SoundFile
+        live = []
+
+        class Tracked(real):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                live.append(self)
+
+        calls = {"n": 0}
+
+        def busy():
+            calls["n"] += 1
+            return calls["n"] > 2 and any(not item.closed for item in live)  # busy at every block boundary while the pass holds its handle
+
+        with mock.patch.object(soundfile, "SoundFile", Tracked), mock.patch.object(review_peaks, "_BUSY_NAP", 0.0):
+            with self.assertRaises(OSError):
+                review_peaks.compute_peaks(gsm, busy=busy)
+        self.assertTrue(all(item.closed for item in live))
+
+    def test_a_peaks_request_is_not_in_flight_for_the_pause_but_other_requests_are(self) -> None:
+        import http.client
+        import review_hot_update
+        import review_server
+        server = review_server.bind_server(0)
+        server.hot = review_hot_update.HotUpdater(server, start=False)
+        seen = {}
+
+        def record(handler, *args, **kwargs):
+            seen[handler.path] = server.hot.inflight
+            handler.send_response(204)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(review_server.ReviewHandler, "do_GET", record):
+            for path in ("/api/song/3/peaks?from=0&to=100&bins=10", "/api/song/3/other", "/audio/3/flac"):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                conn.request("GET", path)
+                conn.getresponse().read()
+                conn.close()
+        self.assertEqual(seen["/api/song/3/peaks?from=0&to=100&bins=10"], 0)
+        self.assertEqual(seen["/audio/3/flac"], 0)
+        self.assertEqual(seen["/api/song/3/other"], 1)  # every other heavy request still holds the pass back
+
     def test_read_window_refuses_an_unseekable_handle_that_was_already_read(self) -> None:
         import soundfile
         gsm = self._gsm(1, "short_gsm.wav")

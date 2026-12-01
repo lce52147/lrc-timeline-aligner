@@ -238,6 +238,9 @@ def _read_song_peaks(stem_path, flac_path, from_cs, to_cs, bins):
     raise error
 
 
+_PEAKS_PATH = re.compile(r"/api/song/\d+/peaks")  # a scrubbing user must not count as a request in flight (it would starve the background peaks pass)
+
+
 def _parse_peaks_query(query):
     values = urllib.parse.parse_qs(query)
     try:
@@ -3274,7 +3277,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         ok = super().parse_request()
         hot = getattr(self.server, "hot", None)
         path = urllib.parse.urlsplit(self.path).path if ok else ""
-        if ok and hot is not None and path not in review_hot_update.LIGHT_PATHS and not path.startswith("/audio/"):
+        if ok and hot is not None and path not in review_hot_update.LIGHT_PATHS and not path.startswith("/audio/") and not _PEAKS_PATH.fullmatch(path):
             self._counted = True
             hot.enter()  # a save, export or page load in flight keeps a hot update waiting
         return ok

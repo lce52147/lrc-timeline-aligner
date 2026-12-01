@@ -29,6 +29,7 @@ FORMAT_VERSION = 1
 _CHUNK_SECONDS = 30
 _SCAN_INTERVAL = 10.0
 _BUSY_NAP = 0.25
+_MAX_RESTARTS = 8  # reopen-and-skip cycles one sequential (unseekable) pass may spend before it is retried later
 _MEMORY_LIMIT = 8
 
 # one decoder at a time: the background pass holds it for one chunk read and releases it between chunks, a request that falls back
@@ -157,7 +158,7 @@ def compute_peaks(path, busy=None, stop=None):
 
     ``busy`` is polled before every chunk (the pass waits while it is true), ``stop`` is a threading.Event. No audio handle is
     held between chunks: each chunk opens the file, seeks, reads and closes, so a rename or delete never meets one (the exception is a format that cannot seek, WAV GSM610: one sequential pass on one handle, read in
-    30 s blocks with ``DECODE_LOCK`` released between them, closed and restarted from 0 whenever ``busy`` fires). Raises
+    30 s blocks with ``DECODE_LOCK`` released between them, closed whenever ``busy`` fires and, once idle, reopened and skipped forward to where it was, at most ``_MAX_RESTARTS`` times). Raises
     ValueError when the file opened but cannot be decoded (a format error: permanent for this mtime and size), OSError when it
     cannot be opened or read (transient: the caller retries later) and InterruptedError when stopped.
     """
@@ -201,6 +202,18 @@ def compute_peaks(path, busy=None, stop=None):
     done = 0
     bin_done = 0
     kept = None  # the one handle of a sequential pass; every other pass holds none between chunks
+    skipped = 0  # frames the sequential handle has already consumed
+    restarts = 0
+
+    def drop():
+        """Close the sequential handle for a pause; the next open skips forward to ``done`` (the peaks so far are kept). A pass
+        that keeps being interrupted gives up after ``_MAX_RESTARTS`` reopens (transient: retried later) instead of decoding forever."""
+        nonlocal kept, restarts
+        kept.close()
+        kept = None
+        restarts += 1
+        if restarts > _MAX_RESTARTS:
+            raise OSError("audio pass interrupted too often for peaks")
 
     def read_block(call):
         try:
@@ -219,12 +232,7 @@ def compute_peaks(path, busy=None, stop=None):
             # never hold the audio file while an export / rescan / save runs, nor between chunks: on Windows an open handle blocks rename and delete
             while busy is not None and busy():
                 if kept is not None:
-                    # a format that cannot seek keeps one handle for the whole pass: close it for the pause and, once idle,
-                    # start over from frame 0 (a pause is the only time the work is repeated)
-                    kept.close()
-                    kept = None
-                    done = 0
-                    bin_done = 0
+                    drop()  # a format that cannot seek keeps one handle for the whole pass: close it for the pause
                 if stop is not None:
                     if stop.wait(_BUSY_NAP):
                         raise InterruptedError("stopped")
@@ -233,8 +241,18 @@ def compute_peaks(path, busy=None, stop=None):
             if sequential:
                 if kept is None:
                     kept = open_at(0)
+                    skipped = 0
+                while skipped < done:  # skip forward to where the pass was: decode only (nothing recomputed), the lock per block; busy is not polled inside the skip (a hit there would restart it and compound), so one restart costs at most one decode of the part already done
+                    if stop is not None and stop.is_set():
+                        raise InterruptedError("stopped")
+                    with DECODE_LOCK:
+                        got = int(read_block(lambda: kept.read(min(per_chunk, done - skipped), dtype="float32", always_2d=True)).shape[0])
+                    if got == 0:
+                        raise OSError("audio cannot be read for peaks")
+                    skipped += got
                 with DECODE_LOCK:  # one 30 s block at a time: a request waits for one block, never for the file
                     block = read_block(lambda: kept.read(min(per_chunk, frames - done), dtype="float32", always_2d=True))
+                skipped += int(block.shape[0])
             else:
                 handle = open_at(done)
                 try:
