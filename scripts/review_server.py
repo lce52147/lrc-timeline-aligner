@@ -112,8 +112,9 @@ def _read_stem_peaks(path, from_cs, to_cs, bins):
             start_sample = math.floor(from_cs * 160)
             end_sample = math.floor(to_cs * 160)
             total_samples = end_sample - start_sample
-            handle.setpos(min(start_sample, handle.getnframes()))
-            data = handle.readframes(max(0, total_samples))
+            with review_peaks.DECODE_LOCK:  # one decoder at a time: waits at most one background chunk
+                handle.setpos(min(start_sample, handle.getnframes()))
+                data = handle.readframes(max(0, total_samples))
     except (wave.Error, EOFError, struct.error) as exc:
         raise ValueError("stem must be 16 kHz mono signed-16 PCM") from exc
     sample_count = len(data) // 2
@@ -172,8 +173,9 @@ def _read_decoded_peaks(path, from_cs, to_cs, bins, source):
             start = from_cs * rate // 100
             end = to_cs * rate // 100
             total = end - start
-            handle.seek(min(start, frames))
-            block = handle.read(max(0, min(end, frames) - start), dtype="float32", always_2d=True)
+            with review_peaks.DECODE_LOCK:  # one decoder at a time: waits at most one background chunk (cache hits above never wait)
+                handle.seek(min(start, frames))
+                block = handle.read(max(0, min(end, frames) - start), dtype="float32", always_2d=True)
     except (RuntimeError, OSError, ValueError, EOFError) as exc:
         raise ValueError("audio cannot be decoded for peaks") from exc
     samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]

@@ -211,6 +211,150 @@ class PeaksCacheTests(unittest.TestCase):
             self._wait_for(1)
         self.assertEqual(review_peaks.cached_window(self.cache, "", str(self.flac), 0, 200, 20)["source"], "cache:flac")
 
+    def test_no_audio_handle_is_held_while_busy_and_the_cache_still_equals_a_direct_decode(self) -> None:
+        import numpy
+        import shutil
+        write_tone(self.flac, rate=8000, seconds=4.5)
+        direct = review_peaks.compute_peaks(self.flac)
+        calls = []
+        replaced = []
+
+        def busy():
+            calls.append(1)
+            n = len(calls)
+            if n == 2:
+                return True  # the chunk check: busy, so the file is closed
+            if n == 3:
+                # inside the wait loop: the audio file must be free to replace and delete (a held handle fails on Windows)
+                swap = self.root / "swap.flac"
+                shutil.copyfile(self.flac, swap)
+                os.replace(swap, self.flac)
+                spare = self.root / "spare.flac"
+                shutil.copyfile(self.flac, spare)
+                spare.unlink()
+                replaced.append(True)
+                return True
+            return False
+
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1), mock.patch.object(review_peaks, "_BUSY_NAP", 0.01):
+            rate, frames, peaks = review_peaks.compute_peaks(self.flac, busy=busy)
+        self.assertEqual(replaced, [True])
+        self.assertEqual((rate, frames), (direct[0], direct[1]))
+        self.assertTrue(numpy.array_equal(peaks, direct[2]))  # pause, reopen and seek lose and repeat nothing
+        self.assertGreater(len(calls), 4)
+
+    def test_a_request_decode_waits_for_at_most_one_background_chunk(self) -> None:
+        import review_server
+        write_tone(self.flac, rate=8000, seconds=4.0)
+        # a chunk read holds the lock: the request waits for it and then answers (it is not a lock held for the whole song)
+        hold = threading.Event()
+        taken = threading.Event()
+
+        def chunk():
+            with review_peaks.DECODE_LOCK:
+                taken.set()
+                hold.wait(5)
+
+        worker = threading.Thread(target=chunk)
+        worker.start()
+        self.assertTrue(taken.wait(3))
+        answered = []
+        request = threading.Thread(target=lambda: answered.append(review_server._read_song_peaks("", str(self.flac), 0, 200, 20)))
+        request.start()
+        request.join(0.5)
+        self.assertTrue(request.is_alive(), "the request decode must wait for the chunk in progress")
+        hold.set()
+        request.join(5)
+        worker.join(5)
+        self.assertEqual(len(answered), 1)
+        self.assertEqual(answered[0]["source"], "flac")
+        # the background pass releases the lock between chunks: while it runs through a whole song, every request is served
+        review_server._PEAK_CACHE.clear()
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1):
+            pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(self.flac)}), self.cache).start()
+            self.addCleanup(pre.stop)
+            worst = 0.0
+            for index in range(20):
+                started = time.monotonic()
+                review_server._read_song_peaks("", str(self.flac), index, index + 100, 20)
+                worst = max(worst, time.monotonic() - started)
+            self._wait_for(1)
+        self.assertLess(worst, 2.0)
+
+    def test_hot_update_rebind_keeps_the_peaks_precomputer(self) -> None:
+        import review_hot_update
+        import review_server
+        server = review_server.bind_server(0)
+        sentinel = object()
+        server.peaks = sentinel
+        server.store = "store"
+        updater = review_hot_update.HotUpdater(server, start=False)
+        server.server_close()  # the old server freed its port, then the replacement failed
+        fresh = updater._rebind()
+        self.addCleanup(fresh.server_close)
+        self.assertIs(fresh.peaks, sentinel)
+        self.assertEqual(fresh.store, "store")
+
+    def test_an_unwritable_cache_folder_stops_the_pass_before_any_decode(self) -> None:
+        stem = self.root / "stem.wav"
+        write_tone(stem)
+        lines = []
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": str(stem), "audio_path": str(self.flac)}), self.cache, log=lines.append)
+        real = review_peaks.compute_peaks
+        decoded = []
+        with mock.patch.object(review_peaks, "compute_peaks", lambda *a, **k: decoded.append(a) or real(*a, **k)):
+            with mock.patch("pathlib.Path.mkdir", side_effect=PermissionError("read-only")):
+                self.assertEqual(pre.run_pass(), 0)
+                self.assertEqual(pre.run_pass(), 0)  # backing off: nothing is tried, nothing is logged again
+            self.assertEqual(decoded, [])
+            self.assertEqual(pre.failed, set())  # not the audio's fault
+            self.assertEqual(pre.stats["failed"], 0)
+            self.assertEqual(len([line for line in lines if "cannot write" in line]), 1)
+            self.assertGreater(pre.backoff_until, time.monotonic() + 500)
+            pre.backoff_until = 0.0  # the retry after the back-off, folder fine again
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(len(entries(self.cache)), 1)
+        self.assertEqual(header_of(entries(self.cache)[0])["source"], "stem")
+
+    def test_a_failing_rename_is_also_caught_before_decoding_and_never_marks_the_audio_failed(self) -> None:
+        lines = []
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(self.flac)}), self.cache, log=lines.append)
+        with mock.patch.object(review_peaks, "compute_peaks", side_effect=AssertionError("decoded")):
+            with mock.patch.object(review_peaks.os, "replace", side_effect=OSError("disk full")):
+                self.assertEqual(pre.run_pass(), 0)
+        self.assertEqual(pre.failed, set())
+        self.assertEqual(len(lines), 1)
+        self.assertEqual([item.name for item in self.cache.iterdir()], [])  # the probe left nothing behind
+        # a write error after the decode (disk filled up meanwhile) is the same: no `failed`, no next candidate
+        pre.backoff_until = 0.0
+        real_atomic = review_peaks._atomic_write
+        with mock.patch.object(review_peaks, "_atomic_write", side_effect=OSError("disk full")):
+            self.assertEqual(pre.run_pass(), 0)
+        self.assertEqual(pre.failed, set())
+        self.assertGreater(pre.backoff_until, 0.0)
+        self.assertIs(review_peaks._atomic_write, real_atomic)
+
+    def test_start_removes_only_its_own_stale_tmp_files_in_the_cache_folder(self) -> None:
+        self.cache.mkdir()
+        outside = self.root / "other"
+        outside.mkdir()
+        old_time = time.time() - 600
+        stale = self.cache / "abc_1_2.pk.123.456.tmp"
+        fresh = self.cache / "def_1_2.pk.123.456.tmp"
+        other_tmp = self.cache / "notes.tmp"
+        entry = self.cache / "abc_1_2.pk"
+        outside_tmp = outside / "abc_1_2.pk.123.456.tmp"
+        for item in (stale, fresh, other_tmp, entry, outside_tmp):
+            item.write_bytes(b"x")
+        for item in (stale, other_tmp, entry, outside_tmp):
+            os.utime(item, (old_time, old_time))
+        pre = review_peaks.PeakPrecomputer(fake_store(), self.cache, interval=0.2).start()
+        self.addCleanup(pre.stop)
+        self.assertTrue(pre.idle.wait(3))
+        self.assertFalse(stale.exists())
+        for kept in (fresh, other_tmp, entry, outside_tmp):
+            self.assertTrue(kept.exists(), kept.name)
+
     def test_cache_dir_defaults_next_to_the_install_and_is_ignored_by_git(self) -> None:
         import runtime_paths
         with mock.patch.dict(os.environ, {"LRC_PEAKS_CACHE_DIR": ""}):

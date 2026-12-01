@@ -31,10 +31,18 @@ _SCAN_INTERVAL = 10.0
 _BUSY_NAP = 0.25
 _MEMORY_LIMIT = 8
 
-# one decoder at a time: the background pass holds it for one chunk, a request that falls back to a window decode for all of it
+# one decoder at a time: the background pass holds it for one chunk read and releases it between chunks, a request that falls back
+# to a window decode holds it for that decode, so a request waits at most one chunk (cache lookups never take it)
 DECODE_LOCK = threading.Lock()
 
 _EXT = ".pk"
+_TMP_GLOB = "*" + _EXT + ".*.tmp"  # the tmp names _atomic_write makes: <entry>.pk.<pid>.<thread>.tmp
+_STALE_TMP_SECONDS = 300
+_WRITE_BACKOFF_SECONDS = 600
+
+
+class CacheWriteError(OSError):
+    """The cache folder cannot be created or written (read-only install, ACL, disk full): not a property of any audio file."""
 
 
 def cache_dir():
@@ -71,7 +79,7 @@ def _set_low_priority():
 def compute_peaks(path, busy=None, stop=None):
     """(rate, frames, int8 array of 2 * bins) for one audio file; at most ``_CHUNK_SECONDS`` of it in memory at a time.
 
-    ``busy`` is polled between chunks (the pass waits while it is true), ``stop`` is a threading.Event. Raises ValueError when
+    ``busy`` is polled between chunks (the pass waits while it is true, with the file closed), ``stop`` is a threading.Event. Raises ValueError when
     the file cannot be decoded and InterruptedError when stopped.
     """
     try:
@@ -79,11 +87,17 @@ def compute_peaks(path, busy=None, stop=None):
         import soundfile
     except ImportError as exc:
         raise ValueError("audio decoder (soundfile) is not available") from exc
+    def open_at(position):
+        try:
+            handle = soundfile.SoundFile(str(path), "r")
+            if position:
+                handle.seek(position)
+            return handle
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise ValueError("audio cannot be decoded for peaks") from exc
+
+    handle = open_at(0)
     try:
-        handle = soundfile.SoundFile(str(path), "r")
-    except (RuntimeError, OSError, ValueError) as exc:
-        raise ValueError("audio cannot be decoded for peaks") from exc
-    with handle:
         rate = int(handle.samplerate)
         frames = int(handle.frames)
         if rate < BINS_PER_SECOND or frames <= 0:
@@ -96,11 +110,16 @@ def compute_peaks(path, busy=None, stop=None):
         while done < frames:
             if stop is not None and stop.is_set():
                 raise InterruptedError("stopped")
-            while busy is not None and busy():
-                if stop is not None and stop.wait(_BUSY_NAP):
-                    raise InterruptedError("stopped")
-                if stop is None:
-                    time.sleep(_BUSY_NAP)
+            if busy is not None and busy():
+                # never hold the audio file while an export / rescan / save runs: on Windows an open handle blocks rename and delete
+                handle.close()
+                handle = None
+                while busy():
+                    if stop is not None and stop.wait(_BUSY_NAP):
+                        raise InterruptedError("stopped")
+                    if stop is None:
+                        time.sleep(_BUSY_NAP)
+                handle = open_at(done)
             with DECODE_LOCK:
                 try:
                     block = handle.read(min(per_chunk, frames - done), dtype="float32", always_2d=True)
@@ -123,6 +142,9 @@ def compute_peaks(path, busy=None, stop=None):
             bin_done = last_bin
             done += count
             time.sleep(0.002)
+    finally:
+        if handle is not None:
+            handle.close()
     return rate, frames, out
 
 
@@ -140,18 +162,59 @@ def _atomic_write(target, header, body):
             pass
 
 
+def ensure_writable(directory):
+    """Create the cache folder and prove a file can be written and renamed in it, before any audio is decoded."""
+    directory = pathlib.Path(directory)
+    probe = directory / f".probe{_EXT}.{os.getpid()}.{threading.get_ident()}.tmp"
+    moved = probe.with_name(probe.name + "2")
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(probe, "wb") as handle:
+            handle.write(b"x")
+        os.replace(probe, moved)
+    except OSError as exc:
+        raise CacheWriteError(str(exc)) from exc
+    finally:
+        for leftover in (probe, moved):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+
+
+def clean_stale_tmp(directory, older_than=_STALE_TMP_SECONDS):
+    """Delete this module's own ``*.pk.*.tmp`` leftovers (a killed server) older than ``older_than`` seconds; only inside ``directory``."""
+    removed = 0
+    try:
+        found = list(pathlib.Path(directory).glob(_TMP_GLOB))
+    except OSError:
+        return 0
+    now = time.time()
+    for item in found:
+        try:
+            if item.is_file() and now - item.stat().st_mtime > older_than:
+                item.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def build_entry(directory, path, label, busy=None, stop=None):
     """Compute and store the peaks of one audio file; returns the cache path. Older entries of the same file are removed."""
     path = pathlib.Path(path).expanduser().resolve()
     stat = path.stat()
     digest, name = _entry_name(path, stat)
-    rate, frames, peaks = compute_peaks(path, busy=busy, stop=stop)
     directory = pathlib.Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
+    ensure_writable(directory)
+    rate, frames, peaks = compute_peaks(path, busy=busy, stop=stop)
     header = {"v": FORMAT_VERSION, "path": str(path), "mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "source": label,
               "rate": rate, "frames": frames, "bins": int(peaks.shape[0] // 2), "bins_per_second": BINS_PER_SECOND}
     target = directory / name
-    _atomic_write(target, header, peaks.tobytes())
+    try:
+        _atomic_write(target, header, peaks.tobytes())
+    except OSError as exc:
+        raise CacheWriteError(str(exc)) from exc
     for old in directory.glob(digest + "_*" + _EXT):
         if old.name != name:
             try:
@@ -259,6 +322,7 @@ class PeakPrecomputer:
         self.failed = set()  # (path, mtime_ns, size) that cannot be decoded: not retried until the file changes
         self.stats = {"built": 0, "failed": 0, "seconds": 0.0, "bytes": 0, "passes": 0, "per_song": []}
         self.idle = threading.Event()
+        self.backoff_until = 0.0  # monotonic time before which the pass does nothing (the cache folder was not writable)
 
     def start(self):
         if self.thread is None:
@@ -313,6 +377,8 @@ class PeakPrecomputer:
         """Try every missing entry once; returns how many were attempted (built or failed). Callable from tests without the thread."""
         built = 0
         attempted = 0
+        if time.monotonic() < self.backoff_until:
+            return 0
         for label, path in self.pending():
             if self.stop_event.is_set():
                 break
@@ -322,6 +388,12 @@ class PeakPrecomputer:
                 target = build_entry(self.directory, path, label, busy=self.busy, stop=self.stop_event)
             except InterruptedError:
                 break
+            except CacheWriteError as exc:
+                # not this audio's fault: nothing goes into `failed`, the next candidate is not tried, the pass stops and backs off
+                self.backoff_until = time.monotonic() + _WRITE_BACKOFF_SECONDS
+                if self.log:
+                    self.log(f"peaks cache: cannot write {self.directory} ({exc}); retrying in {_WRITE_BACKOFF_SECONDS // 60} minutes")
+                return 0
             except (ValueError, OSError):
                 try:
                     stat = path.stat()
@@ -345,6 +417,7 @@ class PeakPrecomputer:
 
     def _run(self):
         self.priority = _set_low_priority()
+        clean_stale_tmp(self.directory)
         while not self.stop_event.is_set():
             try:
                 while self.run_pass():
