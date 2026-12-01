@@ -253,7 +253,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const token = new URLSearchParams(location.search).get('t') || new URLSearchParams(location.hash.slice(1)).get('t');
   const queue = document.getElementById('queue');
   const status = document.getElementById('status');
-  const state = {songs:[], rows:[], edits:new Map(), peaks:new Map(), done:new Set(), dirty:false, selected:0, activeSong:null, showUnreachable:false, showDone:true, showLow:false, showAll:true, autoplay:true, batchSkip:true, mode:'flac', harmony:false, details:false, importEnabled:false, imports:[], jobs:[], jobsSeen:new Set(), player:{audio:new Map(), handlers:new Map(), seq:0, timer:null, active:null, ab:null}, error:'', notice:'', portNotice:'', exporting:false, batching:false, checking:false, exportId:null};
+  const state = {songs:[], rows:[], edits:new Map(), peaks:new Map(), peaksPending:new Map(), done:new Set(), dirty:false, selected:0, activeSong:null, showUnreachable:false, showDone:true, showLow:false, showAll:true, autoplay:true, batchSkip:true, mode:'flac', harmony:false, details:false, importEnabled:false, imports:[], jobs:[], jobsSeen:new Set(), player:{audio:new Map(), handlers:new Map(), seq:0, timer:null, active:null, ab:null}, error:'', notice:'', portNotice:'', exporting:false, batching:false, checking:false, exportId:null};
   const api = async (path, options={}) => {
     const headers = Object.assign({'X-Review-Token':token}, options.body ? {'Content-Type':'application/json'} : {}, options.headers || {});
     // A read that nobody answers must not hang the page: give up after a minute (a rescan on the server holds /api/version that long at most).
@@ -1000,9 +1000,16 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     else {
       message = '讀取波形中…'; paint(startCs); message = '';
       // The server reads only this window from the stem or the FLAC; the page never downloads or decodes a whole audio file for the waveform.
-      const serverPeaks = (item.song.has_stem || item.song.has_flac)
-        ? api('/api/song/' + item.song.index + '/peaks?from=' + fromCs + '&to=' + toCs + '&bins=' + bins + '&t=' + encodeURIComponent(token))
-        : Promise.reject(Error('沒有音檔'));
+      // One request per window: a re-render while it is in flight joins it (pending map, cleared when it settles, so a failure is never kept).
+      let serverPeaks = state.peaksPending.get(cacheKey);
+      if (!serverPeaks) {
+        serverPeaks = (item.song.has_stem || item.song.has_flac)
+          ? api('/api/song/' + item.song.index + '/peaks?from=' + fromCs + '&to=' + toCs + '&bins=' + bins + '&t=' + encodeURIComponent(token))
+          : Promise.reject(Error('沒有音檔'));
+        state.peaksPending.set(cacheKey, serverPeaks);
+        const settled = () => { if (state.peaksPending.get(cacheKey) === serverPeaks) state.peaksPending.delete(cacheKey); };
+        serverPeaks.then(settled, settled);
+      }
       serverPeaks
         .then(data => { state.peaks.set(cacheKey, data); payload = data; paint(startCs); })
         .catch(error => { message = '無法顯示波形：' + error.message; paint(startCs); });

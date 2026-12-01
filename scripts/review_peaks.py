@@ -39,6 +39,7 @@ _EXT = ".pk"
 _TMP_GLOB = "*" + _EXT + ".*.tmp"  # the tmp names _atomic_write makes: <entry>.pk.<pid>.<thread>.tmp
 _STALE_TMP_SECONDS = 300
 _WRITE_BACKOFF_SECONDS = 600
+_RETRY_SECONDS = 600  # a transient open / read error (sharing violation, offline drive) retries this long after
 
 
 class CacheWriteError(OSError):
@@ -79,72 +80,90 @@ def _set_low_priority():
 def compute_peaks(path, busy=None, stop=None):
     """(rate, frames, int8 array of 2 * bins) for one audio file; at most ``_CHUNK_SECONDS`` of it in memory at a time.
 
-    ``busy`` is polled between chunks (the pass waits while it is true, with the file closed), ``stop`` is a threading.Event. Raises ValueError when
-    the file cannot be decoded and InterruptedError when stopped.
+    ``busy`` is polled before every chunk (the pass waits while it is true), ``stop`` is a threading.Event. No audio handle is
+    held between chunks: each chunk opens the file, seeks, reads and closes, so a rename or delete never meets one. Raises
+    ValueError when the file opened but cannot be decoded (a format error: permanent for this mtime and size), OSError when it
+    cannot be opened or read (transient: the caller retries later) and InterruptedError when stopped.
     """
     try:
         import numpy
         import soundfile
     except ImportError as exc:
         raise ValueError("audio decoder (soundfile) is not available") from exc
+
     def open_at(position):
         try:
+            with open(path, "rb"):
+                pass  # an OS-level refusal (sharing violation, offline drive) is not a decode error
+        except OSError as exc:
+            raise OSError(f"audio cannot be opened for peaks: {exc}") from exc
+        try:
             handle = soundfile.SoundFile(str(path), "r")
+        except (RuntimeError, ValueError) as exc:
+            if position:
+                raise OSError("audio cannot be reopened for peaks") from exc  # it opened fine at the start of this pass
+            raise ValueError("audio cannot be decoded for peaks") from exc
+        except OSError as exc:
+            raise OSError(f"audio cannot be opened for peaks: {exc}") from exc
+        try:
             if position:
                 handle.seek(position)
-            return handle
-        except (RuntimeError, OSError, ValueError) as exc:
-            raise ValueError("audio cannot be decoded for peaks") from exc
+        except (RuntimeError, ValueError, OSError) as exc:
+            handle.close()
+            raise OSError("audio cannot be repositioned for peaks") from exc
+        return handle
 
     handle = open_at(0)
     try:
         rate = int(handle.samplerate)
         frames = int(handle.frames)
-        if rate < BINS_PER_SECOND or frames <= 0:
-            raise ValueError("audio cannot be decoded for peaks")
-        total_bins = -(-frames * BINS_PER_SECOND // rate)
-        out = numpy.zeros(total_bins * 2, dtype=numpy.int8)
-        per_chunk = rate * _CHUNK_SECONDS
-        done = 0
-        bin_done = 0
-        while done < frames:
-            if stop is not None and stop.is_set():
-                raise InterruptedError("stopped")
-            if busy is not None and busy():
-                # never hold the audio file while an export / rescan / save runs: on Windows an open handle blocks rename and delete
-                handle.close()
-                handle = None
-                while busy():
-                    if stop is not None and stop.wait(_BUSY_NAP):
-                        raise InterruptedError("stopped")
-                    if stop is None:
-                        time.sleep(_BUSY_NAP)
-                handle = open_at(done)
+    finally:
+        handle.close()
+    if rate < BINS_PER_SECOND or frames <= 0:
+        raise ValueError("audio cannot be decoded for peaks")
+    total_bins = -(-frames * BINS_PER_SECOND // rate)
+    out = numpy.zeros(total_bins * 2, dtype=numpy.int8)
+    per_chunk = rate * _CHUNK_SECONDS
+    done = 0
+    bin_done = 0
+    while done < frames:
+        if stop is not None and stop.is_set():
+            raise InterruptedError("stopped")
+        # never hold the audio file while an export / rescan / save runs, nor between chunks: on Windows an open handle blocks rename and delete
+        while busy is not None and busy():
+            if stop is not None:
+                if stop.wait(_BUSY_NAP):
+                    raise InterruptedError("stopped")
+            else:
+                time.sleep(_BUSY_NAP)
+        handle = open_at(done)
+        try:
             with DECODE_LOCK:
                 try:
                     block = handle.read(min(per_chunk, frames - done), dtype="float32", always_2d=True)
-                except (RuntimeError, OSError, ValueError) as exc:
+                except OSError as exc:
+                    raise OSError("audio cannot be read for peaks") from exc
+                except (RuntimeError, ValueError) as exc:
                     raise ValueError("audio cannot be decoded for peaks") from exc
-            count = int(block.shape[0])
-            if count == 0:
-                break
-            samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
-            # chunks are whole seconds, so bin boundaries inside a chunk are the global ones minus the chunk start
-            first_bin = bin_done
-            last_bin = min(total_bins, -(-(done + count) * BINS_PER_SECOND // rate))
-            starts = numpy.array([(index * rate) // BINS_PER_SECOND - done for index in range(first_bin, last_bin)], dtype=numpy.int64)
-            starts = numpy.clip(starts, 0, count - 1)
-            lows = numpy.minimum.reduceat(samples, starts)
-            highs = numpy.maximum.reduceat(samples, starts)
-            span = last_bin - first_bin
-            out[first_bin * 2:last_bin * 2:2] = numpy.rint(numpy.clip(lows[:span], -1.0, 1.0) * 127).astype(numpy.int8)
-            out[first_bin * 2 + 1:last_bin * 2:2] = numpy.rint(numpy.clip(highs[:span], -1.0, 1.0) * 127).astype(numpy.int8)
-            bin_done = last_bin
-            done += count
-            time.sleep(0.002)
-    finally:
-        if handle is not None:
+        finally:
             handle.close()
+        count = int(block.shape[0])
+        if count == 0:
+            break
+        samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+        # chunks are whole seconds, so bin boundaries inside a chunk are the global ones minus the chunk start
+        first_bin = bin_done
+        last_bin = min(total_bins, -(-(done + count) * BINS_PER_SECOND // rate))
+        starts = numpy.array([(index * rate) // BINS_PER_SECOND - done for index in range(first_bin, last_bin)], dtype=numpy.int64)
+        starts = numpy.clip(starts, 0, count - 1)
+        lows = numpy.minimum.reduceat(samples, starts)
+        highs = numpy.maximum.reduceat(samples, starts)
+        span = last_bin - first_bin
+        out[first_bin * 2:last_bin * 2:2] = numpy.rint(numpy.clip(lows[:span], -1.0, 1.0) * 127).astype(numpy.int8)
+        out[first_bin * 2 + 1:last_bin * 2:2] = numpy.rint(numpy.clip(highs[:span], -1.0, 1.0) * 127).astype(numpy.int8)
+        bin_done = last_bin
+        done += count
+        time.sleep(0.002)
     return rate, frames, out
 
 
@@ -319,8 +338,9 @@ class PeakPrecomputer:
         self.wake = threading.Event()
         self.thread = None
         self.priority = None
-        self.failed = set()  # (path, mtime_ns, size) that cannot be decoded: not retried until the file changes
-        self.stats = {"built": 0, "failed": 0, "seconds": 0.0, "bytes": 0, "passes": 0, "per_song": []}
+        self.failed = set()  # (path, mtime_ns, size) that opened but cannot be decoded: not retried until the file changes
+        self.retry_at = {}  # (path, mtime_ns, size) -> monotonic time of the next try after a transient open / read error
+        self.stats = {"built": 0, "failed": 0, "transient": 0, "seconds": 0.0, "bytes": 0, "passes": 0, "per_song": []}
         self.idle = threading.Event()
         self.backoff_until = 0.0  # monotonic time before which the pass does nothing (the cache folder was not writable)
 
@@ -363,7 +383,7 @@ class PeakPrecomputer:
                 except OSError:
                     continue
                 key = (str(resolved), stat.st_mtime_ns, stat.st_size)
-                if key in self.failed:
+                if key in self.failed or self.retry_at.get(key, 0.0) > time.monotonic():
                     continue
                 if (self.directory / _entry_name(resolved, stat)[1]).is_file():
                     break  # this song already has its best readable source cached
@@ -394,7 +414,18 @@ class PeakPrecomputer:
                 if self.log:
                     self.log(f"peaks cache: cannot write {self.directory} ({exc}); retrying in {_WRITE_BACKOFF_SECONDS // 60} minutes")
                 return 0
-            except (ValueError, OSError):
+            except OSError as exc:
+                # the file could not be opened / read right now (tagger, antivirus, offline drive): never `failed`, try again later
+                try:
+                    stat = path.stat()
+                    self.retry_at[(str(path), stat.st_mtime_ns, stat.st_size)] = time.monotonic() + _RETRY_SECONDS
+                except OSError:
+                    pass
+                self.stats["transient"] += 1
+                if self.log:
+                    self.log(f"peaks cache: {path.name} not readable now ({exc}); retrying in {_RETRY_SECONDS // 60} minutes")
+                continue
+            except ValueError:
                 try:
                     stat = path.stat()
                     self.failed.add((str(path), stat.st_mtime_ns, stat.st_size))

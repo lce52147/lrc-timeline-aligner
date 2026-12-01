@@ -334,6 +334,106 @@ class PeaksCacheTests(unittest.TestCase):
         self.assertGreater(pre.backoff_until, 0.0)
         self.assertIs(review_peaks._atomic_write, real_atomic)
 
+    def test_nothing_holds_the_audio_file_between_chunks_and_the_cache_still_equals_a_direct_decode(self) -> None:
+        import numpy
+        import shutil
+        write_tone(self.flac, rate=8000, seconds=4.5)
+        direct = review_peaks.compute_peaks(self.flac)
+        replaced = []
+
+        def busy():
+            # called at the start of every chunk, never while a handle is open: replace and delete must succeed (they fail on Windows otherwise)
+            swap = self.root / "swap.flac"
+            shutil.copyfile(self.flac, swap)
+            os.replace(swap, self.flac)
+            spare = self.root / "spare.flac"
+            shutil.copyfile(self.flac, spare)
+            spare.unlink()
+            replaced.append(True)
+            return False
+
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1):
+            rate, frames, peaks = review_peaks.compute_peaks(self.flac, busy=busy)
+        self.assertGreaterEqual(len(replaced), 5)  # one check per 1 s chunk of 4.5 s
+        self.assertEqual((rate, frames), (direct[0], direct[1]))
+        self.assertTrue(numpy.array_equal(peaks, direct[2]))
+
+    def _failing_reopen(self, error):
+        import soundfile
+        real = soundfile.SoundFile
+        opens = []
+
+        def flaky(*args, **kwargs):
+            opens.append(1)
+            if len(opens) == 3:  # open 1 reads the header, 2 is chunk 0, 3 is the reopen for chunk 1
+                raise error
+            return real(*args, **kwargs)
+
+        return mock.patch.object(soundfile, "SoundFile", flaky)
+
+    def test_a_transient_reopen_error_never_marks_a_healthy_file_failed_and_a_later_pass_builds_it(self) -> None:
+        write_tone(self.flac, rate=8000, seconds=4.5)
+        direct = review_peaks.compute_peaks(self.flac)
+        lines = []
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(self.flac)}), self.cache, log=lines.append)
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1), self._failing_reopen(RuntimeError("sharing violation")):
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(pre.failed, set())
+        self.assertEqual((pre.stats["failed"], pre.stats["transient"]), (0, 1))
+        self.assertEqual(len(pre.retry_at), 1)
+        self.assertGreater(min(pre.retry_at.values()), time.monotonic() + 500)
+        self.assertEqual(entries(self.cache), [])
+        self.assertEqual(len([line for line in lines if "retrying" in line]), 1)
+        self.assertEqual(pre.run_pass(), 0)  # waiting for its retry time: no storm
+        for key in pre.retry_at:
+            pre.retry_at[key] = 0.0  # the retry time has come
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1):
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(pre.stats["built"], 1)
+        import numpy
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1):
+            entry = review_peaks.load_entry(self.cache, self.flac)
+        self.assertIsNotNone(entry)
+        self.assertEqual(int(entry[0]["bins"]), direct[2].shape[0] // 2)
+        self.assertTrue(numpy.array_equal(entry[1].reshape(-1), direct[2]))
+
+    def test_an_os_level_open_refusal_is_transient_too(self) -> None:
+        import builtins
+        real_open = builtins.open
+        target = os.path.normcase(os.path.realpath(str(self.flac)))
+
+        def refusing(file, *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)) and os.path.normcase(os.path.realpath(str(file))) == target:
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+            return real_open(file, *args, **kwargs)
+
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(self.flac)}), self.cache)
+        with mock.patch("builtins.open", refusing):
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(pre.failed, set())
+        self.assertEqual(pre.stats["transient"], 1)
+        self.assertEqual(pre.run_pass(), 0)
+        pre.retry_at.clear()
+        self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(pre.stats["built"], 1)
+
+    def test_a_corrupt_file_stays_failed_without_a_retry_storm_until_it_changes(self) -> None:
+        broken = self.root / "broken.flac"
+        broken.write_bytes(b"this is not audio at all")
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(broken)}), self.cache)
+        real = review_peaks.compute_peaks
+        tries = []
+        with mock.patch.object(review_peaks, "compute_peaks", lambda *a, **k: tries.append(1) or real(*a, **k)):
+            self.assertEqual(pre.run_pass(), 1)
+            for _ in range(3):
+                self.assertEqual(pre.run_pass(), 0)
+            self.assertEqual(len(tries), 1)
+            self.assertEqual((pre.stats["failed"], pre.stats["transient"], len(pre.failed), pre.retry_at), (1, 0, 1, {}))
+            write_tone(broken)  # a changed file (new size and mtime) is a new key and gets its try
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(len(tries), 2)
+        self.assertEqual(len(entries(self.cache)), 1)
+
     def test_start_removes_only_its_own_stale_tmp_files_in_the_cache_folder(self) -> None:
         self.cache.mkdir()
         outside = self.root / "other"
