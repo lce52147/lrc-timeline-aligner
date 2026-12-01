@@ -46,16 +46,29 @@ class StartLeadTests(unittest.TestCase):
         self.assertEqual([t.centiseconds for t in out], [990, 1990, 2990])
         self.assertEqual([r["start_lead_ms"] for r in report["assignments"]], [100, 100, 100])
 
-    def test_clamps_at_previous_line_end(self):
-        report, out = _apply([10.0, 12.05], [12.0, 14.0])
-        self.assertEqual(out[1].centiseconds, 1205 - 5)
-        self.assertEqual(report["assignments"][1]["start_lead_ms"], 50)
+    def test_clamps_at_previous_new_start_plus_one_cs(self):
+        # previous new start is 9.90, so the second line (10.00) may go no earlier than 9.91
+        report, out = _apply([10.0, 10.0], [12.0, 14.0])
+        self.assertEqual([t.centiseconds for t in out], [990, 991])
+        self.assertEqual(report["assignments"][1]["start_lead_ms"], 90)
+        self.assertEqual(report["start_lead_lines_clamped"], 1)
+        _report_, out = _apply([10.0, 10.05])
+        self.assertEqual([t.centiseconds for t in out], [990, 995])
 
-    def test_no_move_when_previous_end_after_start(self):
-        _report_, out = _apply([10.0, 12.0], [10.5, 14.0])
+    def test_fully_blocked_row_is_counted_as_clamped(self):
+        report, out = _apply([0.0, 0.0])
+        self.assertEqual([t.centiseconds for t in out], [0, 0])
+        self.assertEqual(report["start_lead_lines_moved"], 0)
+        self.assertEqual(report["start_lead_lines_clamped"], 2)
+
+    def test_previous_spans_after_current_start_do_not_block_the_lead(self):
+        # previous line's spans end 1.9 s after the current line starts (bad spans)
+        report, out = _apply([10.0, 12.0], [13.9, 14.0])
         self.assertEqual(out[1].centiseconds, 1190)
-        _report_, out = _apply([10.0, 11.0], [11.5, 14.0])
-        self.assertEqual(out[1].centiseconds, 1100)
+        self.assertEqual(report["assignments"][1]["start_lead_ms"], 100)
+        self.assertEqual(report["start_lead_lines_clamped"], 0)
+        _report_, out = _apply([10.0, 11.0], [20.0, 25.0])
+        self.assertEqual(out[1].centiseconds, 1090)
 
     def test_without_end_uses_previous_tag_plus_one_cs(self):
         report, out = _apply([10.0, 10.0])
@@ -94,6 +107,16 @@ class StartLeadTests(unittest.TestCase):
             os.environ.pop("LRC_START_LEAD_MS", None)
             self.assertEqual(resolve_start_lead_ms(None), 100)
             self.assertEqual(resolve_start_lead_ms(0), 0)
+            self.assertEqual(resolve_start_lead_ms(-50), 0)
+
+    def test_resolve_env_values(self):
+        cases = {"0": 0, "-50": 0, " 0 ": 0, "0.04": 0, "off": 0, "false": 0, "no": 0,
+                 "nan": 0, "inf": 0, "": 100, "  ": 100, "60": 60}
+        for raw, expected in cases.items():
+            with mock.patch.dict(os.environ, {"LRC_START_LEAD_MS": raw}):
+                self.assertEqual(resolve_start_lead_ms(None), expected, repr(raw))
+        with mock.patch.dict(os.environ, {"LRC_START_LEAD_MS": "off"}):
+            self.assertEqual(resolve_start_lead_ms(70), 70)
 
 
 class ReviewCandidateLeadTests(unittest.TestCase):

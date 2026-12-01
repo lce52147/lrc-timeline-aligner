@@ -792,7 +792,6 @@ from lyrics_io import (
     _BACKEND_PROVENANCE_PROJECTION_KEY,
     _RUNTIME_LYRIC_ENTRIES_KEY,
     _is_single_cjk_or_kana_term,
-    _previous_line_end_cs,
     active_bounds,
     annotate_display_romaji,
     apply_line_start_lead,
@@ -2376,7 +2375,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--start-lead-ms",
         type=int,
         default=None,
-        help="write every line start this many ms earlier (default 100; env LRC_START_LEAD_MS; 0 disables)",
+        help="write every line start this many ms earlier (default 100; env LRC_START_LEAD_MS; 0, a negative or a non-numeric value such as off disables; blank = default)",
     )
     parser.add_argument(
         "--no-review-summary",
