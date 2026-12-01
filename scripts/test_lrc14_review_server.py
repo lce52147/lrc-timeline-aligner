@@ -520,23 +520,108 @@ class ReviewServerTests(unittest.TestCase):
             self._request("GET", "/api/song/0/peaks?from=0&to=200&bins=601&t=test-token")[0],
             400,
         )
+        self.audio.unlink(missing_ok=True)  # the dummy FLAC would otherwise answer for the missing stem
         self.server.store.songs[0]["ctc_audio_path"] = str(self.root / "missing.wav")
         self.assertEqual(
             self._request("GET", "/api/song/0/peaks?from=0&to=200&bins=20&t=test-token")[0],
             404,
         )
         invalid = self.root / "invalid.wav"
-        with wave.open(str(invalid), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(8000)
-            handle.writeframes(b"\0\0" * 16)
+        invalid.write_bytes(b"this is not audio at all")
         self.server.store.songs[0]["ctc_audio_path"] = str(invalid)
         self.assertEqual(
             self._request("GET", "/api/song/0/peaks?from=0&to=200&bins=20&t=test-token")[0],
             415,
         )
         self.assertEqual(self.output.read_bytes(), before_lrc)
+
+    def _write_tone_wav(self, path, rate, channels=1, tone=(1.0, 1.2), seconds=2.5, width=2):
+        import numpy
+        import soundfile
+        times = numpy.arange(int(rate * seconds)) / rate
+        mono = numpy.where((times >= tone[0]) & (times < tone[1]), 0.8, 0.0).astype("float32")
+        data = numpy.stack([mono] * channels, axis=1) if channels > 1 else mono
+        soundfile.write(str(path), data, rate, subtype="PCM_16" if width == 2 else "PCM_24", format="WAV" if str(path).endswith(".wav") else "FLAC")
+
+    def test_peaks_decode_flac_and_other_stems_by_window(self) -> None:
+        peaks = lambda query="from=0&to=200&bins=20": self._request("GET", f"/api/song/0/peaks?{query}&t=test-token")
+        song = self.server.store.songs[0]
+        with review_server._PEAK_CACHE_LOCK:
+            review_server._PEAK_CACHE.clear()
+        # FLAC-only song: no stem at all, 44.1 kHz stereo, tone 1.0-1.2 s
+        self.stem.unlink(missing_ok=True)
+        self._write_tone_wav(self.audio, 44100, channels=2)
+        status, _, body = peaks()
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertEqual((payload["source"], payload["sample_rate"], len(payload["peaks"])), ("flac", 44100, 20))
+        self.assertGreater(payload["peaks"][10][1], .7)
+        self.assertGreater(payload["peaks"][11][1], .7)
+        self.assertEqual(payload["peaks"][12], [0.0, 0.0])
+        self.assertEqual(payload["peaks"][5], [0.0, 0.0])
+        # a window that starts later is decoded from its own seek position (tone now at bins 5 and 6)
+        shifted = json.loads(peaks("from=50&to=250&bins=20")[2])["peaks"]
+        self.assertGreater(shifted[5][1], .7)
+        self.assertGreater(shifted[6][1], .7)
+        # a window past the end of the file is silence, not an error
+        self.assertEqual(json.loads(peaks("from=1000&to=1200&bins=4")[2])["peaks"], [[0.0, 0.0]] * 4)
+        # only the window is read: never more than from..to worth of frames
+        import soundfile
+        reads = []
+        real_read = soundfile.SoundFile.read
+        def spy(handle, frames=-1, *args, **kwargs):
+            reads.append(frames)
+            return real_read(handle, frames, *args, **kwargs)
+        with review_server._PEAK_CACHE_LOCK:
+            review_server._PEAK_CACHE.clear()
+        with mock.patch.object(soundfile.SoundFile, "read", spy):
+            self.assertEqual(peaks("from=50&to=250&bins=10")[0], 200)
+        self.assertEqual(reads, [2 * 44100])
+        # cache hit: the second identical request does not open the decoder again
+        with mock.patch.object(soundfile, "SoundFile", side_effect=AssertionError("decoded twice")):
+            self.assertEqual(peaks("from=50&to=250&bins=10")[0], 200)
+        # the cache is keyed by mtime: a rewritten file is decoded again
+        stat = self.audio.stat()
+        self._write_tone_wav(self.audio, 44100, channels=2, tone=(2.0, 2.2))
+        os.utime(self.audio, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000))
+        rewritten = json.loads(peaks("from=50&to=250&bins=10")[2])["peaks"]
+        self.assertEqual((rewritten[2], rewritten[7][1] > .7), ([0.0, 0.0], True))
+        # no handle stays open: the file can be replaced right away (Windows refuses to rename a locked file)
+        os.replace(self.audio, self.root / "moved.flac")
+        os.replace(self.root / "moved.flac", self.audio)
+        # a stem that is not 16 kHz mono (48 kHz stereo) is read by the generic decoder and reported as a stem
+        self._write_tone_wav(self.stem, 48000, channels=2)
+        payload = json.loads(peaks()[2])
+        self.assertEqual((payload["source"], payload["sample_rate"]), ("stem", 48000))
+        self.assertGreater(payload["peaks"][10][1], .7)
+        # the 16 kHz mono stem keeps its fast path
+        self._write_tone_wav(self.stem, 16000)
+        self.assertEqual(json.loads(peaks()[2])["source"], "stem-wav16k")
+        # an unreadable stem falls through to the FLAC; both unreadable is a 415, neither present a 404
+        self.stem.write_bytes(b"junk")
+        self.assertEqual(json.loads(peaks()[2])["source"], "flac")
+        self.audio.write_bytes(b"junk")
+        status, _, body = peaks()
+        self.assertEqual((status, "error" in json.loads(body)), (415, True))
+        self.audio.unlink()
+        self.stem.unlink()
+        self.assertEqual(peaks()[0], 404)
+        # an empty audio path (no stem recorded) is also 404, never 500
+        song["ctc_audio_path"] = ""
+        self.assertEqual(peaks()[0], 404)
+        # a decoder that is missing answers 415 JSON, not 500
+        self._write_tone_wav(self.audio, 22050)
+        with mock.patch.dict(sys.modules, {"soundfile": None}):
+            with review_server._PEAK_CACHE_LOCK:
+                review_server._PEAK_CACHE.clear()
+            status, _, body = peaks()
+        self.assertEqual(status, 415)
+        self.assertIn("soundfile", json.loads(body)["error"])
+        # bad ranges still 400 for a FLAC song
+        self.assertEqual(peaks("from=0&to=801&bins=20")[0], 400)
+        self.assertEqual(peaks("from=5&to=5&bins=20")[0], 400)
+        self.assertEqual(peaks("from=0&to=200&bins=0")[0], 400)
+        self.assertEqual(peaks("from=-1&to=200&bins=20")[0], 400)
 
     def test_one_line_report_with_missing_assignment_timestamp_stays_operable(self) -> None:
         output = self.root / "one-line.lrc"
@@ -964,7 +1049,8 @@ class ReviewServerTests(unittest.TestCase):
         self.assertIn("agree_count", page)
         self.assertIn("className = 'peaks'", page)
         self.assertIn("/peaks?from=", page)
-        self.assertIn("flacPeaks(item, fromCs, toCs, bins)", page)
+        self.assertNotIn("decodeAudioData", page)
+        self.assertNotIn("decodedPeaks", page)
         self.assertIn("無法顯示波形：", page)
         self.assertIn("Math.round((event.clientX - drag.startX) * 600 / stripPx())", page)
         self.assertIn("stage(item, previewCs, 'drag', 0)", page)

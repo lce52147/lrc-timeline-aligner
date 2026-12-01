@@ -253,7 +253,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const token = new URLSearchParams(location.search).get('t') || new URLSearchParams(location.hash.slice(1)).get('t');
   const queue = document.getElementById('queue');
   const status = document.getElementById('status');
-  const state = {songs:[], rows:[], edits:new Map(), peaks:new Map(), decoded:new Map(), done:new Set(), dirty:false, selected:0, activeSong:null, showUnreachable:false, showDone:true, showLow:false, showAll:true, autoplay:true, batchSkip:true, mode:'flac', harmony:false, details:false, importEnabled:false, imports:[], jobs:[], jobsSeen:new Set(), player:{audio:new Map(), handlers:new Map(), seq:0, timer:null, active:null, ab:null}, error:'', notice:'', portNotice:'', exporting:false, batching:false, checking:false, exportId:null};
+  const state = {songs:[], rows:[], edits:new Map(), peaks:new Map(), done:new Set(), dirty:false, selected:0, activeSong:null, showUnreachable:false, showDone:true, showLow:false, showAll:true, autoplay:true, batchSkip:true, mode:'flac', harmony:false, details:false, importEnabled:false, imports:[], jobs:[], jobsSeen:new Set(), player:{audio:new Map(), handlers:new Map(), seq:0, timer:null, active:null, ab:null}, error:'', notice:'', portNotice:'', exporting:false, batching:false, checking:false, exportId:null};
   const api = async (path, options={}) => {
     const headers = Object.assign({'X-Review-Token':token}, options.body ? {'Content-Type':'application/json'} : {}, options.headers || {});
     // A read that nobody answers must not hang the page: give up after a minute (a rescan on the server holds /api/version that long at most).
@@ -984,32 +984,6 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       if (message && context.fillText) { context.fillStyle = cssVar('--fg-2', '#9fb0c6'); context.font = '12px system-ui, sans-serif'; context.textAlign = 'center'; context.fillText(message, width / 2, height / 2); }
     } catch (error) { /* drawing is best-effort; the controls below the canvas still work */ }
   }
-  async function decodedPeaks(item, kind, fromCs, toCs, bins) {
-    // Browser-side fallback: decode the stem (any format the browser can play) or the FLAC once per song.
-    const AudioContextClass = globalThis.AudioContext || globalThis.webkitAudioContext;
-    const available = kind === 'stem' ? item.song.has_stem : item.song.has_flac;
-    if (!AudioContextClass || !available) throw Error(kind === 'stem' ? '沒有 stem' : '沒有 FLAC');
-    const cacheKey = item.song.index + ':' + kind;
-    let buffer = state.decoded.get(cacheKey);
-    if (!buffer) {
-      const response = await fetch('/audio/' + item.song.index + '/' + kind + '?t=' + encodeURIComponent(token), {headers:{'X-Review-Token':token}});
-      if (!response.ok) throw Error(kind + ' HTTP ' + response.status);
-      const context = new AudioContextClass();
-      try { buffer = await context.decodeAudioData(await response.arrayBuffer()); } finally { context.close?.(); }
-      state.decoded.set(cacheKey, buffer);
-    }
-    const data = buffer.getChannelData(0), rate = buffer.sampleRate;
-    const start = Math.floor(fromCs / 100 * rate), end = Math.min(data.length, Math.floor(toCs / 100 * rate));
-    const peaks = [];
-    for (let bin = 0; bin < bins; bin++) {
-      const left = start + Math.floor((end - start) * bin / bins), right = start + Math.floor((end - start) * (bin + 1) / bins);
-      let low = 0, high = 0;
-      for (let i = left; i < right; i += 4) { const v = data[i]; if (v < low) low = v; if (v > high) high = v; }
-      peaks.push([low, high]);
-    }
-    return {from_cs:fromCs, to_cs:toCs, bins, sample_rate:rate, peaks, source:kind + '-decoded'};
-  }
-  const flacPeaks = (item, fromCs, toCs, bins) => decodedPeaks(item, 'flac', fromCs, toCs, bins);
   function attachPeaks(item, canvas) {
     const startCs = working(item);
     if (startCs == null) return;
@@ -1025,13 +999,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     if (payload) paint(startCs);
     else {
       message = '讀取波形中…'; paint(startCs); message = '';
-      const stemPeaks = item.song.has_stem
+      // The server reads only this window from the stem or the FLAC; the page never downloads or decodes a whole audio file for the waveform.
+      const serverPeaks = (item.song.has_stem || item.song.has_flac)
         ? api('/api/song/' + item.song.index + '/peaks?from=' + fromCs + '&to=' + toCs + '&bins=' + bins + '&t=' + encodeURIComponent(token))
-        : Promise.reject(Error('stem not found'));
-      stemPeaks
-        .catch(stemError => decodedPeaks(item, 'stem', fromCs, toCs, bins)
-          .catch(() => flacPeaks(item, fromCs, toCs, bins))
-          .catch(fallbackError => { throw Error(stemError.message + '；瀏覽器解碼也失敗：' + fallbackError.message); }))
+        : Promise.reject(Error('沒有音檔'));
+      serverPeaks
         .then(data => { state.peaks.set(cacheKey, data); payload = data; paint(startCs); })
         .catch(error => { message = '無法顯示波形：' + error.message; paint(startCs); });
     }

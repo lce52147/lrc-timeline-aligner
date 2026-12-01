@@ -59,6 +59,7 @@ const jobsState = {import_enabled:true, jobs:[]};
 let exportGate = null, exportMode = 'ok';
 const jobsPosts = [], inspectPosts = [], decisionPosts = [], exportPosts = [], resolvePosts = [], resetPosts = [];
 let pairingInfo = {enabled:true, base_url:'https://pc.test.ts.net:8446', url:'https://pc.test.ts.net:8446/#t=OLDTOKEN', app_link:'chtholly://pair?url=https%3A%2F%2Fpc.test.ts.net%3A8446&t=OLDTOKEN', qr_url_svg:'<svg>url</svg>', qr_app_svg:'<svg>app</svg>'};
+const audioFetches = []; let peakMode = 'ok';
 let loadCalls = 0, songListCalls = 0, detailCalls = 0;
 let listMode = 'ok', detailGate = null;
 let shutdownPosts = 0, shutdownBusy = false;
@@ -82,6 +83,8 @@ async function fetchMock(url, options={}) {
   if (url === '/api/song/0/decision') { decisionPosts.push(JSON.parse(options.body)); return {ok:true,json:async()=>({recorded:'x'})}; }
   if (url === '/api/song/0' && detailGate) await detailGate;
   if (url === '/api/song/0') { detailCalls++; return {ok:true,json:async()=>song.detail}; }
+  if (url.startsWith('/audio/')) audioFetches.push(url);
+  if (url.startsWith('/api/song/0/peaks') && peakMode === 'fail') { peakCalls++; return {ok:false,status:415,statusText:'Unsupported Media Type',json:async()=>({error:'audio cannot be decoded for peaks'})}; }
   if (url.startsWith('/api/song/0/peaks')) { peakCalls++; return {ok:true,json:async()=>({from_cs:0,to_cs:600,bins:120,sample_rate:16000,peaks:Array.from({length:120},()=>[0,0])})}; }
   if (url === '/api/song/0/export') { const body = JSON.parse(options.body); exportPosts.push(body); return body.check ? {ok:true,json:async()=>({targets:[{name:'demo.flac',tag:'LYRICS',has_lyrics:true,lines:7},{name:'demo.m4a',tag:'©lyr',has_lyrics:false,lines:0}],lrc_lines:9})} : {ok:true,json:async()=>({name:body.audio,tag:'LYRICS',lines:9,seconds:1.2,archive:body.audio==='demo.flac'?{mode:'move',to:'D:/checked/demo.lrc'}:{mode:'off'}})}; }
   if (url === '/api/song/0/save') return {ok:true,json:async()=>song.detail};
@@ -156,6 +159,27 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
   assert.equal(peakCalls, peaksBefore + 1, 'first peaks attach fetches the window');
   test.attachPeaks(item, new Element()); await flush();
   assert.equal(peakCalls, peaksBefore + 1, 'same peaks window uses page cache');
+  // PEAKS1: a FLAC-only song gets its waveform from the server window endpoint; the page never fetches or decodes audio for it
+  test.state.peaks.clear();
+  const flacOnly = Object.assign({}, item, {song:Object.assign({}, item.song, {has_stem:false, has_flac:true})});
+  const flacPeaksBefore = peakCalls;
+  test.attachPeaks(flacOnly, new Element()); await flush();
+  assert.equal(peakCalls, flacPeaksBefore + 1, 'a FLAC-only song asks the server for peaks');
+  const stemOnly = Object.assign({}, item, {song:Object.assign({}, item.song, {has_stem:true, has_flac:false})});
+  test.state.peaks.clear(); test.attachPeaks(stemOnly, new Element()); await flush();
+  assert.equal(peakCalls, flacPeaksBefore + 2, 'a stem-only song asks the server for peaks');
+  peakMode = 'fail'; test.state.peaks.clear();
+  const failCanvas = new Element(); test.attachPeaks(flacOnly, failCanvas); await flush();
+  assert.equal(peakCalls, flacPeaksBefore + 3, 'a failed peaks request is not retried through the browser');
+  peakMode = 'ok'; test.state.peaks.clear();
+  const noAudio = Object.assign({}, item, {song:Object.assign({}, item.song, {has_stem:false, has_flac:false})});
+  const noAudioBefore = peakCalls; test.attachPeaks(noAudio, new Element()); await flush();
+  assert.equal(peakCalls, noAudioBefore, 'a song without audio does not call the server');
+  assert.deepEqual(audioFetches, [], 'the waveform never fetches /audio/ (no whole-file download, local or remote)');
+  assert.equal(test.state.decoded, undefined, 'no browser-side decode cache exists any more');
+  assert.doesNotMatch(source, /decodeAudioData/, 'the page has no whole-file decode path');
+  failCanvas.dispatch('pointerdown',{button:0,clientX:100,pointerId:1}); failCanvas.dispatch('pointerup',{clientX:100,pointerId:1});  // controls still work after a failure
+  test.state.edits.clear();
   canvas.dispatch('pointerdown',{button:0,clientX:100,pointerId:1});
   canvas.dispatch('pointermove',{clientX:400,pointerId:1});
   assert.equal(test.state.edits.size, 0, 'drag preview does not stage before pointerup');

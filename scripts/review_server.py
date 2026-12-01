@@ -135,13 +135,100 @@ def _read_stem_peaks(path, from_cs, to_cs, bins):
         "bins": bins,
         "sample_rate": 16000,
         "peaks": peaks,
+        "source": "stem-wav16k",
     }
+    _peak_cache_put(key, payload)
+    return payload
+
+
+def _peak_cache_put(key, payload):
     with _PEAK_CACHE_LOCK:
         _PEAK_CACHE[key] = payload
         _PEAK_CACHE.move_to_end(key)
         while len(_PEAK_CACHE) > _PEAK_CACHE_LIMIT:
             _PEAK_CACHE.popitem(last=False)
+
+
+def _read_decoded_peaks(path, from_cs, to_cs, bins, source):
+    """Peaks of any file libsndfile reads (FLAC, other WAV, OGG...): seeks to the window and decodes only that, mono-mixed."""
+    path = pathlib.Path(path).expanduser().resolve()
+    stat = path.stat()
+    key = ("decoded", str(path), stat.st_mtime_ns, stat.st_size, from_cs, to_cs, bins)
+    with _PEAK_CACHE_LOCK:
+        cached = _PEAK_CACHE.get(key)
+        if cached is not None:
+            _PEAK_CACHE.move_to_end(key)
+            return cached
+    try:
+        import numpy
+        import soundfile
+    except ImportError as exc:
+        raise ValueError("audio decoder (soundfile) is not available") from exc
+    try:
+        with soundfile.SoundFile(str(path), "r") as handle:
+            rate = int(handle.samplerate)
+            frames = int(handle.frames)
+            start = from_cs * rate // 100
+            end = to_cs * rate // 100
+            total = end - start
+            handle.seek(min(start, frames))
+            block = handle.read(max(0, min(end, frames) - start), dtype="float32", always_2d=True)
+    except (RuntimeError, OSError, ValueError, EOFError) as exc:
+        raise ValueError("audio cannot be decoded for peaks") from exc
+    samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+    count = int(samples.shape[0])
+    peaks = []
+    for index in range(bins):
+        left = (total * index) // bins
+        right = (total * (index + 1)) // bins
+        values = samples[left:right] if left < count else samples[:0]
+        if not values.shape[0]:
+            peaks.append([0.0, 0.0])
+            continue
+        peaks.append([
+            round(max(-1.0, min(1.0, float(numpy.min(values)))), 3),
+            round(max(-1.0, min(1.0, float(numpy.max(values)))), 3),
+        ])
+    payload = {
+        "from_cs": from_cs,
+        "to_cs": to_cs,
+        "bins": bins,
+        "sample_rate": rate,
+        "peaks": peaks,
+        "source": source,
+    }
+    _peak_cache_put(key, payload)
     return payload
+
+
+def _read_song_peaks(stem_path, flac_path, from_cs, to_cs, bins):
+    """16 kHz mono WAV stem fast path, then any other stem, then the FLAC; only the requested window is ever decoded.
+
+    Raises FileNotFoundError when neither file exists and ValueError when none of the existing ones can be read.
+    """
+    error = None
+    found = False
+    for label, raw in (("stem", stem_path), ("flac", flac_path)):
+        if not raw:
+            continue
+        path = pathlib.Path(raw).expanduser()
+        if not path.is_file():
+            continue
+        found = True
+        try:
+            if label == "stem":
+                try:
+                    return _read_stem_peaks(path, from_cs, to_cs, bins)
+                except ValueError:
+                    pass
+            return _read_decoded_peaks(path, from_cs, to_cs, bins, label)
+        except ValueError as exc:
+            error = exc
+        except OSError as exc:
+            error = ValueError("audio cannot be read for peaks")
+    if not found:
+        raise FileNotFoundError("audio not found")
+    raise error
 
 
 def _parse_peaks_query(query):
@@ -3617,17 +3704,16 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         if song is None:
             self._json(404, {"error": "not found"})
             return
-        path = pathlib.Path(song.get("ctc_audio_path", "")).expanduser()
-        if not path.is_file():
-            self._json(404, {"error": "stem not found"})
-            return
         try:
-            payload = _read_stem_peaks(path, from_cs, to_cs, bins)
+            payload = _read_song_peaks(song.get("ctc_audio_path", ""), song.get("audio_path", ""), from_cs, to_cs, bins)
         except ValueError as exc:
             self._json(415, {"error": str(exc)})
             return
         except OSError:
-            self._json(404, {"error": "stem not found"})
+            self._json(404, {"error": "audio not found"})
+            return
+        except Exception:
+            self._json(415, {"error": "audio cannot be decoded for peaks"})
             return
         self._json(200, payload)
 
