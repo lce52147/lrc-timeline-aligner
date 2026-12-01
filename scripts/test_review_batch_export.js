@@ -81,7 +81,8 @@ async function boot(specs, opts = {}) {
     click: async id => { el(id).listeners.click(); await settle(); },
     exportCalls: () => server.calls.filter(call => !call.body.check && !call.stale),
     staleCalls: () => server.calls.filter(call => call.stale),
-    railButton: () => el('rail').children.find(child => child.id === 'batch-open')};
+    railButton: () => el('rail').children.find(child => child.id === 'batch-open'),
+    mobileButton: () => el('batch-open-m')};
   return page;
 }
 
@@ -131,6 +132,28 @@ const base = () => [
     assert.equal(r.el('batch-box').hidden, true, 'the shortcut does nothing when the server is read-only');
     const none = await boot([{name: 'todo', targets: ['t.flac'], rows: [1]}]);
     assert.equal(none.railButton(), undefined, 'no ✓ song, no button');
+  }
+
+  // phone layout: the button under the song picker is the same button (count, read-only gating, openBatch)
+  {
+    const p = await boot(base());
+    assert.equal(p.mobileButton().hidden, false, 'the phone button is shown when songs are ✓');
+    assert.match(p.mobileButton().textContent, /全部 ✓ 寫入音檔（9）/, 'same count as the rail button');
+    assert.equal(p.mobileButton().textContent, p.railButton().innerHTML.replace(/<[^>]*>/g, ''), 'same label as the rail button');
+    assert.equal(p.mobileButton().disabled, false);
+    p.el('batch-box').hidden = true;   // the shim starts every element visible
+    await p.click('batch-open-m'); await settle();
+    assert.equal(p.el('batch-box').hidden, false, 'tapping it opens the same confirm box');
+    assert.match(p.el('batch-body').innerHTML, /會匯出 \d+ 首/, 'with the same plan');
+    assert.equal(p.exportCalls().length, 0, 'opening writes nothing');
+    const ro = await boot([done('a')], {serverReadOnly: true});
+    assert.equal(ro.mobileButton().hidden, true, 'hidden when the server is read-only');
+    const none = await boot([{name: 'todo', targets: ['t.flac'], rows: [1]}]);
+    assert.equal(none.mobileButton().hidden, true, 'hidden when no song is ✓');
+    // disabled while an export runs, like the rail button
+    const busy = await boot([done('a')]);
+    busy.t.state.exporting = true; busy.t.render();
+    assert.equal(busy.mobileButton().disabled, true, 'disabled while exporting');
   }
 
   // order, one at a time, failure continues, summary, one refresh, nothing else written
