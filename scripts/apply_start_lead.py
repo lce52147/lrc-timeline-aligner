@@ -95,6 +95,8 @@ def plan_song(report_path: Path, checklist: dict[str, str], lead_ms: int) -> dic
         row["action"] = f"skip: DF {status}"
     elif report.get("start_lead_applied"):
         row["action"] = "skip: lead already applied"
+    elif int(round(lead_ms / 10.0)) <= 0:
+        row["action"] = "skip: lead disabled"  # 0, under 5 ms or negative: never move a line later
     elif not output.exists():
         row["action"] = "skip: LRC missing"
     assignments = report.get("assignments")
@@ -122,9 +124,10 @@ def plan_song(report_path: Path, checklist: dict[str, str], lead_ms: int) -> dic
     while number < len(written):
         number += 1
         old = written[number - 1]
-        if cursor >= len(tags):
-            row["skipped_manual"] += 1
-            continue
+        if cursor >= len(tags):  # an entry ran out of tags: the lines do not map to the entries
+            row["action"] = "skip: LRC lines do not map to report entries"
+            row["moves"], row["plan"] = [], []
+            return row
         current = tags[cursor]
         same = 1
         while number - 1 + same < len(written) and written[number - 1 + same].centiseconds == old.centiseconds:
@@ -153,6 +156,10 @@ def plan_song(report_path: Path, checklist: dict[str, str], lead_ms: int) -> dic
         if new_cs != old.centiseconds:
             row["plan"].append((number, indexes, new_cs))
             row["moves"].append((old.centiseconds - new_cs) * 10)
+    if cursor != len(tags):
+        row["action"] = "skip: LRC lines do not map to report entries"
+        row["moves"], row["plan"] = [], []
+        return row
     row["lines"] = len(written)
     row.update(lrc_lines=lrc_lines, written=written, report_data=report)
     if not row["moves"]:
@@ -204,12 +211,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reports-dir", type=Path, default=DEFAULT_REPORTS)
     parser.add_argument("--checklist", type=Path, default=DEFAULT_CHECKLIST)
-    parser.add_argument("--lead-ms", type=int, default=100)
+    parser.add_argument("--lead-ms", type=int, default=100, help="0 disables; negative is an error")
     parser.add_argument("--apply", action="store_true", help="write the changes (needs --backup-dir)")
     parser.add_argument("--backup-dir", type=Path)
     args = parser.parse_args(argv)
     if args.apply and args.backup_dir is None:
         parser.error("--apply requires --backup-dir")
+    if args.lead_ms < 0:
+        parser.error("--lead-ms must be 0 (disabled) or positive; a negative lead would move lines later")
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     checklist = load_checklist(args.checklist)
     rows = [plan_song(path, checklist, args.lead_ms) for path in sorted(args.reports_dir.glob("*.align-report.json"))]

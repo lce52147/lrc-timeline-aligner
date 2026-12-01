@@ -2548,7 +2548,7 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
         # No hot updater: its thread would outlive the test and, once a script changes, start a
         # replacement "review_server.py <unittest argv> --port 1234" process nobody stops.
         with mock.patch.object(review_server, "ReviewHTTPServer", return_value=fake_server), \
-             mock.patch.dict(os.environ, {"LRC_NO_HOT_UPDATE": "1"}), \
+             mock.patch.dict(os.environ, {"LRC_NO_HOT_UPDATE": "1", "LRC_REVIEW_REMOTE_HOSTS": ""}), \
              mock.patch("builtins.print") as output:
             review_server.run_server([bad], self.root, no_browser=True)
         startup = output.call_args_list[-1].args[0]

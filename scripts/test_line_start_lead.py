@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -149,7 +151,7 @@ class ReviewCandidateLeadTests(unittest.TestCase):
 
 
 class RetrofitTests(unittest.TestCase):
-    def _plan(self, written_s, tags_s, manual=(), lines=None):
+    def _plan(self, written_s, tags_s, manual=(), lines=None, lead_ms=100):
         import apply_start_lead
 
         written_cs = [int(round(v * 100)) for v in written_s]
@@ -165,7 +167,7 @@ class RetrofitTests(unittest.TestCase):
             report_path = Path(folder) / "x.align-report.json"
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with mock.patch.object(apply_start_lead, "manual_entries", return_value=set(manual)):
-                return apply_start_lead.plan_song(report_path, {}, 100)
+                return apply_start_lead.plan_song(report_path, {}, lead_ms)
 
     @staticmethod
     def _moves(row):
@@ -213,6 +215,31 @@ class RetrofitTests(unittest.TestCase):
         row = self._plan([5.0, 10.0], [5.0, 10.0, 10.0])
         self.assertEqual(self._moves(row), [(1, 490), (2, 990)])
         self.assertEqual([i for _n, i, _c in row["plan"]], [[2], [3, 4]])
+
+    def test_non_positive_lead_is_disabled_and_writes_nothing(self):
+        for lead in (0, 4, -100, -1):
+            row = self._plan([5.0, 10.0], [5.0, 10.0], lead_ms=lead)
+            self.assertEqual(row["moves"], [], lead)
+            self.assertEqual(row["plan"], [], lead)
+            self.assertEqual(row["action"], "skip: lead disabled", lead)
+
+    def test_negative_lead_ms_is_an_argument_error(self):
+        import apply_start_lead
+
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                apply_start_lead.main(["--reports-dir", folder, "--lead-ms", "-50"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_equal_adjacent_tags_that_desync_skip_the_song(self):
+        row = self._plan([10.0, 12.0, 15.0], [10.0, 10.0, 15.0])
+        self.assertEqual(row["moves"], [])
+        self.assertEqual(row["plan"], [])
+        self.assertEqual(row["action"], "skip: LRC lines do not map to report entries")
+
+    def test_extra_trailing_lines_skip_the_song(self):
+        row = self._plan([5.0, 10.0], [5.0, 10.0, 20.0])
+        self.assertEqual(row["action"], "skip: LRC lines do not map to report entries")
 
 
 if __name__ == "__main__":
