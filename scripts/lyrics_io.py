@@ -1112,7 +1112,7 @@ def output_metadata_lines(metadata_lines: Sequence[str] | None, timing_source: s
     return kept
 
 
-LINE_START_LEAD_MS = 0
+LINE_START_LEAD_MS = 100
 
 
 def resolve_start_lead_ms(cli_value: object = None) -> int:

@@ -2376,7 +2376,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--start-lead-ms",
         type=int,
         default=None,
-        help="write every line start this many ms earlier (default 0 = off; env LRC_START_LEAD_MS)",
+        help="write every line start this many ms earlier (default 100; env LRC_START_LEAD_MS; 0 disables)",
     )
     parser.add_argument(
         "--no-review-summary",
