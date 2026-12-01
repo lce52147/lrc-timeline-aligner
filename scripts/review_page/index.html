@@ -251,7 +251,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const token = new URLSearchParams(location.search).get('t') || new URLSearchParams(location.hash.slice(1)).get('t');
   const queue = document.getElementById('queue');
   const status = document.getElementById('status');
-  const state = {songs:[], rows:[], edits:new Map(), peaks:new Map(), decoded:new Map(), done:new Set(), dirty:false, selected:0, activeSong:null, showUnreachable:false, showDone:true, showLow:false, showAll:true, autoplay:true, batchSkip:true, mode:'flac', harmony:false, details:false, importEnabled:false, imports:[], jobs:[], jobsSeen:new Set(), player:{audio:new Map(), handlers:new Map(), seq:0, timer:null, active:null, ab:null}, error:'', notice:'', portNotice:'', exporting:false, exportIndex:null};
+  const state = {songs:[], rows:[], edits:new Map(), peaks:new Map(), decoded:new Map(), done:new Set(), dirty:false, selected:0, activeSong:null, showUnreachable:false, showDone:true, showLow:false, showAll:true, autoplay:true, batchSkip:true, mode:'flac', harmony:false, details:false, importEnabled:false, imports:[], jobs:[], jobsSeen:new Set(), player:{audio:new Map(), handlers:new Map(), seq:0, timer:null, active:null, ab:null}, error:'', notice:'', portNotice:'', exporting:false, batching:false, exportIndex:null};
   const api = async (path, options={}) => {
     const headers = Object.assign({'X-Review-Token':token}, options.body ? {'Content-Type':'application/json'} : {}, options.headers || {});
     // A read that nobody answers must not hang the page: give up after a minute (a rescan on the server holds /api/version that long at most).
@@ -260,7 +260,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     try {
       const response = await fetch(path, Object.assign({}, options, guard ? {headers, signal:guard.signal} : {headers}));
       const data = await response.json().catch(() => ({error:response.statusText}));
-      if (response.status === 409 && data.song_changed) { queueMicrotask(() => { load().catch(() => {}); }); throw Error(data.error); }
+      if (response.status === 409 && data.song_changed) { const changed = Error(data.error); changed.songChanged = true; if (!state.batching) queueMicrotask(() => { load().catch(() => {}); }); throw changed; }   // a batch re-resolves its song and reloads once itself
       if (!response.ok) { const failure = Error(response.status === 403 ? '伺服器不接受這個頁面（可能已重新啟動，請重新開啟 Review LRC）' : (data.message || data.error || response.statusText)); failure.code = data.code || data.error; throw failure; }
       return data;
     } catch (error) {
@@ -1668,6 +1668,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   }
   async function saveNow() {
     stopPlayer();
+    if (state.batching) { state.notice = '批次匯出中，請等完成再儲存'; render(); return; }
     if (serverReadOnly()) { state.error = 'save disabled: server read-only'; render(); return; }
     if (!state.dirty) { state.notice = '沒有改動，不需要儲存。選了「維持」的行本來就是原時間。'; render(); return; }
     // A save writes only the song open in this tab: edits staged for other songs (restored drafts, another song's leftovers) stay staged and never reach a file.
@@ -1954,6 +1955,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     if (!song || !target || state.exporting) return;
     exportBox().hidden = true;
     state.exporting = true; state.exportIndex = song.index; state.error = '';
+    if (batch.phase === 'confirm') { try { renderBatch(); } catch (error) { console.error(error); } }   // start is off while this export runs
     exportBadgeRunning(target.name);
     const started = Date.now();
     try {
@@ -1973,7 +1975,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
         exportBadgeOk('已寫入並驗證 ' + data.name + '（' + data.lines + ' 行，' + seconds + ' 秒）' + marksText + exportArchiveText(data.archive));
       }
     } catch (error) { exportBadgeFail(error && error.message ? error.message : String(error)); }
-    finally { state.exporting = false; state.exportIndex = null; settleExportGeneration(null); try { render(); } catch (error) { console.error(error); } }
+    finally {
+      state.exporting = false; state.exportIndex = null; settleExportGeneration(null); try { render(); } catch (error) { console.error(error); }
+      if (batch.phase === 'checking') batch.recheck = true;   // the open batch box re-checks once this export is over: its song may be archived now
+      else if (batch.phase === 'confirm') planBatch().catch(error => console.error(error));
+    }
   }
   function exportArchiveText(archive) {
     if (!archive || archive.mode === 'off') return '；LRC 留在原處';
@@ -1982,16 +1988,23 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     return '；LRC 留在原處';
   }
   // Batch export: every song with a ✓ in the rail goes through the same per-song endpoint, one at a time. The box lists what will and will not be written.
-  const batch = {phase:'idle', will:[], wont:[], results:[], current:null, stop:false, tick:null};
+  // Songs are tracked by report path (draftId), never by the index they had when the box opened: a live refresh can renumber the list mid-batch.
+  const batch = {phase:'idle', will:[], wont:[], results:[], current:null, stop:false, tick:null, fatal:'', recheck:false};
   const batchBox = () => document.getElementById('batch-box');
+  const batchBusy = () => batch.phase === 'checking' || batch.phase === 'running' || batch.phase === 'finishing';
   const songHasUnsaved = song => [...state.edits.keys()].some(key => key.split(':')[0] === String(song.index)) || groupsOf(readDrafts()[draftId(song)]).some(group => group.edits.length);
+  const findSong = id => state.songs.find(song => draftId(song) === id);
   const BATCH_UNSAVED = '有尚未儲存的改動，請先存檔';
+  const BATCH_GONE = '歌曲已不在清單';
   // api() words every 403 as "server does not accept this page"; the server's own reason is the error code there.
   const BATCH_CODES = {'lrc-missing':'找不到 LRC 檔', 'read-only':'這首歌是唯讀'};
   const batchReason = error => { const message = (error && error.message) || String(error), code = error && error.code; return BATCH_CODES[code] || (typeof code === 'string' && /^伺服器不接受/.test(message) ? code : message); };
   async function batchPlan() {
     const will = [], wont = [];
-    for (const song of state.songs.filter(item => !unreachable(item) && leftOf(item) === 0 && !skipOnly(item))) {
+    const ids = state.songs.filter(item => !unreachable(item) && leftOf(item) === 0 && !skipOnly(item)).map(draftId);
+    for (const id of ids) {
+      const song = findSong(id);   // current index: the list may have been renumbered while an earlier song was probed
+      if (!song) continue;
       if (!editable(song)) { wont.push({song, reason:'這首歌是唯讀'}); continue; }
       if (songHasUnsaved(song)) { wont.push({song, reason:BATCH_UNSAVED}); continue; }
       try {
@@ -2008,42 +2021,66 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     const list = (items, line) => items.length ? '<ul style="margin:4px 0 0;padding-left:20px">' + items.map(item => '<li>' + line(item) + '</li>').join('') + '</ul>' : '';
     const body = document.getElementById('batch-body');
     const go = document.getElementById('batch-go'), stop = document.getElementById('batch-stop'), close = document.getElementById('batch-close');
-    go.hidden = batch.phase === 'running' || batch.phase === 'done'; go.disabled = batch.phase !== 'confirm' || !batch.will.length;
+    go.hidden = batch.phase === 'running' || batch.phase === 'finishing' || batch.phase === 'done'; go.disabled = batch.phase !== 'confirm' || !batch.will.length || state.exporting;
     stop.hidden = batch.phase !== 'running'; stop.disabled = batch.stop; stop.textContent = batch.stop ? '停止中…' : '停止';
-    close.disabled = batch.phase === 'running' || batch.phase === 'checking';
+    close.disabled = batchBusy();
+    const by = status => batch.results.filter(item => item.status === status);
+    const marksText = item => item.marks ? '；已移除 ' + item.marks + ' 個 * 標記' : '';
     let html;
     if (batch.phase === 'checking') html = '<div>檢查每首歌的音檔…</div>';
     else if (batch.phase === 'confirm') {
-      html = '<div><b>會匯出 ' + batch.will.length + ' 首</b>' + list(batch.will, item => esc(item.song.song) + ' <span class="muted">→ ' + esc(item.target.name) + '</span>') + '</div>' +
+      html = (state.exporting ? '<div class="warning" style="margin-bottom:8px">單首匯出進行中；結束後會重新檢查，才能開始。</div>' : '') +
+        '<div><b>會匯出 ' + batch.will.length + ' 首</b>' + list(batch.will, item => esc(item.song.song) + ' <span class="muted">→ ' + esc(item.target.name) + '</span>') + '</div>' +
         '<div style="margin-top:10px"><b>不會匯出 ' + batch.wont.length + ' 首</b>' + list(batch.wont, item => esc(item.song.song) + ' <span class="muted">— ' + esc(item.reason) + '</span>') + '</div>';
     } else if (batch.phase === 'running') {
       const cur = batch.current;
       html = '<div role="status"><b>匯出中 ' + (cur ? cur.n : 0) + ' / ' + batch.will.length + '</b>' + (cur ? '：' + esc(cur.name) + (cur.step ? '（' + esc(cur.step) + '）' : '') : '') + '</div>' +
-        '<div class="muted" style="margin-top:6px">已完成 ' + batch.results.filter(item => item.status === 'ok').length + '，失敗 ' + batch.results.filter(item => item.status === 'failed').length + '</div>';
+        '<div class="muted" style="margin-top:6px">已完成 ' + (by('ok').length + by('warn').length) + '，失敗 ' + by('failed').length + '</div>';
+    } else if (batch.phase === 'finishing') {
+      html = '<div role="status">匯出結束，更新歌曲清單…</div>';
     } else if (batch.phase === 'done') {
-      const by = status => batch.results.filter(item => item.status === status);
       const skipped = by('skipped').concat(batch.wont.map(item => ({name:item.song.song, status:'skipped', reason:item.reason})));
-      html = '<div role="status"><b>完成：成功 ' + by('ok').length + ' 首、失敗 ' + by('failed').length + ' 首、略過 ' + skipped.length + ' 首</b></div>' +
-        (by('ok').length ? '<div style="margin-top:8px">成功' + list(by('ok'), item => esc(item.name) + ' <span class="muted">（' + item.lines + ' 行）</span>') + '</div>' : '') +
+      html = '<div role="status"><b>完成：成功 ' + by('ok').length + ' 首' + (by('warn').length ? '、已寫入但 LRC 沒有歸檔 ' + by('warn').length + ' 首' : '') + '、失敗 ' + by('failed').length + ' 首、略過 ' + skipped.length + ' 首</b></div>' +
+        (batch.fatal ? '<div style="margin-top:8px" class="warning">批次中斷：' + esc(batch.fatal) + '</div>' : '') +
+        (by('ok').length ? '<div style="margin-top:8px">成功' + list(by('ok'), item => esc(item.name) + ' <span class="muted">（' + item.lines + ' 行' + marksText(item) + '）</span>') + '</div>' : '') +
+        (by('warn').length ? '<div style="margin-top:8px" class="warning">已寫入，但 LRC 沒有歸檔' + list(by('warn'), item => esc(item.name) + ' <span class="muted">— 已寫入（' + item.lines + ' 行' + marksText(item) + '），LRC 沒有歸檔（' + esc(item.reason) + '），仍留在原處</span>') + '</div>' : '') +
         (by('failed').length ? '<div style="margin-top:8px" class="warning">失敗' + list(by('failed'), item => esc(item.name) + ' <span class="muted">— ' + esc(item.error) + '</span>') + '</div>' : '') +
         (skipped.length ? '<div style="margin-top:8px">略過' + list(skipped, item => esc(item.name) + ' <span class="muted">— ' + esc(item.reason) + '</span>') + '</div>' : '');
     } else html = '';
     body.innerHTML = html;
     body.setAttribute?.('style', 'max-height:60vh;overflow:auto');
   }
+  async function planBatch() {
+    batch.phase = 'checking'; renderBatch();
+    do {
+      batch.recheck = false;
+      try { Object.assign(batch, await batchPlan()); } catch (error) { batch.will = []; batch.wont = []; }
+    } while (batch.recheck);   // a single export finished while checking: look again
+    batch.phase = 'confirm'; renderBatch();
+  }
   async function openBatch() {
-    if (state.exporting || batch.phase === 'checking' || batch.phase === 'running') return;
+    if (state.exporting || batchBusy()) return;
     stopPlayer();
     if (serverReadOnly()) return;
-    Object.assign(batch, {phase:'checking', will:[], wont:[], results:[], current:null, stop:false});
-    batchBox().hidden = false; renderBatch();
-    try { Object.assign(batch, await batchPlan()); } catch (error) { batch.will = []; batch.wont = []; }
-    batch.phase = 'confirm'; renderBatch();
+    Object.assign(batch, {will:[], wont:[], results:[], current:null, stop:false, fatal:''});
+    batchBox().hidden = false;
+    await planBatch();
+  }
+  // One song: look it up again by report path, check it is still clean, export with its current index; one retry after the server says the list moved.
+  async function batchExportOne(id, target) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const song = findSong(id);
+      if (!song) return {skipped:BATCH_GONE};
+      if (songHasUnsaved(song)) return {skipped:BATCH_UNSAVED};   // edited since the box opened: the export would write the old LRC
+      state.exportIndex = song.index;
+      try { return {data:await api('/api/song/' + song.index + '/export', {method:'POST', body:JSON.stringify({song_id:draftId(song), audio:target.name})})}; }
+      catch (error) { if (!(error && error.songChanged) || attempt) throw error; await load(); }
+    }
   }
   async function runBatch() {
     if (state.exporting || batch.phase !== 'confirm' || !batch.will.length) return;
     const plan = batch.will.slice();
-    state.exporting = true; state.error = ''; batch.phase = 'running'; batch.results = []; batch.stop = false; batch.current = null;
+    state.exporting = true; state.batching = true; state.error = ''; batch.phase = 'running'; batch.results = []; batch.stop = false; batch.current = null; batch.fatal = '';
     let polling = false;
     batch.tick = setInterval(async () => {
       if (polling || !batch.current) return;
@@ -2054,28 +2091,42 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     try {
       render(); renderBatch();
       for (let i = 0; i < plan.length; i++) {
-        const {song, target} = plan[i];
+        const {song, target} = plan[i], id = draftId(song);
         if (batch.stop) { batch.results.push({name:song.song, status:'skipped', reason:'已按停止，沒有匯出'}); continue; }
-        if (songHasUnsaved(song)) { batch.results.push({name:song.song, status:'skipped', reason:BATCH_UNSAVED}); continue; }   // edited since the box opened: the export would write the old LRC
-        batch.current = {n:i + 1, name:song.song, step:''}; state.exportIndex = song.index; renderBatch();
+        batch.current = {n:i + 1, name:song.song, step:''}; renderBatch();
         try {
-          const data = await api('/api/song/' + song.index + '/export', {method:'POST', body:JSON.stringify({song_id:draftId(song), audio:target.name})});
-          settleExportGeneration(data.generation, data.other_changes === true);
-          batch.results.push({name:song.song, status:'ok', lines:data.lines});
+          const out = await batchExportOne(id, target);
+          if (out.skipped) batch.results.push({name:song.song, status:'skipped', reason:out.skipped});
+          else {
+            const data = out.data;
+            settleExportGeneration(data.generation, data.other_changes === true);
+            const archiveFailed = data.archive && !['off', 'move', 'delete'].includes(data.archive.mode);
+            batch.results.push({name:song.song, status:archiveFailed ? 'warn' : 'ok', lines:data.lines, marks:data.marks_removed || 0, reason:archiveFailed ? (data.archive.error || '未知原因') : ''});
+          }
         } catch (error) { batch.results.push({name:song.song, status:'failed', error:batchReason(error)}); }
         state.exportIndex = null;
       }
+    } catch (error) {
+      console.error(error);
+      batch.fatal = (error && error.message) || String(error);
+      plan.slice(batch.results.length).forEach(item => batch.results.push({name:item.song.song, status:'skipped', reason:'批次中斷，沒有匯出'}));
     } finally {
       clearInterval(batch.tick); batch.tick = null; batch.current = null;
-      state.exporting = false; state.exportIndex = null; settleExportGeneration(null);
+      state.exporting = false; state.batching = false; state.exportIndex = null; settleExportGeneration(null);
     }
+    batch.phase = 'finishing'; try { renderBatch(); } catch (error) { console.error(error); }
     try { await load(); } catch (error) { console.error(error); }   // one refresh for the whole batch: archived songs drop out as after a single export
-    batch.phase = 'done'; renderBatch();
+    batch.phase = 'done'; try { renderBatch(); } catch (error) { console.error(error); }
     try { render(); } catch (error) { console.error(error); }
   }
-  document.getElementById('batch-go').addEventListener('click', () => { runBatch(); });
+  document.getElementById('batch-go').addEventListener('click', () => {
+    runBatch().catch(error => {   // runBatch handles its own failures; this is the last net so the box can never stay stuck
+      console.error(error); state.exporting = false; state.batching = false; state.exportIndex = null;
+      batch.fatal = (error && error.message) || String(error); batch.phase = 'done'; try { renderBatch(); } catch (_) {}
+    });
+  });
   document.getElementById('batch-stop').addEventListener('click', () => { if (batch.phase !== 'running') return; batch.stop = true; renderBatch(); });
-  document.getElementById('batch-close').addEventListener('click', () => { if (batch.phase === 'running' || batch.phase === 'checking') return; batchBox().hidden = true; batch.phase = 'idle'; });
+  document.getElementById('batch-close').addEventListener('click', () => { if (batchBusy()) return; batchBox().hidden = true; batch.phase = 'idle'; });
   document.getElementById('export').addEventListener('click', event => { event.currentTarget.blur(); openExport(); });
   document.getElementById('export-target').addEventListener('change', renderExportInfo);
   document.getElementById('export-go').addEventListener('click', () => { doExport(); });
@@ -2172,7 +2223,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'e') { event.preventDefault(); openBatch(); return; }
     if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 's') { event.preventDefault(); save(); return; }
     if (event.altKey || event.metaKey || event.ctrlKey) return;
-    if (event.key === 'Escape') { document.getElementById('help').hidden = true; remoteBox().hidden = true; importBox().hidden = true; exportBox().hidden = true; shutdownBox().hidden = true; if (batch.phase !== 'running' && batch.phase !== 'checking') { batchBox().hidden = true; batch.phase = 'idle'; } return; }
+    if (event.key === 'Escape') { document.getElementById('help').hidden = true; remoteBox().hidden = true; importBox().hidden = true; exportBox().hidden = true; shutdownBox().hidden = true; if (!batchBusy()) { batchBox().hidden = true; batch.phase = 'idle'; } return; }
     if (event.key === '?') { event.preventDefault(); document.getElementById('help').hidden = false; return; }
     if (event.target?.closest?.('input,textarea,select,[contenteditable]') && event.target?.type !== 'checkbox') return;
     if (event.key.toLowerCase() === 'm') { event.preventDefault(); toggleMute(); return; }
@@ -2441,7 +2492,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
         }
         seenGeneration = generation;
       }
-      if (refreshPending && !state.player.active) {
+      if (refreshPending && !state.player.active && !state.exporting) {   // an export (single or batch) in flight: the list is refreshed when it ends
         refreshPending = false;
         await load();
         state.notice = changeCount ? '偵測到 ' + changeCount + ' 個檔案變更，已自動更新。' : '偵測到檔案變動，已自動更新。';
