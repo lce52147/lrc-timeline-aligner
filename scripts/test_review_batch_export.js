@@ -82,7 +82,7 @@ async function boot(specs, opts = {}) {
     exportCalls: () => server.calls.filter(call => !call.body.check && !call.stale),
     staleCalls: () => server.calls.filter(call => call.stale),
     railButton: () => el('rail').children.find(child => child.id === 'batch-open'),
-    mobileButton: () => el('batch-open-m')};
+    batchButton: () => el('batch-open')};
   return page;
 }
 
@@ -104,8 +104,9 @@ const base = () => [
   {
     const p = await boot(base());
     p.t.state.edits.set('2:1', {entry: 1, cs: 150, source: 'manual'});   // the "dirty" song has an unsaved edit
-    assert.ok(p.railButton(), 'the rail carries the batch button');
-    assert.match(p.railButton().innerHTML, /全部 ✓ 寫入音檔（9）/, 'the button shows how many songs are ✓');
+    assert.equal(p.railButton(), undefined, 'the song rail carries no batch button');
+    assert.equal(p.batchButton().hidden, false, 'the toolbar batch button is shown');
+    assert.match(p.batchButton().textContent, /全部 ✓ 寫入音檔（9）/, 'the button shows how many songs are ✓');
     await p.t.openBatch(); await settle();
     assert.equal(p.el('batch-box').hidden, false, 'the confirm box opens');
     const probed = p.server.calls.filter(call => call.body.check).map(call => call.name);
@@ -126,34 +127,30 @@ const base = () => [
     await q.t.openBatch(); await settle();
     assert.match(q.el('batch-body').innerHTML, /會匯出 1 首/, 'a read-only song with rows is not ✓ and is not offered');
     const r = await boot([done('a')], {serverReadOnly: true});
-    assert.equal(r.railButton(), undefined, 'no button when the server is read-only');
+    assert.equal(r.batchButton().hidden, true, 'no button when the server is read-only');
     r.el('batch-box').hidden = true;
     await r.t.openBatch(); await settle();
     assert.equal(r.el('batch-box').hidden, true, 'the shortcut does nothing when the server is read-only');
     const none = await boot([{name: 'todo', targets: ['t.flac'], rows: [1]}]);
-    assert.equal(none.railButton(), undefined, 'no ✓ song, no button');
+    assert.equal(none.batchButton().hidden, true, 'no ✓ song, no button');
   }
 
-  // phone layout: the button under the song picker is the same button (count, read-only gating, openBatch)
+  // the toolbar button (same on desktop and phone): next to #export, same openBatch, same gating
   {
     const p = await boot(base());
-    assert.equal(p.mobileButton().hidden, false, 'the phone button is shown when songs are ✓');
-    assert.match(p.mobileButton().textContent, /全部 ✓ 寫入音檔（9）/, 'same count as the rail button');
-    assert.equal(p.mobileButton().textContent, p.railButton().innerHTML.replace(/<[^>]*>/g, ''), 'same label as the rail button');
-    assert.equal(p.mobileButton().disabled, false);
+    const html = require('fs').readFileSync(require('path').join(__dirname, 'review_page', 'index.html'), 'utf8');
+    assert.match(html, /id="export"[\s\S]*?<\/span><\/span>\s*<button type="button" id="batch-open"/, 'the batch button directly follows the export button in the same group');
+    assert.equal(p.batchButton().disabled, false);
     p.el('batch-box').hidden = true;   // the shim starts every element visible
-    await p.click('batch-open-m'); await settle();
-    assert.equal(p.el('batch-box').hidden, false, 'tapping it opens the same confirm box');
-    assert.match(p.el('batch-body').innerHTML, /會匯出 \d+ 首/, 'with the same plan');
+    await p.click('batch-open'); await settle();
+    assert.equal(p.el('batch-box').hidden, false, 'tapping it opens the confirm box');
+    assert.match(p.el('batch-body').innerHTML, /會匯出 \d+ 首/, 'with the plan');
     assert.equal(p.exportCalls().length, 0, 'opening writes nothing');
-    const ro = await boot([done('a')], {serverReadOnly: true});
-    assert.equal(ro.mobileButton().hidden, true, 'hidden when the server is read-only');
-    const none = await boot([{name: 'todo', targets: ['t.flac'], rows: [1]}]);
-    assert.equal(none.mobileButton().hidden, true, 'hidden when no song is ✓');
-    // disabled while an export runs, like the rail button
     const busy = await boot([done('a')]);
     busy.t.state.exporting = true; busy.t.render();
-    assert.equal(busy.mobileButton().disabled, true, 'disabled while exporting');
+    assert.equal(busy.batchButton().disabled, true, 'disabled while exporting');
+    assert.match(html, /@media \(max-width:760px\).*\.export-group button\{min-height:44px/, 'phone layout: tappable buttons');
+    assert.doesNotMatch(html, /batch-open-m/, 'no separate phone button');
   }
 
   // order, one at a time, failure continues, summary, one refresh, nothing else written

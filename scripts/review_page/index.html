@@ -34,8 +34,9 @@ header .song-name{font-weight:600;font-size:15px;max-width:34vw;overflow:hidden;
 @keyframes export-pulse{50%{opacity:.35}}
 .pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--panel-3);color:var(--fg-2)}
 .layout{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);min-height:0}
-.song-picker{display:none}.batch-open-m{display:none}
-@media (max-width:760px){.layout{grid-template-columns:1fr}.rail{display:none}.song-picker{display:block;width:100%;margin:0 0 10px;padding:10px 8px;font-size:16px}.batch-open-m{display:block;width:100%;min-height:44px;margin:0 0 10px;font-size:15px}.batch-open-m[hidden]{display:none}.help{padding:8px}.help .box,.help .box.wide{padding:14px;max-height:92vh;overflow:auto;overflow-wrap:anywhere}.help .box button{min-height:44px;min-width:64px}#batch-body ul{max-height:38vh;overflow:auto}}
+.song-picker{display:none}
+.export-group{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}.export-group [hidden]{display:none}
+@media (max-width:760px){.layout{grid-template-columns:1fr}.rail{display:none}.song-picker{display:block;width:100%;margin:0 0 10px;padding:10px 8px;font-size:16px}.export-group{max-width:100%}.export-group button{min-height:44px;padding-left:12px;padding-right:12px}.export-group .num{display:none}.help{padding:8px}.help .box,.help .box.wide{padding:14px;max-height:92vh;overflow:auto;overflow-wrap:anywhere}.help .box button{min-height:44px;min-width:64px}#batch-body ul{max-height:38vh;overflow:auto}}
 .pf-chip{display:inline-block;padding:0 8px;border-radius:10px;border:1px solid #c0392b99;background:#c0392b22;font-size:12px;line-height:1.7}
 .pf-orphans{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 #remote-box .qr-row{display:flex;flex-wrap:wrap;gap:16px;margin:10px 0}
@@ -137,8 +138,9 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   <button id="mode">音源: FLAC</button>
   <button id="harm-toggle" type="button" hidden aria-pressed="false" title="只播放和聲軌（同一條時間軸，位置不變）">只聽和聲軌</button>
   <button id="save">儲存 <span class="num">Ctrl+S</span></button>
-  <span class="export-wrap"><button id="export" title="把目前的 LRC 寫進音檔的歌詞標籤">匯出到音檔 <span class="num">Ctrl+Shift+S</span></button>
+  <span class="export-group"><span class="export-wrap"><button id="export" title="把目前的 LRC 寫進音檔的歌詞標籤">匯出到音檔 <span class="num">Ctrl+Shift+S</span></button>
     <span id="export-badge" class="export-badge" role="status" aria-live="polite" hidden><span id="export-badge-text"></span><button type="button" id="export-badge-close" aria-label="關閉" hidden>✕</button></span></span>
+  <button type="button" id="batch-open" hidden title="把所有已確認（✓）的歌一次寫進音檔（Ctrl+Shift+E）"></button></span>
   <button id="remote-open" type="button" hidden title="顯示手機／遠端連線的網址與 QR code（只有這台電腦的頁面看得到）">手機／遠端連線</button>
   <button id="shutdown" title="關閉這個 Review LRC 伺服器（已儲存的內容不受影響）">關閉伺服器</button>
   <button id="help-button" aria-label="快捷鍵與設定">?</button>
@@ -147,7 +149,6 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   <nav class="rail" id="rail"></nav>
   <main class="work"><div class="column">
     <select id="song-picker" class="song-picker" aria-label="選擇歌曲"></select>
-    <button type="button" id="batch-open-m" class="batch-open-m" hidden></button>
     <div id="draft-restored" class="draft-banner" role="status" hidden><span id="draft-restored-text"></span><button type="button" id="draft-restored-discard">捨棄</button></div>
     <div id="draft-stale" class="draft-banner" role="status" hidden><span id="draft-stale-text"></span><button type="button" id="draft-stale-discard-legacy" hidden>捨棄舊版草稿</button><button type="button" id="draft-stale-discard">捨棄</button><button type="button" id="draft-stale-apply">仍然套用</button></div>
     <div id="s2tw" class="draft-banner" role="status" hidden><span id="s2tw-text"></span><button type="button" id="s2tw-open">轉成繁體</button></div>
@@ -1288,14 +1289,6 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       toggle.innerHTML = '<span class="t">' + (state.showDone ? '▾' : '▸') + ' 已確認 ' + done.length + '</span>';
       toggle.addEventListener('click', () => { state.showDone = !state.showDone; render(); });
       rail.appendChild(toggle);
-      if (!serverReadOnly()) {
-        const all = document.createElement('button');
-        all.type = 'button'; all.id = 'batch-open'; all.className = 'song-tab group batch-open'; all.disabled = state.exporting;
-        all.title = '把所有已確認（✓）的歌一次寫進音檔（Ctrl+Shift+E）';
-        all.innerHTML = '<span class="t">全部 ✓ 寫入音檔（' + done.length + '）</span>';
-        all.addEventListener('click', () => openBatch());
-        rail.appendChild(all);
-      }
       if (state.showDone || done.some(song => song.index === state.activeSong)) done.forEach(item => rail.appendChild(songTab(item)));
     }
     if (hidden.length) {
@@ -1318,11 +1311,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       picker.appendChild(option);
     });
     picker.value = state.activeSong == null ? '' : String(state.activeSong);
-    // The phone layout has no rail: the same batch button (same count, same read-only gating, same openBatch) sits under the picker.
-    const mobileBatch = document.getElementById('batch-open-m');
-    mobileBatch.hidden = serverReadOnly() || !done.length;
-    mobileBatch.disabled = state.exporting;
-    mobileBatch.textContent = '全部 ✓ 寫入音檔（' + done.length + '）';
+    // The batch button sits right of 「匯出到音檔」 in the header (desktop and phone alike).
+    const batchOpen = document.getElementById('batch-open');
+    batchOpen.hidden = serverReadOnly() || !done.length;
+    batchOpen.disabled = state.exporting;
+    batchOpen.textContent = '全部 ✓ 寫入音檔（' + done.length + '）';
     // work area
     queue.innerHTML = '';
     if (song) {
@@ -2135,7 +2128,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     batch.phase = 'done'; try { renderBatch(); } catch (error) { console.error(error); }
     try { render(); } catch (error) { console.error(error); }
   }
-  document.getElementById('batch-open-m').addEventListener('click', () => openBatch());
+  document.getElementById('batch-open').addEventListener('click', () => openBatch());
   document.getElementById('batch-go').addEventListener('click', () => {
     runBatch().catch(error => {   // runBatch handles its own failures; this is the last net so the box can never stay stuck
       console.error(error); state.exporting = false; state.batching = false; state.exportId = null;
