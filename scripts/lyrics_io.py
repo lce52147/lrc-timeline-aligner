@@ -1146,10 +1146,11 @@ def apply_line_start_lead(
     """
     report["start_lead_ms_requested"] = int(lead_ms)
     assignments = report.get("assignments")
-    if lead_ms <= 0 or not isinstance(assignments, list) or len(assignments) != len(written_times):
+    lead_cs = int(round(lead_ms / 10.0))
+    # moves are whole centiseconds: a lead under 5 ms rounds to 0 and counts as disabled
+    if lead_cs <= 0 or not isinstance(assignments, list) or len(assignments) != len(written_times):
         report["start_lead_applied"] = False
         return written_times
-    lead_cs = int(round(lead_ms / 10.0))
     shifted: list[CanonicalWrittenTime] = []
     applied: list[int] = []
     previous_new: int | None = None
@@ -1208,7 +1209,7 @@ def apply_line_start_lead(
         projection["projection_revision"] = _timing_content_digest(projection)
     report["start_lead_applied"] = True
     report["start_lead_lines_moved"] = sum(1 for value in applied if value)
-    report["start_lead_lines_clamped"] = sum(1 for value in applied if value < lead_ms)
+    report["start_lead_lines_clamped"] = sum(1 for value in applied if value < lead_cs * 10)
     return tuple(shifted)
 
 

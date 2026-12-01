@@ -112,27 +112,49 @@ def plan_song(report_path: Path, checklist: dict[str, str], lead_ms: int) -> dic
     written = tuple(
         auto_lrc.canonicalize_lrc_time(a["canonical_written_centiseconds"] / 100) for a in assignments
     )
-    shifted = auto_lrc.apply_line_start_lead(json.loads(json.dumps(report)), written, lead_ms)
     manual = manual_entries(report_path)
+    lead_cs = int(round(lead_ms / 10.0))
+    # Entries that share one written time cannot be told apart by tag (an entry may write several
+    # lines): map them one line each when the tag run is exactly as long, else skip the song.
     cursor = 0
-    for number, (old, new) in enumerate(zip(written, shifted), 1):
+    kept_cs: int | None = None  # tag actually kept in the file for the previous entry
+    number = 0
+    while number < len(written):
+        number += 1
+        old = written[number - 1]
         if cursor >= len(tags):
             row["skipped_manual"] += 1
             continue
         current = tags[cursor]
-        indexes = []
-        while cursor < len(tags) and tags[cursor] == current:
-            indexes.append(lyric_index[cursor])
-            cursor += 1
+        same = 1
+        while number - 1 + same < len(written) and written[number - 1 + same].centiseconds == old.centiseconds:
+            same += 1
+        run = 1
+        while cursor + run < len(tags) and tags[cursor + run] == current:
+            run += 1
+        if same > 1:
+            if current != old.centiseconds or run != same:
+                row["action"] = "skip: entries with identical written times do not map to LRC lines"
+                row["moves"], row["plan"] = [], []
+                return row
+            take = 1
+        else:
+            take = run
+        indexes = [lyric_index[cursor + k] for k in range(take)]
+        cursor += take
         # a tag that is not the report's written tag was edited by hand (or the files are out of sync)
         if current != old.centiseconds or number in manual:
             row["skipped_manual"] += 1
+            kept_cs = current
             continue
-        if new.centiseconds != old.centiseconds:
-            row["plan"].append((number, indexes, new.centiseconds))
-            row["moves"].append((old.centiseconds - new.centiseconds) * 10)
+        floor_cs = 0 if kept_cs is None else kept_cs + 1
+        new_cs = max(old.centiseconds - lead_cs, min(floor_cs, old.centiseconds), 0)
+        kept_cs = new_cs
+        if new_cs != old.centiseconds:
+            row["plan"].append((number, indexes, new_cs))
+            row["moves"].append((old.centiseconds - new_cs) * 10)
     row["lines"] = len(written)
-    row.update(lrc_lines=lrc_lines, shifted=shifted, written=written, report_data=report)
+    row.update(lrc_lines=lrc_lines, written=written, report_data=report)
     if not row["moves"]:
         row["action"] = "skip: nothing to move"
     return row
@@ -160,7 +182,7 @@ def apply_song(row: dict, backup_dir: Path) -> None:
     lines = list(row["lrc_lines"])
     report = row["report_data"]
     for number, indexes, new_cs in row["plan"]:
-        new = row["shifted"][number - 1]
+        new = auto_lrc.canonicalize_lrc_time(new_cs / 100)
         for index in indexes:
             lines[index] = f"[{new.lrc_tag}]" + lines[index].split("]", 1)[1]
         assignment = report["assignments"][number - 1]

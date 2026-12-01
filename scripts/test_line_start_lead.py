@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import auto_lrc
@@ -99,6 +102,16 @@ class StartLeadTests(unittest.TestCase):
         self.assertEqual([t.centiseconds for t in out], [1000, 2000])
         self.assertFalse(report["start_lead_applied"])
 
+    def test_clamped_count_compares_with_quantised_lead(self):
+        for lead, moved_ms in ((104, 100), (105, 100), (100, 100)):
+            report, out = _apply([10.0, 20.0, 30.0], lead=lead)
+            self.assertEqual([r["start_lead_ms"] for r in report["assignments"]], [moved_ms] * 3, lead)
+            self.assertEqual(report["start_lead_lines_moved"], 3, lead)
+            self.assertEqual(report["start_lead_lines_clamped"], 0, lead)
+        report, out = _apply([10.0, 20.0], lead=4)
+        self.assertEqual([t.centiseconds for t in out], [1000, 2000])
+        self.assertFalse(report["start_lead_applied"])
+
     def test_resolve_cli_env_default(self):
         with mock.patch.dict(os.environ, {"LRC_START_LEAD_MS": "60"}):
             self.assertEqual(resolve_start_lead_ms(None), 60)
@@ -133,6 +146,73 @@ class ReviewCandidateLeadTests(unittest.TestCase):
         legacy = {"candidates": [{"time": 10.0, "source": "ctc-current", "score": 0.9}]}
         candidates, _extra = review_server._candidate_rows(legacy, 1000, 1000)
         self.assertEqual({row["cs"] for row in candidates}, {1000})
+
+
+class RetrofitTests(unittest.TestCase):
+    def _plan(self, written_s, tags_s, manual=(), lines=None):
+        import apply_start_lead
+
+        written_cs = [int(round(v * 100)) for v in written_s]
+        report = {"output_path": "x.lrc", "assignments": [{"canonical_written_centiseconds": cs} for cs in written_cs]}
+        body = lines or [f"line{n}" for n in range(len(tags_s))]
+        lrc = ["[ti:t]", "[00:00.00]title"] + [
+            f"[{int(v // 60):02d}:{v % 60:05.2f}]{text}" for v, text in zip(tags_s, body)
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            lrc_path = Path(folder) / "x.lrc"
+            lrc_path.write_text("\n".join(lrc) + "\n", encoding="utf-8")
+            report["output_path"] = str(lrc_path)
+            report_path = Path(folder) / "x.align-report.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with mock.patch.object(apply_start_lead, "manual_entries", return_value=set(manual)):
+                return apply_start_lead.plan_song(report_path, {}, 100)
+
+    @staticmethod
+    def _moves(row):
+        return [(number, new_cs) for number, _indexes, new_cs in row["plan"]]
+
+    def test_plain_retrofit_moves_every_line(self):
+        row = self._plan([5.0, 10.0], [5.0, 10.0])
+        self.assertEqual(self._moves(row), [(1, 490), (2, 990)])
+
+    def test_hand_set_previous_line_floors_the_next_move(self):
+        # line 2 was moved by hand to 11.95: line 3 (12.00) may only go to 11.96, never before it
+        row = self._plan([5.0, 10.0, 12.0], [5.0, 11.95, 12.0])
+        self.assertEqual(self._moves(row), [(1, 490), (3, 1196)])
+        self.assertEqual(row["moves"], [100, 40])
+        self.assertEqual(row["skipped_manual"], 1)
+        # hand-set one cs before line 3: no room at all, the move is skipped
+        row = self._plan([5.0, 10.0, 12.0], [5.0, 11.99, 12.0])
+        self.assertEqual(self._moves(row), [(1, 490)])
+
+    def test_change_decision_line_keeps_its_tag_and_floors_the_next(self):
+        row = self._plan([10.0, 10.05], [10.0, 10.05], manual={1})
+        self.assertEqual(self._moves(row), [(2, 1001)])  # not before the kept 10.00 + 1 cs
+        self.assertEqual(row["moves"], [40])
+        row = self._plan([10.0, 10.5], [10.0, 10.5], manual={1})
+        self.assertEqual(self._moves(row), [(2, 1040)])
+        row = self._plan([10.0, 10.01], [10.0, 10.01], manual={1})
+        self.assertEqual(self._moves(row), [])
+
+    def test_clamped_move_records_the_applied_lead(self):
+        row = self._plan([10.0, 10.0], [10.0, 10.0])
+        self.assertEqual(self._moves(row), [(1, 990), (2, 991)])
+        self.assertEqual(row["moves"], [100, 90])
+
+    def test_identical_written_times_get_one_line_each(self):
+        row = self._plan([5.0, 10.0, 10.0, 15.0], [5.0, 10.0, 10.0, 15.0])
+        self.assertEqual(self._moves(row), [(1, 490), (2, 990), (3, 991), (4, 1490)])
+        self.assertEqual([i for _n, i, _c in row["plan"]], [[2], [3], [4], [5]])
+
+    def test_identical_written_times_with_multi_line_entry_skip_the_song(self):
+        row = self._plan([5.0, 10.0, 10.0, 15.0], [5.0, 10.0, 10.0, 10.0, 15.0])
+        self.assertEqual(row["moves"], [])
+        self.assertTrue(row["action"].startswith("skip: entries with identical written times"))
+
+    def test_multi_line_entry_with_unique_time_still_moves_together(self):
+        row = self._plan([5.0, 10.0], [5.0, 10.0, 10.0])
+        self.assertEqual(self._moves(row), [(1, 490), (2, 990)])
+        self.assertEqual([i for _n, i, _c in row["plan"]], [[2], [3, 4]])
 
 
 if __name__ == "__main__":
