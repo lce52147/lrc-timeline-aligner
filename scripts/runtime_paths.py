@@ -16,6 +16,7 @@ and ``resolve``):
 ``LRC_MODEL_CACHE_DIR`` overrides ``cache_root()`` (``outputs/cache``); the
                         model-output, vocal and GPU-lock directories follow it
 ``LRC_REPORT_DIR``      default alignment report directory
+``LRC_PEAKS_CACHE_DIR``  where the review server keeps its precomputed waveform peaks (default ``<install>/review_peaks_cache``)
 ``LRC_EXPORT_ARCHIVE_DIR``  where the review page moves a song's ``.lrc`` after a verified
                         "export to audio": a folder (default ``<install>/checked``), empty
                         or ``off`` to keep the file, ``delete`` to send it to the Recycle Bin
@@ -40,6 +41,7 @@ ENV_HF_HOME = "HF_HOME"
 ENV_MODEL_CACHE_DIR = "LRC_MODEL_CACHE_DIR"
 ENV_REPORT_DIR = "LRC_REPORT_DIR"
 ENV_EXPORT_ARCHIVE_DIR = "LRC_EXPORT_ARCHIVE_DIR"
+ENV_PEAKS_CACHE_DIR = "LRC_PEAKS_CACHE_DIR"
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -72,6 +74,11 @@ def is_audio_file(path: "Path | str") -> bool:
 
 def project_root() -> Path:
     return _PROJECT_ROOT
+
+
+def peaks_cache_dir() -> Path:
+    override = _env_path(ENV_PEAKS_CACHE_DIR)
+    return override if override is not None else _PROJECT_ROOT / "review_peaks_cache"
 
 
 def venv_python() -> Path:

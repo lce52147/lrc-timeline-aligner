@@ -28,6 +28,7 @@ import lyrics_tag_export
 import harmony_candidates
 import paren_flag_marks
 import review_hot_update
+import review_peaks
 import review_presentation
 import review_remote
 import qr_encoder
@@ -3704,6 +3705,12 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         if song is None:
             self._json(404, {"error": "not found"})
             return
+        pre = getattr(self.server, "peaks", None)
+        if pre is not None:
+            payload = review_peaks.cached_window(pre.directory, song.get("ctc_audio_path", ""), song.get("audio_path", ""), from_cs, to_cs, bins)
+            if payload is not None:
+                self._json(200, payload)
+                return
         try:
             payload = _read_song_peaks(song.get("ctc_audio_path", ""), song.get("audio_path", ""), from_cs, to_cs, bins)
         except ValueError as exc:
@@ -3857,6 +3864,10 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     server.token = (os.environ.get(review_hot_update.TOKEN_ENV) if handoff else "") or secrets.token_urlsafe(32)
     server.remote_hosts = remote_hosts
     server.remote_token = review_remote.load_remote_token() if remote_hosts else ""
+    server.peaks = None
+    if os.environ.get("LRC_NO_PEAKS_CACHE") != "1":
+        server.peaks = review_peaks.PeakPrecomputer(store, extra_busy=lambda: bool(getattr(getattr(server, "hot", None), "inflight", 0)),
+                                                    log=(lambda text: print(text, file=sys.stderr, flush=True)) if os.environ.get("LRC_PEAKS_LOG") == "1" else None)
     server.hot = review_hot_update.HotUpdater(server, log_dir=report_dir.parent, interval=float(os.environ.get("LRC_HOT_UPDATE_INTERVAL") or 5)) if os.environ.get("LRC_NO_HOT_UPDATE") != "1" else None
     if server.port_notice:
         print(server.port_notice, file=sys.stderr, flush=True)
@@ -3869,6 +3880,8 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
         review_hot_update.replacement_bound()
     if not no_browser:
         webbrowser.open(url)
+    if server.peaks is not None:
+        server.peaks.start()
     try:
         while True:
             server.serve_forever()
@@ -3883,6 +3896,8 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
             server = hot.resumed_server
             hot.resumed_server = None
     finally:
+        if getattr(server, "peaks", None) is not None:
+            server.peaks.stop()
         server.server_close()
     return server
 

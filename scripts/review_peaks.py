@@ -1,0 +1,358 @@
+"""Whole-song waveform peaks, computed once in the background and served from a small disk cache.
+
+The review page asks ``/api/song/<i>/peaks?from&to&bins`` for a few seconds of waveform at a time. Decoding a FLAC for every
+such request is wasted work, and on a phone the page must never download audio for it. ``PeakPrecomputer`` runs one
+low-priority thread in the server process: for each song it decodes the best audio file once (16 kHz WAV stem, then any
+other stem, then the FLAC) and stores min/max peaks at ``BINS_PER_SECOND`` (100, so one bin is one centisecond, the unit of
+the page's windows) as int8 pairs in ``<install>/review_peaks_cache``. The request path slices that file; only when it is
+missing does the server fall back to decoding the requested window.
+
+File name: ``<sha1 of the resolved audio path>_<mtime_ns>_<size>.pk``; the first line of a file is a JSON header, the rest is
+``2 * bins`` int8 values (min, max, min, max ...; value / 127 is the peak). A changed audio file has a new name, so a stale
+entry is never read, and it is deleted when the new one is written (tmp file + ``os.replace``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import pathlib
+import sys
+import threading
+import time
+from collections import OrderedDict
+
+BINS_PER_SECOND = 100
+FORMAT_VERSION = 1
+_CHUNK_SECONDS = 30
+_SCAN_INTERVAL = 10.0
+_BUSY_NAP = 0.25
+_MEMORY_LIMIT = 8
+
+# one decoder at a time: the background pass holds it for one chunk, a request that falls back to a window decode for all of it
+DECODE_LOCK = threading.Lock()
+
+_EXT = ".pk"
+
+
+def cache_dir():
+    from runtime_paths import peaks_cache_dir
+    return peaks_cache_dir()
+
+
+def _entry_name(path, stat):
+    digest = hashlib.sha1(str(path).casefold().encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    return digest, f"{digest}_{stat.st_mtime_ns}_{stat.st_size}{_EXT}"
+
+
+def _set_low_priority():
+    """Below-normal for the calling thread (Windows); returns the priority Windows reports, or None elsewhere."""
+    if sys.platform != "win32":
+        try:
+            os.nice(5)
+        except (OSError, AttributeError):
+            pass
+        return None
+    try:
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        kernel.GetCurrentThread.restype = ctypes.c_void_p
+        kernel.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        kernel.GetThreadPriority.argtypes = [ctypes.c_void_p]
+        handle = kernel.GetCurrentThread()
+        kernel.SetThreadPriority(handle, -1)  # THREAD_PRIORITY_BELOW_NORMAL
+        return int(kernel.GetThreadPriority(handle))
+    except Exception:
+        return None
+
+
+def compute_peaks(path, busy=None, stop=None):
+    """(rate, frames, int8 array of 2 * bins) for one audio file; at most ``_CHUNK_SECONDS`` of it in memory at a time.
+
+    ``busy`` is polled between chunks (the pass waits while it is true), ``stop`` is a threading.Event. Raises ValueError when
+    the file cannot be decoded and InterruptedError when stopped.
+    """
+    try:
+        import numpy
+        import soundfile
+    except ImportError as exc:
+        raise ValueError("audio decoder (soundfile) is not available") from exc
+    try:
+        handle = soundfile.SoundFile(str(path), "r")
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise ValueError("audio cannot be decoded for peaks") from exc
+    with handle:
+        rate = int(handle.samplerate)
+        frames = int(handle.frames)
+        if rate < BINS_PER_SECOND or frames <= 0:
+            raise ValueError("audio cannot be decoded for peaks")
+        total_bins = -(-frames * BINS_PER_SECOND // rate)
+        out = numpy.zeros(total_bins * 2, dtype=numpy.int8)
+        per_chunk = rate * _CHUNK_SECONDS
+        done = 0
+        bin_done = 0
+        while done < frames:
+            if stop is not None and stop.is_set():
+                raise InterruptedError("stopped")
+            while busy is not None and busy():
+                if stop is not None and stop.wait(_BUSY_NAP):
+                    raise InterruptedError("stopped")
+                if stop is None:
+                    time.sleep(_BUSY_NAP)
+            with DECODE_LOCK:
+                try:
+                    block = handle.read(min(per_chunk, frames - done), dtype="float32", always_2d=True)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    raise ValueError("audio cannot be decoded for peaks") from exc
+            count = int(block.shape[0])
+            if count == 0:
+                break
+            samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+            # chunks are whole seconds, so bin boundaries inside a chunk are the global ones minus the chunk start
+            first_bin = bin_done
+            last_bin = min(total_bins, -(-(done + count) * BINS_PER_SECOND // rate))
+            starts = numpy.array([(index * rate) // BINS_PER_SECOND - done for index in range(first_bin, last_bin)], dtype=numpy.int64)
+            starts = numpy.clip(starts, 0, count - 1)
+            lows = numpy.minimum.reduceat(samples, starts)
+            highs = numpy.maximum.reduceat(samples, starts)
+            span = last_bin - first_bin
+            out[first_bin * 2:last_bin * 2:2] = numpy.rint(numpy.clip(lows[:span], -1.0, 1.0) * 127).astype(numpy.int8)
+            out[first_bin * 2 + 1:last_bin * 2:2] = numpy.rint(numpy.clip(highs[:span], -1.0, 1.0) * 127).astype(numpy.int8)
+            bin_done = last_bin
+            done += count
+            time.sleep(0.002)
+    return rate, frames, out
+
+
+def _atomic_write(target, header, body):
+    tmp = target.with_name(target.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(json.dumps(header, separators=(",", ":")).encode("ascii") + b"\n")
+            handle.write(body)
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def build_entry(directory, path, label, busy=None, stop=None):
+    """Compute and store the peaks of one audio file; returns the cache path. Older entries of the same file are removed."""
+    path = pathlib.Path(path).expanduser().resolve()
+    stat = path.stat()
+    digest, name = _entry_name(path, stat)
+    rate, frames, peaks = compute_peaks(path, busy=busy, stop=stop)
+    directory = pathlib.Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    header = {"v": FORMAT_VERSION, "path": str(path), "mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "source": label,
+              "rate": rate, "frames": frames, "bins": int(peaks.shape[0] // 2), "bins_per_second": BINS_PER_SECOND}
+    target = directory / name
+    _atomic_write(target, header, peaks.tobytes())
+    for old in directory.glob(digest + "_*" + _EXT):
+        if old.name != name:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    return target
+
+
+_MEMORY = OrderedDict()
+_MEMORY_LOCK = threading.Lock()
+
+
+def load_entry(directory, path):
+    """(header, int8 ndarray of shape (bins, 2)) of a current cache entry for ``path``, or None (missing, stale, unreadable)."""
+    try:
+        import numpy
+        path = pathlib.Path(path).expanduser().resolve()
+        stat = path.stat()
+        _, name = _entry_name(path, stat)
+        target = pathlib.Path(directory) / name
+        key = str(target)
+        with _MEMORY_LOCK:
+            hit = _MEMORY.get(key)
+            if hit is not None:
+                _MEMORY.move_to_end(key)
+                return hit
+        with open(target, "rb") as handle:
+            header = json.loads(handle.readline().decode("ascii"))
+            data = handle.read()
+        if header.get("v") != FORMAT_VERSION or header.get("mtime_ns") != stat.st_mtime_ns or header.get("size") != stat.st_size:
+            return None
+        bins = int(header["bins"])
+        if len(data) != bins * 2:
+            return None
+        entry = (header, numpy.frombuffer(data, dtype=numpy.int8).reshape(bins, 2))
+    except (OSError, ValueError, KeyError, TypeError, ImportError):
+        return None
+    with _MEMORY_LOCK:
+        _MEMORY[key] = entry
+        _MEMORY.move_to_end(key)
+        while len(_MEMORY) > _MEMORY_LIMIT:
+            _MEMORY.popitem(last=False)
+    return entry
+
+
+def slice_peaks(entry, from_cs, to_cs, bins):
+    """The page's payload for a window, rebinned from the cached 1-cs bins (the same min/max-per-bin rule as the direct decode)."""
+    import numpy
+    header, table = entry
+    total = to_cs - from_cs
+    available = int(table.shape[0])
+    peaks = []
+    for index in range(bins):
+        left = from_cs + (total * index) // bins
+        right = from_cs + (total * (index + 1)) // bins
+        if right <= left:
+            right = left + 1
+        if left >= available:
+            peaks.append([0.0, 0.0])
+            continue
+        part = table[left:min(right, available)]
+        peaks.append([round(max(-1.0, float(part[:, 0].min()) / 127.0), 3), round(min(1.0, float(part[:, 1].max()) / 127.0), 3)])
+    return {"from_cs": from_cs, "to_cs": to_cs, "bins": bins, "sample_rate": int(header["rate"]), "peaks": peaks,
+            "source": "cache:" + str(header.get("source", ""))}
+
+
+def candidates(stem_path, flac_path):
+    """Audio files in preference order: the stem (16 kHz WAV or not), then the FLAC. Existing files only."""
+    found = []
+    for label, raw in (("stem", stem_path), ("flac", flac_path)):
+        if not raw:
+            continue
+        try:
+            path = pathlib.Path(raw).expanduser()
+            if path.is_file():
+                found.append((label, path))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def cached_window(directory, stem_path, flac_path, from_cs, to_cs, bins):
+    """Payload from the cache for the first candidate that has a current entry, else None."""
+    for _, path in candidates(stem_path, flac_path):
+        entry = load_entry(directory, path)
+        if entry is not None:
+            return slice_peaks(entry, from_cs, to_cs, bins)
+    return None
+
+
+class PeakPrecomputer:
+    """One background thread; ``store`` supplies ``songs``, ``export_status`` and ``reload_progress``; ``extra_busy`` is an optional callable."""
+
+    def __init__(self, store, directory=None, extra_busy=None, interval=_SCAN_INTERVAL, log=None):
+        self.store = store
+        self.directory = pathlib.Path(directory) if directory else cache_dir()
+        self.extra_busy = extra_busy
+        self.interval = interval
+        self.log = log
+        self.stop_event = threading.Event()
+        self.wake = threading.Event()
+        self.thread = None
+        self.priority = None
+        self.failed = set()  # (path, mtime_ns, size) that cannot be decoded: not retried until the file changes
+        self.stats = {"built": 0, "failed": 0, "seconds": 0.0, "bytes": 0, "passes": 0, "per_song": []}
+        self.idle = threading.Event()
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name="review-peaks", daemon=True)
+            self.thread.start()
+        return self
+
+    def stop(self, timeout=5.0):
+        self.stop_event.set()
+        self.wake.set()
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+    def busy(self):
+        """An export, a rescan, a save or any request that holds the hot-update guard: the pass waits."""
+        store = self.store
+        try:
+            if store.export_status.get("active") or store.reload_progress.get("active"):
+                return True
+        except Exception:
+            pass
+        if self.extra_busy is not None:
+            try:
+                return bool(self.extra_busy())
+            except Exception:
+                return False
+        return False
+
+    def pending(self):
+        """[(label, path)] of the best file of every song that has no current entry; one per song."""
+        todo = []
+        seen = set()
+        for song in list(getattr(self.store, "songs", [])):
+            for label, path in candidates(song.get("ctc_audio_path", ""), song.get("audio_path", "")):
+                try:
+                    resolved = path.resolve()
+                    stat = resolved.stat()
+                except OSError:
+                    continue
+                key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+                if key in self.failed:
+                    continue
+                if (self.directory / _entry_name(resolved, stat)[1]).is_file():
+                    break  # this song already has its best readable source cached
+                if key[0] not in seen:
+                    seen.add(key[0])
+                    todo.append((label, resolved))
+                break
+        return todo
+
+    def run_pass(self):
+        """Try every missing entry once; returns how many were attempted (built or failed). Callable from tests without the thread."""
+        built = 0
+        attempted = 0
+        for label, path in self.pending():
+            if self.stop_event.is_set():
+                break
+            started = time.monotonic()
+            attempted += 1
+            try:
+                target = build_entry(self.directory, path, label, busy=self.busy, stop=self.stop_event)
+            except InterruptedError:
+                break
+            except (ValueError, OSError):
+                try:
+                    stat = path.stat()
+                    self.failed.add((str(path), stat.st_mtime_ns, stat.st_size))
+                except OSError:
+                    pass
+                self.stats["failed"] += 1
+                # the next candidate (the FLAC behind an unreadable stem) is tried on the next pass
+                continue
+            took = time.monotonic() - started
+            size = target.stat().st_size
+            built += 1
+            self.stats["built"] += 1
+            self.stats["seconds"] += took
+            self.stats["bytes"] += size
+            self.stats["per_song"].append((str(path), round(took, 3), size))
+            if self.log:
+                self.log(f"peaks cache: {path.name} {took:.2f}s {size} bytes")
+        self.stats["passes"] += 1
+        return attempted
+
+    def _run(self):
+        self.priority = _set_low_priority()
+        while not self.stop_event.is_set():
+            try:
+                while self.run_pass():
+                    pass  # a failed stem falls through to its FLAC on the following pass
+            except Exception as exc:  # the thread must outlive any one bad file
+                if self.log:
+                    self.log(f"peaks cache: pass failed: {exc!r}")
+            self.idle.set()
+            self.wake.wait(self.interval)
+            self.wake.clear()
+            self.idle.clear()

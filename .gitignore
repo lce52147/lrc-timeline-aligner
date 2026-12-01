@@ -48,6 +48,7 @@ dragdrop-sandbox/
 tmp/
 temp/
 outputs/
+review_peaks_cache/
 bench_outputs/
 local-artifacts/
 validation/

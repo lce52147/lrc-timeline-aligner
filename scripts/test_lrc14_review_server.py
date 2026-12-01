@@ -623,6 +623,43 @@ class ReviewServerTests(unittest.TestCase):
         self.assertEqual(peaks("from=0&to=200&bins=0")[0], 400)
         self.assertEqual(peaks("from=-1&to=200&bins=20")[0], 400)
 
+    def test_peaks_are_served_from_the_precomputed_cache_and_fall_back_without_it(self) -> None:
+        import review_peaks
+        import soundfile
+        peaks = lambda query="from=0&to=200&bins=20": self._request("GET", f"/api/song/0/peaks?{query}&t=test-token")
+        self.stem.unlink(missing_ok=True)
+        self._write_tone_wav(self.audio, 44100, channels=2)
+        with review_server._PEAK_CACHE_LOCK:
+            review_server._PEAK_CACHE.clear()
+        with review_peaks._MEMORY_LOCK:
+            review_peaks._MEMORY.clear()
+        cache = self.root / "peaks-cache"
+        self.server.peaks = review_peaks.PeakPrecomputer(self.server.store, cache)
+        # nothing cached yet: the windowed decode answers
+        self.assertEqual(json.loads(peaks()[2])["source"], "flac")
+        self.assertEqual(self.server.peaks.run_pass(), 1)
+        # cached: the answer comes from the file, the decoder is never opened
+        with mock.patch.object(soundfile, "SoundFile", side_effect=AssertionError("decoded")):
+            status, _, body = peaks()
+            self.assertEqual(status, 200, body)
+            payload = json.loads(body)
+            self.assertEqual((payload["source"], len(payload["peaks"])), ("cache:flac", 20))
+            self.assertGreater(payload["peaks"][10][1], .7)
+            self.assertEqual(payload["peaks"][5], [0.0, 0.0])
+            self.assertEqual(peaks("from=1000&to=1200&bins=4")[0], 200)  # past the end: silence, still no decode
+            self.assertEqual(peaks("from=0&to=801&bins=20")[0], 400)  # limits are the same
+        # the audio changes: the stale entry is ignored and the windowed decode answers until the next pass
+        stat = self.audio.stat()
+        self._write_tone_wav(self.audio, 44100, channels=2, tone=(2.0, 2.2))
+        os.utime(self.audio, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000))
+        changed = json.loads(peaks()[2])
+        self.assertEqual(changed["source"], "flac")
+        self.assertEqual(changed["peaks"][10], [0.0, 0.0])
+        self.assertEqual(self.server.peaks.run_pass(), 1)
+        self.assertEqual(json.loads(peaks()[2])["source"], "cache:flac")
+        self.assertEqual(len(list(cache.glob("*.pk"))), 1)
+        self.server.peaks = None
+
     def test_one_line_report_with_missing_assignment_timestamp_stays_operable(self) -> None:
         output = self.root / "one-line.lrc"
         output.write_bytes(b"[00:01.00]one\n")
