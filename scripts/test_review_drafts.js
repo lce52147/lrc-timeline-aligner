@@ -450,13 +450,13 @@ test('AS4 F1: a drafted entry whose cs already equals the row is never re-applie
 test('AS4 F2: no staging on the exporting song; edits made before refreshSong are drafted and the notice says so (claude-2 F2)', async () => {
   const st = makeStorage(), songs = [mk('S', SONG), mk('T', '/r/T.json')];
   const p = await boot(st, songs);
-  p.t.state.exporting = true; p.t.state.exportIndex = 0;
+  p.t.state.exporting = true; p.t.state.exportId = SONG;
   p.edit(0, 1, 150, 50);
   assert.equal(p.t.state.edits.size, 0);
   assert.match(p.t.state.notice, /匯出中，請等匯出完成再修改/);
   p.edit(1, 1, 150, 50);   // another song stays editable
   assert.equal(p.t.state.edits.size, 1);
-  p.t.state.exporting = false; p.t.state.exportIndex = null;
+  p.t.state.exporting = false; p.t.state.exportId = null;
   p.edit(0, 1, 150, 50);   // an edit that got in anyway (made just before the export began)
   assert.equal(p.pendingFlush(), true);
   songs[0].readOnly = true;   // the export archived the LRC
@@ -516,11 +516,11 @@ test('AS4 F9: the export\'s own generation bump does not queue a full reload', a
 test('AS5 M3: an outside change during an export is refreshed after it (gemini F2 = claude-2 F5)', async () => {
   const gen = {value: 0}, st = makeStorage(), songs = [mk('S', SONG), mk('T', '/r/T.json')];
   const p = await boot(st, songs, {gen});
-  p.t.state.exporting = true; p.t.state.exportIndex = 0;
+  p.t.state.exporting = true; p.t.state.exportId = SONG;
   songs[1].rows[0].current_cs = 999; songs[1].sha = 't-new'; gen.value = 1;   // T changed on disk meanwhile
   await p.t.watchFiles();
   assert.equal(p.t.seen, 0, 'seenGeneration did not advance past the deferred bump');
-  p.t.state.exporting = false; p.t.state.exportIndex = null;
+  p.t.state.exporting = false; p.t.state.exportId = null;
   p.t.settleExportGeneration(2);   // the export's own bump came after the outside one
   assert.equal(p.t.pending, true);
   await p.t.watchFiles(); await settle();
@@ -719,10 +719,10 @@ test('AS6 F4: saving a line does not remove a stale draft of a different line (r
 test('AS6 F7: an outside bump followed by the export\'s own bump is not swallowed (repro5 / swallow proof)', async () => {
   const gen = {value: 0}, st = makeStorage(), songs = [mk('S', SONG), mk('T', '/r/T.json')];
   const p = await boot(st, songs, {gen});
-  p.t.state.exporting = true; p.t.state.exportIndex = 0;
+  p.t.state.exporting = true; p.t.state.exportId = SONG;
   gen.value = 1; await p.t.watchFiles();   // outside change
   gen.value = 2; await p.t.watchFiles();   // then our own bump
-  p.t.state.exporting = false; p.t.state.exportIndex = null;
+  p.t.state.exporting = false; p.t.state.exportId = null;
   p.t.settleExportGeneration(2);
   assert.equal(p.t.pending, true);
 });

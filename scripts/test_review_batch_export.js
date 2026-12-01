@@ -10,7 +10,7 @@ const page = fs.readFileSync(path.join(__dirname, 'review_page', 'index.html'), 
 let source = page.split('<script>', 2)[1].split('</script>')[0];
 const hook = '  load().then(() => { refreshJobs(); watchFiles(); });\n})();';
 assert.ok(source.includes(hook), 'page bootstrap hook moved');
-source = source.replace(hook, '  globalThis.__t = {state, openBatch, runBatch, load, render, openExport, doExport, save};\n  load().then(() => { refreshJobs(); watchFiles(); });\n})();');
+source = source.replace(hook, '  globalThis.__t = {state, openBatch, runBatch, load, render, openExport, doExport, save, stage, toggleDelete, refreshJobs};\n  load().then(() => { refreshJobs(); watchFiles(); });\n})();');
 
 function element(id = '') {
   return {id, children: [], dataset: {}, className: '', textContent: '', disabled: false, hidden: false, listeners: {}, value: '',
@@ -25,7 +25,7 @@ const response = (ok, status, data) => ({ok, status, statusText: 'x', json: asyn
 async function boot(specs, opts = {}) {
   const elements = new Map(), docListeners = {}, intervals = new Map(), timers = [], storage = new Map();
   let intervalId = 0;
-  const server = {songs: specs.map((spec, index) => Object.assign({index, report: 'R' + index, exported: false}, spec)), calls: [], urls: [], inflight: 0, maxInflight: 0, gates: new Map(), checkGates: new Map(), loads: 0, serverReadOnly: !!opts.serverReadOnly, versionFail: false,
+  const server = {songs: specs.map((spec, index) => Object.assign({index, report: 'R' + index, exported: false}, spec)), calls: [], urls: [], inflight: 0, maxInflight: 0, gates: new Map(), checkGates: new Map(), loads: 0, jobs: [], serverReadOnly: !!opts.serverReadOnly, versionFail: false,
     // a rescan on the server: new songs sort in front, every live song gets a new index
     reindex() { this.songs.filter(song => !song.exported).forEach((song, i) => { song.index = i; }); },
     insertFront(count) { for (let k = count; k >= 1; k--) this.songs.unshift({index: 0, report: 'N' + k + '_' + this.songs.length, exported: false, name: 'new' + k, targets: ['new' + k + '.flac'], rows: [1]}); this.reindex(); }};
@@ -35,7 +35,7 @@ async function boot(specs, opts = {}) {
   const byIndex = n => live().find(song => song.index === n);
   const rowOf = entry => ({entry, current_cs: 100, auto_cs: 100, review: 'REVIEW', lyrics: ['l'], candidates: [{cs: 200, sources: ['ctc'], diagnostic_only: false}], severity_score: 1});
   const context = {console, document: doc, localStorage: {getItem: key => storage.has(key) ? storage.get(key) : null, setItem: (key, value) => { storage.set(key, String(value)); }, removeItem: key => { storage.delete(key); }}, location: {search: '?t=test', hash: '', origin: 'http://test', hostname: opts.hostname || '127.0.0.1', reload() {}}, addEventListener() {},
-    URLSearchParams, encodeURIComponent, Map, Set, Number, String, Math, JSON, Object, Error, RegExp, Date, Promise, Array,
+    URLSearchParams, queueMicrotask, encodeURIComponent, Map, Set, Number, String, Math, JSON, Object, Error, RegExp, Date, Promise, Array,
     setTimeout(fn) { timers.push(fn); return 0; }, clearTimeout() {}, setInterval(fn) { const id = ++intervalId; intervals.set(id, fn); return id; }, clearInterval(id) { intervals.delete(id); },
     fetch: async (url, options = {}) => {
       server.urls.push(url);
@@ -48,6 +48,7 @@ async function boot(specs, opts = {}) {
         if (stale) return response(false, 409, {error: '歌曲清單已變動，這個頁面的資料已過期；請重新載入頁面', song_changed: true});
         if (body.check) {
           if (server.checkGates.has(song.name)) await server.checkGates.get(song.name);
+          if (song.onCheck) { const hook = song.onCheck; song.onCheck = null; hook(server); }   // once, after this probe's own answer is decided
           return song.check ? response(false, song.check.status, song.check.body) : response(true, 200, {targets: song.targets.map(name => ({name, tag: 'LYRICS', has_lyrics: false, lines: 0})), lrc_lines: 3});
         }
         server.inflight++; server.maxInflight = Math.max(server.maxInflight, server.inflight);
@@ -66,7 +67,7 @@ async function boot(specs, opts = {}) {
         if (!song) return response(false, 404, {error: 'gone'});
         return response(true, 200, {base_sha256: 'x', server_read_only: server.serverReadOnly, has_flac: true, has_stem: false, rows: (song.rows || []).map(rowOf).concat(song.okRows ? [Object.assign(rowOf(9), {review: 'OK'})] : [])});
       }
-      if (url === '/api/jobs') return response(true, 200, {import_enabled: false, jobs: []});
+      if (url === '/api/jobs') return response(true, 200, {import_enabled: false, jobs: server.jobs});
       if (url === '/api/status') return response(true, 200, {export: {active: true, step: 'verify'}});
       if (url.split('?')[0] === '/api/version') { if (server.versionFail) throw new TypeError('down'); return response(true, 200, {generation: 0}); }
       throw Error('unexpected fetch ' + url);
@@ -334,6 +335,89 @@ const base = () => [
     assert.equal(q.el('batch-go').disabled, false, 'the plan was re-run when the single export ended');
     assert.match(q.el('batch-body').innerHTML, /會匯出 1 首/);
     assert.doesNotMatch(q.el('batch-body').innerHTML, /a <span/);
+  }
+  // a rescan while the box is checking: one load for it (not one per 409), every eligible song is still offered
+  {
+    const p = await boot([Object.assign(done('A'), {onCheck: server => server.insertFront(2)}), done('B'), done('C'), done('D')]);
+    const loadsBefore = p.server.loads;
+    await p.t.openBatch(); await settle();
+    assert.ok(p.server.loads - loadsBefore <= 1, 'checking starts at most one load, got ' + (p.server.loads - loadsBefore));
+    assert.equal(p.server.loads - loadsBefore, 1, 'and it does run once, so the retry sees the new list');
+    const html = p.el('batch-body').innerHTML;
+    assert.match(html, /會匯出 4 首/, 'A, B, C and D are all offered');
+    assert.match(html, /不會匯出 0 首/);
+    assert.doesNotMatch(html, /歌曲清單已變動/, 'a rescan is never a reason');
+    assert.equal(p.staleCalls().length, 1, 'one stale probe (B), then re-resolved');
+    assert.equal(p.t.state.checking, false, 'the checking flag is released');
+    await p.click('batch-go');
+    assert.deepEqual(p.exportCalls().map(call => call.name), ['A', 'B', 'C', 'D']);
+    // outside checking a 409 still queues its own load (the non-batch path)
+    const q = await boot([done('A'), done('B')]);
+    const before = q.server.loads;
+    q.server.insertFront(1);
+    q.t.state.activeSong = 1; await q.t.openExport(); await q.t.doExport(); await settle();
+    assert.ok(q.server.loads > before, 'a single export hitting 409 reloads the list');
+  }
+
+  // the in-flight export guard follows the song, not its index: a renumber during the export moves nothing
+  {
+    const guard = async single => {
+      const p = await boot([Object.assign(done('A'), {rows: [1]}), Object.assign(done('B'), {rows: [1]})]);
+      let release; p.server.gates.set('A', new Promise(resolve => { release = resolve; }));
+      p.t.state.activeSong = 0;
+      let running;
+      if (single) { await p.t.openExport(); running = p.t.doExport(); }
+      else { p.t.state.rows = p.t.state.rows; await p.t.openBatch(); await settle(); running = null; }
+      return {p, release, running};
+    };
+    const {p, release, running} = await guard(true);
+    await settle();
+    assert.equal(p.t.state.exporting, true);
+    p.server.insertFront(2); await p.t.load();   // A is now index 2, B index 3
+    const itemOf = name => p.t.state.rows.find(row => row.song.song === name);
+    p.t.stage(itemOf('A'), 150, 'manual', 50);
+    assert.equal(p.t.state.edits.size, 0, 'an edit on the exporting song is refused after the renumber');
+    assert.match(p.t.state.notice, /匯出中，請等匯出完成再修改/);
+    p.t.stage(itemOf('B'), 150, 'manual', 50);
+    assert.equal(p.t.state.edits.size, 1, 'the other song stays editable');
+    p.t.toggleDelete(itemOf('A'));
+    assert.equal(p.t.state.edits.size, 1, 'delete on the exporting song is refused too');
+    p.t.toggleDelete(itemOf('B'));
+    assert.equal(p.t.state.edits.size, 1, 'delete on the other song is staged (replaces its time edit)');
+    release(); await running; await settle();
+    assert.equal(p.t.state.exportId, null);
+    // a batch: same guard while a song is being written
+    const q = await boot([done('A'), Object.assign(done('B'), {rows: [1]})]);
+    await q.t.openBatch(); await settle();
+    let releaseA; q.server.gates.set('A', new Promise(resolve => { releaseA = resolve; }));
+    const batchRun = q.t.runBatch(); await settle();
+    assert.equal(q.t.state.exportId, 'R0', 'the batch names the exporting song by report path');
+    q.server.insertFront(2); await q.t.load();
+    const bItem = q.t.state.rows.find(row => row.song.song === 'B');
+    q.t.stage(bItem, 150, 'manual', 50);
+    assert.equal(q.t.state.edits.size, 1, 'an unrelated song is editable during the batch');
+    releaseA(); await batchRun; await settle();
+    assert.equal(q.t.state.exportId, null);
+  }
+
+  // a finished alignment job during an export does not reload the list mid-export; it is refreshed right after
+  {
+    const p = await boot([done('a'), done('b')]);
+    let release; p.server.gates.set('a', new Promise(resolve => { release = resolve; }));
+    p.t.state.activeSong = 0;
+    await p.t.openExport(); const single = p.t.doExport(); await settle();
+    const loadsBefore = p.server.loads;
+    p.server.jobs = [{id: 'j1', items: [{audio: 'x.flac', status: 'done'}]}];
+    await p.t.refreshJobs(); await settle();
+    assert.equal(p.server.loads, loadsBefore, 'refreshJobs does not load while exporting');
+    release(); await single; await settle();
+    const afterExport = p.server.loads;   // the export's own song refresh may read the list; the job's refresh is the next one
+    await p.tick();
+    assert.equal(p.server.loads, afterExport + 1, 'the deferred refresh runs after the export');
+    // and with nothing in flight it loads at once
+    p.server.jobs = [{id: 'j1', items: [{audio: 'x.flac', status: 'done'}, {audio: 'y.flac', status: 'done'}]}];
+    await p.t.refreshJobs(); await settle();
+    assert.equal(p.server.loads, afterExport + 2, 'an idle page loads straight away');
   }
   console.log('review batch export tests: PASS');
 })().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
