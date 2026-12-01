@@ -433,6 +433,27 @@ class PeaksCacheTests(unittest.TestCase):
             with self.assertRaises(OSError):  # the very first open failing with SFE_SYSTEM is the OS too
                 review_peaks.compute_peaks(self.flac)
 
+    def test_a_format_that_cannot_seek_is_read_sequentially_and_still_cached(self) -> None:
+        import numpy
+        import soundfile
+        gsm = self.root / "gsm.wav"
+        times = numpy.arange(int(8000 * 70)) / 8000
+        tone = numpy.where((times >= 40.0) & (times < 41.0), 0.6, 0.0).astype("float32")  # past the first 30 s chunk
+        soundfile.write(str(gsm), tone, 8000, subtype="GSM610", format="WAV")
+        with soundfile.SoundFile(str(gsm)) as handle:
+            with self.assertRaises(soundfile.LibsndfileError) as caught:
+                handle.seek(8000)
+            self.assertNotEqual(caught.exception.code, 2)  # a format property, not an OS error
+        rate, frames, peaks = review_peaks.compute_peaks(gsm)
+        self.assertEqual(rate, 8000)
+        loud = peaks[1::2]
+        self.assertGreater(int(loud[40 * review_peaks.BINS_PER_SECOND + 5]), 40)
+        self.assertLess(int(loud[10 * review_peaks.BINS_PER_SECOND]), 10)
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(gsm)}), self.cache)
+        pre.run_pass()
+        self.assertEqual((len(pre.failed), len(pre.retry_at), pre.stats["built"]), (0, 0, 1))
+        self.assertEqual(len(entries(self.cache)), 1)
+
     def test_an_os_level_open_refusal_is_transient_too(self) -> None:
         import builtins
         real_open = builtins.open

@@ -418,7 +418,7 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
     box.value = '-1'; box.dispatch('keydown', {key:'Escape'}); assert.equal(test.volume.db, -7.5, 'Escape abandons the edit'); assert.equal(box.value, '-7.5');
     test.toggleMute(); assert.equal(box.value, '-7.5', 'muting keeps the number'); assert.equal(volText(), '靜音'); box.value = '-9'; box.dispatch('change'); assert.equal(test.volume.muted, false, 'a typed level unmutes, like the slider');
     const html = fs.readFileSync('scripts/review_page/index.html', 'utf8');
-    assert.match(html, /@media \(max-width:760px\)\{\.layout[^\n]*\.vol\{flex-wrap:wrap\}\.vol button,\.vol \.vol-num\{min-height:44px\}/, 'phone layout: the box and mute button are at least 44px tall');
+    assert.match(html, /@media \(max-width:760px\)\{\.layout[^\n]*\.vol\{flex-wrap:wrap\}\.vol button,\.vol \.vol-num\{min-height:44px\}\.vol button\{min-width:44px\}/, 'phone layout: the box and mute button are at least 44px tall and the mute button 44px wide');
     assert.match(html, /\.vol \.vol-num\{width:76px;font-size:16px\}/, '16px keeps iOS from zooming; the box is narrow enough for 390px');
     assert.match(html, /<input id="vol-num"[^>]*inputmode="decimal"/);
   }

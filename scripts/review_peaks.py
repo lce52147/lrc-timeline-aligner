@@ -105,7 +105,20 @@ def read_window(handle, start, count):
     try:
         handle.seek(start - pre)
     except (RuntimeError, ValueError, OSError) as exc:
-        raise OSError("audio cannot be repositioned for peaks") from exc  # it opened and read fine in this pass
+        if isinstance(exc, OSError) or is_system_error(exc):
+            raise OSError("audio cannot be repositioned for peaks") from exc  # it opened and read fine in this pass
+        # a format that cannot seek at all (WAV GSM610): a property of the file, so read it from the start and skip to the window
+        try:
+            handle.seek(0)
+        except (RuntimeError, ValueError, OSError):
+            pass  # a handle that was just opened is already at frame 0
+        left = int(start)
+        while left > 0:
+            skipped = handle.read(min(left, int(handle.samplerate) * 5), dtype="float32", always_2d=True)
+            if skipped.shape[0] == 0:
+                break
+            left -= int(skipped.shape[0])
+        return handle.read(count, dtype="float32", always_2d=True)
     block = handle.read(pre + count, dtype="float32", always_2d=True)
     return block[pre:] if pre else block
 
