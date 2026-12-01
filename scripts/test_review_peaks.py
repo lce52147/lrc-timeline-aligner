@@ -358,14 +358,14 @@ class PeaksCacheTests(unittest.TestCase):
         self.assertEqual((rate, frames), (direct[0], direct[1]))
         self.assertTrue(numpy.array_equal(peaks, direct[2]))
 
-    def _failing_reopen(self, error):
+    def _failing_reopen(self, error, at=3):
         import soundfile
         real = soundfile.SoundFile
         opens = []
 
         def flaky(*args, **kwargs):
             opens.append(1)
-            if len(opens) == 3:  # open 1 reads the header, 2 is chunk 0, 3 is the reopen for chunk 1
+            if len(opens) == at:  # open 1 reads the header, 2 is chunk 0, 3 is the reopen for chunk 1
                 raise error
             return real(*args, **kwargs)
 
@@ -396,6 +396,42 @@ class PeaksCacheTests(unittest.TestCase):
         self.assertIsNotNone(entry)
         self.assertEqual(int(entry[0]["bins"]), direct[2].shape[0] // 2)
         self.assertTrue(numpy.array_equal(entry[1].reshape(-1), direct[2]))
+
+    def test_a_failing_chunk_zero_reopen_is_transient_too(self) -> None:
+        # open 1 (the header) worked, so open 2 (chunk 0, position 0) failing is a reopen failure, not a decode error
+        write_tone(self.flac, rate=8000, seconds=4.5)
+        pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(self.flac)}), self.cache)
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1), self._failing_reopen(RuntimeError("sharing violation"), at=2):
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(pre.failed, set())
+        self.assertEqual((pre.stats["failed"], pre.stats["transient"]), (0, 1))
+        self.assertEqual(len(pre.retry_at), 1)
+        pre.retry_at.clear()
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1):
+            self.assertEqual(pre.run_pass(), 1)
+        self.assertEqual(pre.stats["built"], 1)
+        # a failure of the very first open (the header) is still a decode error
+        broken = self.root / "broken.flac"
+        broken.write_bytes(b"not audio at all" * 40)
+        with self.assertRaises(ValueError):
+            review_peaks.compute_peaks(broken)
+
+    def test_libsndfile_system_error_is_transient_and_other_codes_stay_permanent(self) -> None:
+        import soundfile
+        write_tone(self.flac, rate=8000, seconds=4.5)
+        for code, transient in ((2, True), (158, False)):
+            with self.subTest(code=code):
+                pre = review_peaks.PeakPrecomputer(fake_store({"ctc_audio_path": "", "audio_path": str(self.flac)}), self.cache)
+                error = soundfile.LibsndfileError(code, "Error reading audio file")
+                self.assertEqual(error.code, code)
+                with mock.patch.object(review_peaks, "read_window", side_effect=error):
+                    self.assertEqual(pre.run_pass(), 1)
+                self.assertEqual((len(pre.failed), pre.stats["failed"], pre.stats["transient"]), (0, 0, 1) if transient else (1, 1, 0))
+                self.assertEqual(len(pre.retry_at), 1 if transient else 0)
+                self.assertEqual(entries(self.cache), [])
+        with mock.patch.object(soundfile, "SoundFile", side_effect=soundfile.LibsndfileError(2, "System error")):
+            with self.assertRaises(OSError):  # the very first open failing with SFE_SYSTEM is the OS too
+                review_peaks.compute_peaks(self.flac)
 
     def test_an_os_level_open_refusal_is_transient_too(self) -> None:
         import builtins
@@ -454,6 +490,71 @@ class PeaksCacheTests(unittest.TestCase):
         self.assertFalse(stale.exists())
         for kept in (fresh, other_tmp, entry, outside_tmp):
             self.assertTrue(kept.exists(), kept.name)
+
+    def _lossy_file(self, name, **kwargs):
+        import numpy
+        import soundfile
+        rate = kwargs.get("rate", 44100)
+        times = numpy.arange(rate * 65) / rate
+        data = (0.5 * numpy.sin(2 * numpy.pi * 440 * times)).astype("float32")
+        path = self.root / name
+        soundfile.write(str(path), data, rate, format=kwargs["format"], subtype=kwargs.get("subtype"))
+        return path
+
+    def _one_pass_bins(self, path, from_cs, to_cs, bins):
+        import soundfile
+        data, rate = soundfile.read(str(path), dtype="float32", always_2d=True)  # one sequential decode, no seek anywhere
+        samples = data.mean(axis=1)
+        start, end = from_cs * rate // 100, to_cs * rate // 100
+        total = end - start
+        out = []
+        for index in range(bins):
+            part = samples[start + (total * index) // bins:start + (total * (index + 1)) // bins]
+            out.append([round(float(part.min()), 3), round(float(part.max()), 3)])
+        return out
+
+    def _assert_lossy_exact(self, path):
+        import numpy
+        import review_server
+        # cache: 65 s in 30 s chunks (every border is a reopen + seek) against one sequential decode in a single chunk
+        with mock.patch.object(review_peaks, "_CHUNK_SECONDS", 1000):
+            _, _, whole = review_peaks.compute_peaks(path)
+        rate, frames, chunked = review_peaks.compute_peaks(path)
+        self.assertEqual(whole.shape, chunked.shape)
+        self.assertLessEqual(int(numpy.abs(whole.astype("int16") - chunked.astype("int16")).max()), 1, "chunked cache equals the one-pass decode")
+        for border in (3000, 6000):  # the 30 s and 60 s chunk borders: no priming silence
+            self.assertTrue((chunked[(border - 2) * 2 + 1:(border + 2) * 2:2] > 55).all(), border)
+        # window requests: bin 0 of the window and a window across a border
+        for from_cs, to_cs, bins in ((2000, 2200, 20), (2900, 3100, 40), (5500, 6500, 50), (0, 200, 20)):
+            with review_server._PEAK_CACHE_LOCK:
+                review_server._PEAK_CACHE.clear()
+            direct = review_server._read_decoded_peaks(path, from_cs, to_cs, bins, "x")["peaks"]
+            for have, want in zip(direct, self._one_pass_bins(path, from_cs, to_cs, bins)):
+                self.assertAlmostEqual(have[0], want[0], delta=.01, msg=str((path.name, from_cs)))
+                self.assertAlmostEqual(have[1], want[1], delta=.01, msg=str((path.name, from_cs)))
+        return rate
+
+    def test_mp3_chunk_borders_and_window_requests_equal_a_one_pass_decode(self) -> None:
+        mp3 = self._lossy_file("tone.mp3", format="MP3")
+        self.assertEqual(self._assert_lossy_exact(mp3), 44100)
+
+    def test_without_the_preroll_an_mp3_seek_does_show_priming_silence(self) -> None:
+        # guards the premise: if libsndfile ever stops zero-filling after an MPEG seek this test says the pre-roll can go
+        import soundfile
+        mp3 = self._lossy_file("tone2.mp3", format="MP3")
+        with soundfile.SoundFile(str(mp3)) as handle:
+            handle.seek(30 * 44100)
+            raw = handle.read(44100, dtype="float32")
+        self.assertLess(float(abs(raw[:1000]).max()), 1e-4)
+        with soundfile.SoundFile(str(mp3)) as handle:
+            self.assertGreater(review_peaks.seek_preroll(handle, 30 * 44100), 4000)
+            self.assertGreater(float(abs(review_peaks.read_window(handle, 30 * 44100, 1000)).max()), .3)
+        with soundfile.SoundFile(str(self.flac)) as handle:
+            self.assertEqual(review_peaks.seek_preroll(handle, 44100), 0)  # sample-exact formats are not given one
+
+    def test_opus_stays_exact_with_the_same_paths(self) -> None:
+        opus = self._lossy_file("tone.opus", format="OGG", subtype="OPUS", rate=48000)
+        self.assertEqual(self._assert_lossy_exact(opus), 48000)
 
     def test_cache_dir_defaults_next_to_the_install_and_is_ignored_by_git(self) -> None:
         import runtime_paths

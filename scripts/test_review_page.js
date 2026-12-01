@@ -356,14 +356,15 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
   const volText = () => documentMock.getElementById('vol-text').textContent;
   assert.equal(test.volume.db, 0, 'volume starts at 0 dB');
   assert.equal(test.volumeGain(), 1, '0 dB is full gain');
-  assert.equal(volText(), '0.0 dB', 'readout shows 0.0 dB');
+  const volNum = () => documentMock.getElementById('vol-num').value;
+  assert.equal(volNum(), '0.0', 'the number box shows 0.0'); assert.equal(volText(), 'dB', 'the unit label follows it');
   assert.equal(documentMock.getElementById('vol').value, '1000', 'slider starts at the top');
   assert.equal(test.sliderToDb(0), -100, 'slider bottom is -100 dB');
   assert.equal(test.sliderToDb(500), -25, 'the curve gives the quiet end less travel');
   for (const pos of [0, 137, 500, 862, 1000]) assert.equal(test.dbToSlider(test.sliderToDb(pos)), pos, 'slider position round-trips through dB: ' + pos);
   test.setVolumeDb(-20);
   assert.ok(Math.abs(test.volumeGain() - 0.1) < 1e-9, '-20 dB is gain 0.1');
-  assert.equal(volText(), '−20.0 dB', 'readout shows the negative dB value');
+  assert.equal(volNum(), '-20.0', 'the number box shows the signed dB value');
   assert.ok(AudioMock.instances.length > 0 && AudioMock.instances.every(audio => Math.abs(audio.volume - 0.1) < 1e-9), 'every cached Audio element takes the new gain');
   const before = AudioMock.instances.length;
   test.playAround(item, 100, 'flac'); await flush();
@@ -399,6 +400,28 @@ vm.runInNewContext(script, context, {filename:'review_page/index.html'});
   assert.equal(documentMock.getElementById('vol-mute').textContent, '🔊', 'the button shows sound again');
   test.toggleMute(); test.setVolumeDb(-10);
   assert.equal(test.volume.muted, false, 'setting a level unmutes');
+  // the number box next to the slider: two-way, clamped, committed on change / Enter (never per keystroke), invalid reverts
+  {
+    const box = ids.get('vol-num'), slider = ids.get('vol');
+    test.setVolumeDb(-10); assert.equal(box.value, '-10.0', 'the slider/wheel/mute path updates the box');
+    slider.value = '500'; slider.dispatch('input'); assert.equal(box.value, '-25.0', 'dragging the slider updates the box');
+    box.value = '-3'; box.dispatch('input');
+    assert.equal(test.volume.db, -25, 'typing alone changes nothing (no per-keystroke commit)');
+    box.dispatch('change'); assert.equal(test.volume.db, -3, 'blur / change commits'); assert.equal(box.value, '-3.0'); assert.equal(slider.value, String(test.dbToSlider(-3)), 'the slider follows the box');
+    assert.ok(Math.abs(test.volumeGain() - Math.pow(10, -3 / 20)) < 1e-9); assert.deepEqual(JSON.parse(storage.get('lrc-review-volume')), {db:-3, muted:false});
+    box.value = '−12,34 dB'; box.dispatch('keydown', {key:'Enter'}); assert.equal(test.volume.db, -12.3, 'Enter commits; unicode minus, comma decimal and a dB suffix are read; one decimal kept'); assert.equal(box.value, '-12.3');
+    box.value = '8'; box.dispatch('change'); assert.equal(test.volume.db, -8, 'an unsigned number is an attenuation (the decimal keypad has no minus)');
+    box.value = '+5'; box.dispatch('change'); assert.equal(test.volume.db, 0, 'a gain clamps at 0 dB'); assert.equal(box.value, '0.0');
+    box.value = '-250'; box.dispatch('change'); assert.equal(test.volume.db, -100, 'clamped at -100 dB'); assert.equal(box.value, '-100.0'); assert.equal(volText(), '−∞ dB');
+    test.setVolumeDb(-7.5);
+    for (const bad of ['', 'abc', '-', '--5', '1e3', '12 34', '-4x', '∞']) { box.value = bad; box.dispatch('change'); assert.equal(test.volume.db, -7.5, 'invalid input keeps the level: ' + JSON.stringify(bad)); assert.equal(box.value, '-7.5', 'and puts the number back: ' + JSON.stringify(bad)); }
+    box.value = '-1'; box.dispatch('keydown', {key:'Escape'}); assert.equal(test.volume.db, -7.5, 'Escape abandons the edit'); assert.equal(box.value, '-7.5');
+    test.toggleMute(); assert.equal(box.value, '-7.5', 'muting keeps the number'); assert.equal(volText(), '靜音'); box.value = '-9'; box.dispatch('change'); assert.equal(test.volume.muted, false, 'a typed level unmutes, like the slider');
+    const html = fs.readFileSync('scripts/review_page/index.html', 'utf8');
+    assert.match(html, /@media \(max-width:760px\)\{\.layout[^\n]*\.vol\{flex-wrap:wrap\}\.vol button,\.vol \.vol-num\{min-height:44px\}/, 'phone layout: the box and mute button are at least 44px tall');
+    assert.match(html, /\.vol \.vol-num\{width:76px;font-size:16px\}/, '16px keeps iOS from zooming; the box is narrow enough for 390px');
+    assert.match(html, /<input id="vol-num"[^>]*inputmode="decimal"/);
+  }
   console.log('review page volume tests: PASS');
 
   // ---- song rail: pending songs first, confirmed songs folded ----

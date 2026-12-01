@@ -77,6 +77,39 @@ def _set_low_priority():
         return None
 
 
+# libsndfile formats whose seek lands on the exact sample; every other one (MPEG above all) is entered with a pre-roll
+_EXACT_SEEK_FORMATS = frozenset({"WAV", "WAVEX", "W64", "RF64", "AIFF", "FLAC", "CAF", "AU"})
+_SFE_SYSTEM = 2  # libsndfile error code "System error" (a failed ReadFile / open), the OS and not the audio's format
+
+
+def is_system_error(exc):
+    """True for a libsndfile SFE_SYSTEM error: transient, never a verdict on the file."""
+    return getattr(exc, "code", None) == _SFE_SYSTEM
+
+
+def seek_preroll(handle, position):
+    """Frames to decode before ``position`` and throw away: 0 for sample-exact formats, else half a second (an MP3 decoder
+    returns 1.5 to 3 thousand priming zeros from the first read after a seek)."""
+    if position <= 0 or str(getattr(handle, "format", "")).upper() in _EXACT_SEEK_FORMATS:
+        return 0
+    return min(int(position), max(1, int(handle.samplerate) // 2))
+
+
+def read_window(handle, start, count):
+    """float32 array (count, channels) of frames [start, start + count) of an open handle, sample-exact for every format.
+
+    The pre-roll is decoded in the same ``read`` call as the window and sliced off: a separate read of it does not help, the
+    priming zeros of a non-exact seek come out of whichever read follows the seek.
+    """
+    pre = seek_preroll(handle, start)
+    try:
+        handle.seek(start - pre)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise OSError("audio cannot be repositioned for peaks") from exc  # it opened and read fine in this pass
+    block = handle.read(pre + count, dtype="float32", always_2d=True)
+    return block[pre:] if pre else block
+
+
 def compute_peaks(path, busy=None, stop=None):
     """(rate, frames, int8 array of 2 * bins) for one audio file; at most ``_CHUNK_SECONDS`` of it in memory at a time.
 
@@ -91,6 +124,8 @@ def compute_peaks(path, busy=None, stop=None):
     except ImportError as exc:
         raise ValueError("audio decoder (soundfile) is not available") from exc
 
+    reopened = False  # set once this pass has opened the file successfully: any later open failure is transient, whatever the position
+
     def open_at(position):
         try:
             with open(path, "rb"):
@@ -100,17 +135,11 @@ def compute_peaks(path, busy=None, stop=None):
         try:
             handle = soundfile.SoundFile(str(path), "r")
         except (RuntimeError, ValueError) as exc:
-            if position:
-                raise OSError("audio cannot be reopened for peaks") from exc  # it opened fine at the start of this pass
+            if reopened or is_system_error(exc):
+                raise OSError("audio cannot be reopened for peaks" if reopened else "audio cannot be opened for peaks") from exc
             raise ValueError("audio cannot be decoded for peaks") from exc
         except OSError as exc:
             raise OSError(f"audio cannot be opened for peaks: {exc}") from exc
-        try:
-            if position:
-                handle.seek(position)
-        except (RuntimeError, ValueError, OSError) as exc:
-            handle.close()
-            raise OSError("audio cannot be repositioned for peaks") from exc
         return handle
 
     handle = open_at(0)
@@ -119,6 +148,7 @@ def compute_peaks(path, busy=None, stop=None):
         frames = int(handle.frames)
     finally:
         handle.close()
+    reopened = True
     if rate < BINS_PER_SECOND or frames <= 0:
         raise ValueError("audio cannot be decoded for peaks")
     total_bins = -(-frames * BINS_PER_SECOND // rate)
@@ -140,10 +170,12 @@ def compute_peaks(path, busy=None, stop=None):
         try:
             with DECODE_LOCK:
                 try:
-                    block = handle.read(min(per_chunk, frames - done), dtype="float32", always_2d=True)
+                    block = read_window(handle, done, min(per_chunk, frames - done))
                 except OSError as exc:
                     raise OSError("audio cannot be read for peaks") from exc
                 except (RuntimeError, ValueError) as exc:
+                    if is_system_error(exc):  # libsndfile SFE_SYSTEM: the OS failed the read (ReadFile), not the format
+                        raise OSError("audio cannot be read for peaks") from exc
                     raise ValueError("audio cannot be decoded for peaks") from exc
         finally:
             handle.close()
