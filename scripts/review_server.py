@@ -174,7 +174,12 @@ def _read_decoded_peaks(path, from_cs, to_cs, bins, source):
             end = to_cs * rate // 100
             total = end - start
             with review_peaks.DECODE_LOCK:  # one decoder at a time: waits at most one background chunk (cache hits above never wait)
-                block = review_peaks.read_window(handle, min(start, frames), max(0, min(end, frames) - start))
+                # an unseekable format (GSM610) is only answered near the start: deeper in, UnseekableTooFar sends the request to the next
+                # candidate (the FLAC) or a 415, instead of decoding the whole prefix under the lock; the cache pass serves it later
+                block = review_peaks.read_window(handle, min(start, frames), max(0, min(end, frames) - start),
+                                                 skip_cap=review_peaks.UNSEEKABLE_SKIP_SECONDS * rate)
+    except review_peaks.UnseekableTooFar:
+        raise
     except (RuntimeError, OSError, ValueError, EOFError) as exc:
         raise ValueError("audio cannot be decoded for peaks") from exc
     samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]

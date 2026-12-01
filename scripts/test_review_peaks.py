@@ -18,6 +18,11 @@ if str(SCRIPTS) not in sys.path:
 import review_peaks
 
 
+def numpy_equal(left, right):
+    import numpy
+    return bool(numpy.array_equal(left, right))
+
+
 def write_tone(path, rate=44100, channels=2, tone=(1.0, 1.2), seconds=2.5):
     import numpy
     import soundfile
@@ -453,6 +458,114 @@ class PeaksCacheTests(unittest.TestCase):
         pre.run_pass()
         self.assertEqual((len(pre.failed), len(pre.retry_at), pre.stats["built"]), (0, 0, 1))
         self.assertEqual(len(entries(self.cache)), 1)
+
+    def _gsm(self, minutes, name="long_gsm.wav"):
+        import numpy
+        import soundfile
+        gsm = self.root / name
+        rng = numpy.random.default_rng(3)
+        seconds = int(minutes * 60)
+        tone = (rng.random(8000 * seconds) * 0.1).astype("float32")
+        tone[8000 * (seconds - 20):8000 * (seconds - 19)] = 0.6 * numpy.sin(numpy.arange(8000) * 2 * numpy.pi * 300 / 8000)  # one loud second, 20 s before the end
+        soundfile.write(str(gsm), tone, 8000, subtype="GSM610", format="WAV")
+        return gsm
+
+    def test_an_unseekable_file_is_one_sequential_pass_with_bounded_lock_holds(self) -> None:
+        import soundfile
+        gsm = self._gsm(20)
+        opens = []
+        real = soundfile.SoundFile
+
+        def counting(*args, **kwargs):
+            opens.append(1)
+            return real(*args, **kwargs)
+
+        holds = []
+
+        class TimedLock:
+            def __init__(self):
+                self.inner = threading.Lock()
+
+            def __enter__(self):
+                self.inner.acquire()
+                self.t0 = time.monotonic()
+
+            def __exit__(self, *exc):
+                holds.append(time.monotonic() - self.t0)
+                self.inner.release()
+
+        started = time.monotonic()
+        with real(str(gsm)) as handle:
+            handle.read(8000 * 20 * 60, dtype="float32")
+        one_pass = time.monotonic() - started
+        started = time.monotonic()
+        with mock.patch.object(soundfile, "SoundFile", counting), mock.patch.object(review_peaks, "DECODE_LOCK", TimedLock()):
+            rate, frames, peaks = review_peaks.compute_peaks(gsm)
+        took = time.monotonic() - started
+        self.assertEqual(len(opens), 2)  # one probe + one sequential handle; the old per-chunk reopen made 40+
+        self.assertEqual(len(holds), 40)  # 20 min in 30 s blocks, the lock taken per block
+        self.assertLess(max(holds), 0.5)
+        self.assertLess(took, one_pass * 8 + 1.0)  # linear: the quadratic pass of 40 chunks costs about 20 one-pass decodes
+        loud = peaks[1::2]
+        self.assertGreater(int(loud[(20 * 60 - 20) * review_peaks.BINS_PER_SECOND + 50]), 40)
+
+    def test_an_unseekable_pass_polls_busy_between_blocks_and_restarts_without_a_handle_while_busy(self) -> None:
+        import soundfile
+        gsm = self._gsm(3)
+        expected = review_peaks.compute_peaks(gsm)[2]
+        real = soundfile.SoundFile
+        live = []
+
+        class Tracked(real):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                live.append(self)
+
+        polls = {"n": 0}
+        seen_open_while_busy = []
+
+        def busy():
+            polls["n"] += 1
+            if 3 <= polls["n"] <= 5:  # busy from the middle of the file: three consecutive polls (one poll per block)
+                seen_open_while_busy.append(sum(1 for item in live if not item.closed))
+                return True
+            return False
+
+        with mock.patch.object(soundfile, "SoundFile", Tracked):
+            peaks = review_peaks.compute_peaks(gsm, busy=busy)[2]
+        self.assertTrue(seen_open_while_busy)
+        self.assertEqual(seen_open_while_busy[0], 1)  # the poll that fires sees the one handle ...
+        self.assertEqual(seen_open_while_busy[1:], [0] * (len(seen_open_while_busy) - 1))  # ... and it is closed before waiting
+        self.assertTrue(numpy_equal(peaks, expected))  # restarted from frame 0: nothing lost or repeated
+        self.assertGreaterEqual(len(live), 3)  # probe, first sequential handle, restarted one
+
+    def test_read_window_refuses_an_unseekable_handle_that_was_already_read(self) -> None:
+        import soundfile
+        gsm = self._gsm(1, "short_gsm.wav")
+        with soundfile.SoundFile(str(gsm)) as handle:
+            first = review_peaks.read_window(handle, 0, 8000)
+            self.assertEqual(first.shape[0], 8000)
+            with self.assertRaises(ValueError):
+                review_peaks.read_window(handle, 16000, 8000)  # would otherwise return frames 8000.. as if they were 16000..
+        with soundfile.SoundFile(str(gsm)) as handle:
+            with self.assertRaises(review_peaks.UnseekableTooFar):
+                review_peaks.read_window(handle, 40 * 8000, 8000, skip_cap=30 * 8000)
+            self.assertEqual(review_peaks.read_window(handle, 8000, 8000, skip_cap=30 * 8000).shape[0], 8000)  # still unread
+
+    def test_a_request_far_into_an_unseekable_stem_falls_through_to_the_flac_or_415_quickly(self) -> None:
+        import review_server
+        gsm = self._gsm(20)
+        write_tone(self.flac, rate=8000, seconds=4.0)
+        far = 19 * 60 * 100
+        started = time.monotonic()
+        with mock.patch.object(review_server.review_peaks, "read_window", wraps=review_peaks.read_window) as spy:
+            payload = review_server._read_song_peaks(str(gsm), str(self.flac), far, far + 200, 20)
+            self.assertEqual(payload["source"], "flac")
+            with self.assertRaises(ValueError):
+                review_server._read_song_peaks(str(gsm), "", far, far + 200, 20)  # nothing to fall through to: a 415, not a decode
+        self.assertLess(time.monotonic() - started, 1.0)
+        near = review_server._read_song_peaks(str(gsm), "", 1000, 1200, 20)  # 10 s in is within the cap and still answered
+        self.assertEqual(near["source"], "stem")
 
     def test_an_os_level_open_refusal_is_transient_too(self) -> None:
         import builtins

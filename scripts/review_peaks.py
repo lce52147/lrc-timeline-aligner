@@ -40,6 +40,9 @@ _TMP_GLOB = "*" + _EXT + ".*.tmp"  # the tmp names _atomic_write makes: <entry>.
 _STALE_TMP_SECONDS = 300
 _WRITE_BACKOFF_SECONDS = 600
 _RETRY_SECONDS = 600  # a transient open / read error (sharing violation, offline drive) retries this long after
+# a window request on a format that cannot seek reads from frame 0, so it is only answered this far in; beyond it the caller
+# falls through to the next candidate (the FLAC) or answers 415. The background pass (one sequential read, cached) serves the rest.
+UNSEEKABLE_SKIP_SECONDS = 30
 
 
 class CacheWriteError(OSError):
@@ -87,6 +90,10 @@ def is_system_error(exc):
     return getattr(exc, "code", None) == _SFE_SYSTEM
 
 
+class UnseekableTooFar(ValueError):
+    """A window of a format that cannot seek lies beyond ``skip_cap`` frames: reaching it would decode the whole prefix."""
+
+
 def seek_preroll(handle, position):
     """Frames to decode before ``position`` and throw away: 0 for sample-exact formats, else half a second (an MP3 decoder
     returns 1.5 to 3 thousand priming zeros from the first read after a seek)."""
@@ -95,39 +102,62 @@ def seek_preroll(handle, position):
     return min(int(position), max(1, int(handle.samplerate) // 2))
 
 
-def read_window(handle, start, count):
+def read_window(handle, start, count, skip_cap=None):
     """float32 array (count, channels) of frames [start, start + count) of an open handle, sample-exact for every format.
 
     The pre-roll is decoded in the same ``read`` call as the window and sliced off: a separate read of it does not help, the
     priming zeros of a non-exact seek come out of whichever read follows the seek.
+
+    A format that cannot seek is read from frame 0 and skipped to the window, which needs a handle nobody has read yet (a read
+    handle cannot be rewound, so the frames would be wrong): a handle already read through here raises ValueError. ``skip_cap``
+    (frames) refuses such a skip that is longer than the cap with UnseekableTooFar before anything is decoded.
     """
     pre = seek_preroll(handle, start)
+    unseekable = False
     try:
         handle.seek(start - pre)
     except (RuntimeError, ValueError, OSError) as exc:
         if isinstance(exc, OSError) or is_system_error(exc):
             raise OSError("audio cannot be repositioned for peaks") from exc  # it opened and read fine in this pass
-        # a format that cannot seek at all (WAV GSM610): a property of the file, so read it from the start and skip to the window
-        try:
-            handle.seek(0)
-        except (RuntimeError, ValueError, OSError):
-            pass  # a handle that was just opened is already at frame 0
+        unseekable = True  # a format that cannot seek at all (WAV GSM610): a property of the file
+    if unseekable:
+        if getattr(handle, "_peaks_read", False):
+            raise ValueError("an unseekable handle that was already read cannot be windowed")
+        if skip_cap is not None and start > skip_cap:
+            raise UnseekableTooFar("audio cannot seek: the window is too far in to decode from the start")
         left = int(start)
         while left > 0:
             skipped = handle.read(min(left, int(handle.samplerate) * 5), dtype="float32", always_2d=True)
+            handle._peaks_read = True
             if skipped.shape[0] == 0:
                 break
             left -= int(skipped.shape[0])
-        return handle.read(count, dtype="float32", always_2d=True)
+        block = handle.read(count, dtype="float32", always_2d=True)
+        handle._peaks_read = True
+        return block
     block = handle.read(pre + count, dtype="float32", always_2d=True)
+    handle._peaks_read = True
     return block[pre:] if pre else block
+
+
+def _can_seek(handle):
+    """False when libsndfile says this format cannot seek (non-system error); OSError for a transient system failure."""
+    try:
+        handle.seek(min(int(handle.frames), int(handle.samplerate)))
+        handle.seek(0)
+    except (RuntimeError, ValueError, OSError) as exc:
+        if isinstance(exc, OSError) or is_system_error(exc):
+            raise OSError("audio cannot be repositioned for peaks") from exc
+        return False
+    return True
 
 
 def compute_peaks(path, busy=None, stop=None):
     """(rate, frames, int8 array of 2 * bins) for one audio file; at most ``_CHUNK_SECONDS`` of it in memory at a time.
 
     ``busy`` is polled before every chunk (the pass waits while it is true), ``stop`` is a threading.Event. No audio handle is
-    held between chunks: each chunk opens the file, seeks, reads and closes, so a rename or delete never meets one. Raises
+    held between chunks: each chunk opens the file, seeks, reads and closes, so a rename or delete never meets one (the exception is a format that cannot seek, WAV GSM610: one sequential pass on one handle, read in
+    30 s blocks with ``DECODE_LOCK`` released between them, closed and restarted from 0 whenever ``busy`` fires). Raises
     ValueError when the file opened but cannot be decoded (a format error: permanent for this mtime and size), OSError when it
     cannot be opened or read (transient: the caller retries later) and InterruptedError when stopped.
     """
@@ -159,6 +189,7 @@ def compute_peaks(path, busy=None, stop=None):
     try:
         rate = int(handle.samplerate)
         frames = int(handle.frames)
+        sequential = rate >= BINS_PER_SECOND and frames > 0 and not _can_seek(handle)
     finally:
         handle.close()
     reopened = True
@@ -169,46 +200,68 @@ def compute_peaks(path, busy=None, stop=None):
     per_chunk = rate * _CHUNK_SECONDS
     done = 0
     bin_done = 0
-    while done < frames:
-        if stop is not None and stop.is_set():
-            raise InterruptedError("stopped")
-        # never hold the audio file while an export / rescan / save runs, nor between chunks: on Windows an open handle blocks rename and delete
-        while busy is not None and busy():
-            if stop is not None:
-                if stop.wait(_BUSY_NAP):
-                    raise InterruptedError("stopped")
-            else:
-                time.sleep(_BUSY_NAP)
-        handle = open_at(done)
+    kept = None  # the one handle of a sequential pass; every other pass holds none between chunks
+
+    def read_block(call):
         try:
-            with DECODE_LOCK:
+            return call()
+        except OSError as exc:
+            raise OSError("audio cannot be read for peaks") from exc
+        except (RuntimeError, ValueError) as exc:
+            if is_system_error(exc):  # libsndfile SFE_SYSTEM: the OS failed the read (ReadFile), not the format
+                raise OSError("audio cannot be read for peaks") from exc
+            raise ValueError("audio cannot be decoded for peaks") from exc
+
+    try:
+        while done < frames:
+            if stop is not None and stop.is_set():
+                raise InterruptedError("stopped")
+            # never hold the audio file while an export / rescan / save runs, nor between chunks: on Windows an open handle blocks rename and delete
+            while busy is not None and busy():
+                if kept is not None:
+                    # a format that cannot seek keeps one handle for the whole pass: close it for the pause and, once idle,
+                    # start over from frame 0 (a pause is the only time the work is repeated)
+                    kept.close()
+                    kept = None
+                    done = 0
+                    bin_done = 0
+                if stop is not None:
+                    if stop.wait(_BUSY_NAP):
+                        raise InterruptedError("stopped")
+                else:
+                    time.sleep(_BUSY_NAP)
+            if sequential:
+                if kept is None:
+                    kept = open_at(0)
+                with DECODE_LOCK:  # one 30 s block at a time: a request waits for one block, never for the file
+                    block = read_block(lambda: kept.read(min(per_chunk, frames - done), dtype="float32", always_2d=True))
+            else:
+                handle = open_at(done)
                 try:
-                    block = read_window(handle, done, min(per_chunk, frames - done))
-                except OSError as exc:
-                    raise OSError("audio cannot be read for peaks") from exc
-                except (RuntimeError, ValueError) as exc:
-                    if is_system_error(exc):  # libsndfile SFE_SYSTEM: the OS failed the read (ReadFile), not the format
-                        raise OSError("audio cannot be read for peaks") from exc
-                    raise ValueError("audio cannot be decoded for peaks") from exc
-        finally:
-            handle.close()
-        count = int(block.shape[0])
-        if count == 0:
-            break
-        samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
-        # chunks are whole seconds, so bin boundaries inside a chunk are the global ones minus the chunk start
-        first_bin = bin_done
-        last_bin = min(total_bins, -(-(done + count) * BINS_PER_SECOND // rate))
-        starts = numpy.array([(index * rate) // BINS_PER_SECOND - done for index in range(first_bin, last_bin)], dtype=numpy.int64)
-        starts = numpy.clip(starts, 0, count - 1)
-        lows = numpy.minimum.reduceat(samples, starts)
-        highs = numpy.maximum.reduceat(samples, starts)
-        span = last_bin - first_bin
-        out[first_bin * 2:last_bin * 2:2] = numpy.rint(numpy.clip(lows[:span], -1.0, 1.0) * 127).astype(numpy.int8)
-        out[first_bin * 2 + 1:last_bin * 2:2] = numpy.rint(numpy.clip(highs[:span], -1.0, 1.0) * 127).astype(numpy.int8)
-        bin_done = last_bin
-        done += count
-        time.sleep(0.002)
+                    with DECODE_LOCK:
+                        block = read_block(lambda: read_window(handle, done, min(per_chunk, frames - done)))
+                finally:
+                    handle.close()
+            count = int(block.shape[0])
+            if count == 0:
+                break
+            samples = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+            # chunks are whole seconds, so bin boundaries inside a chunk are the global ones minus the chunk start
+            first_bin = bin_done
+            last_bin = min(total_bins, -(-(done + count) * BINS_PER_SECOND // rate))
+            starts = numpy.array([(index * rate) // BINS_PER_SECOND - done for index in range(first_bin, last_bin)], dtype=numpy.int64)
+            starts = numpy.clip(starts, 0, count - 1)
+            lows = numpy.minimum.reduceat(samples, starts)
+            highs = numpy.maximum.reduceat(samples, starts)
+            span = last_bin - first_bin
+            out[first_bin * 2:last_bin * 2:2] = numpy.rint(numpy.clip(lows[:span], -1.0, 1.0) * 127).astype(numpy.int8)
+            out[first_bin * 2 + 1:last_bin * 2:2] = numpy.rint(numpy.clip(highs[:span], -1.0, 1.0) * 127).astype(numpy.int8)
+            bin_done = last_bin
+            done += count
+            time.sleep(0.002)
+    finally:
+        if kept is not None:
+            kept.close()
     return rate, frames, out
 
 
