@@ -108,8 +108,9 @@ class FilterTests(StoreBase):
         self.assertEqual(len(store.songs), 2)
         listed = {Path(song["report"]).name for song in store.songs}
         self.assertEqual(listed, {"mas--a1.align-report.json", "lost--c3.align-report.json"})
-        hidden = {path.name for path in store.excluded}
+        hidden = {Path(song["report"]).name for song in store.hidden_songs}
         self.assertEqual(hidden, {"01. 雨模様--879e1cc984.align-report.json", "unlisted--d4.align-report.json", "DEAREST DROP--a48d.align-report.json"})
+        self.assertEqual([path.name for path in store.excluded], [])  # the checklist hides; it does not "exclude" (bk folder, damaged)
 
     def test_no_report_notice_in_banner_and_log(self) -> None:
         self.standard()
@@ -247,6 +248,47 @@ class FilterTests(StoreBase):
         self.assertEqual(store.absorb_change(hidden[0]), store.generation)
 
 
+class HiddenAndStubTests(StoreBase):
+    def test_all_pass_lists_nothing_and_reports_the_hidden_count_separately(self) -> None:
+        self.report("Album A", "01 Mas？uerade", "mas--a1")
+        self.report("Album C", "03 Lost Song", "lost--c3")
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade", "Album A"), row(2, "PASS", "03 Lost Song", "Album C"))
+        store = self.store()
+        self.assertEqual((len(store.songs), len(store.excluded), len(store.hidden_songs)), (0, 0, 2))
+        server = review_server.http.server.ThreadingHTTPServer(("127.0.0.1", 0), review_server.ReviewHandler)
+        server.store, server.token = store, "tok"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=3), server.server_close()))
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+        connection.request("GET", "/api/excluded", headers={"Host": f"127.0.0.1:{server.server_port}", "X-Review-Token": "tok"})
+        payload = json.loads(connection.getresponse().read())
+        connection.close()
+        self.assertEqual(payload, {"excluded_files": [], "checklist_hidden": 2})
+        html = (Path(__file__).resolve().parent / "review_page" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("清單裡沒有未審/LOSS 的歌（隱藏 ' + hidden + ' 首）", html)
+
+    def test_a_broken_report_is_never_taken_for_a_checklist_hidden_song(self) -> None:
+        self.report("Album A", "01 Mas？uerade", "mas--a1")
+        broken = self.reports / "broken--b2.align-report.json"
+        broken.write_text("{not json", encoding="utf-8")
+        noaudio = self.reports / "noaudio--c3.align-report.json"
+        noaudio.write_text(json.dumps({"timing_entries": 1}), encoding="utf-8")
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade", "Album A"))
+        store = self.store()
+        # discovery keeps these two out as damaged (as before the filter); they are not "hidden by the checklist" and not "without a row"
+        print("\nexcluded:", ascii([path.name for path in store.excluded]), "hidden:", ascii([Path(s["report"]).name for s in store.hidden_songs]))
+        self.assertEqual([path.name for path in store.excluded], ["broken--b2.align-report.json", "noaudio--c3.align-report.json"])
+        self.assertEqual([Path(song["report"]).name for song in store.hidden_songs], ["mas--a1.align-report.json"])
+        self.assertNotIn("沒有清單列", store.checklist_notice)
+        # a report that discovery parsed but that cannot be matched to a row (no audio_path / not an object when applied) stays listed as the stub
+        kept, hidden = store._apply_checklist([broken, noaudio], {broken: None, noaudio: {"timing_entries": 1}})
+        self.assertEqual((kept, hidden), ([broken, noaudio], []))
+        self.assertNotIn("沒有清單列", store.checklist_notice)
+        listed = review_server._song_stub(broken, ValueError("x"))
+        self.assertTrue(listed["load_error"])
+
+
 class HttpLoopTests(StoreBase):
     def get(self, path):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
@@ -315,7 +357,27 @@ class HttpLoopTests(StoreBase):
             "song_id": hidden["song_id"], "flag_id": "flag-hidden-0001", "line_key": row_["line_key"], "entry": row_["entry"],
             "position_s": 1.0, "lrc_sha256": hidden["lrc_sha256"], "device": "test"})
         self.assertEqual((status, flagged.get("duplicate")), (200, False))
-        self.assertEqual(sorted(item["index"] for item in self.get("/api/songs")), [0, 1])  # the list did not grow
+        # The flag is a line waiting for the reviewer: the hidden song joins the list, the page lists bump, the banner names it.
+        generation = flagged["generation"]
+        self.assertGreater(generation, 0)
+        names = sorted(item["song"] for item in self.get("/api/songs"))
+        self.assertEqual(len(names), 3)
+        self.assertIn("01. 雨模様--879e1cc984", names)
+        self.assertEqual(self.get(f"/api/version?since={generation - 1}")["change"]["kind"], "full")
+        self.assertIn("手機標記：1 首（01. 雨模様）", self.get("/api/version")["checklist_notice"])
+        self.assertIn("手機標記：1 首（01. 雨模様）", (self.reports.parent / "review-server.log").read_text(encoding="utf-8"))
+        self.assertEqual(len(store.hidden_songs), 2)
+        # a rebuild keeps it while the flag is open, and the checklist rules again once it is resolved
+        store.reload()
+        self.assertEqual(len(store.songs), 3)
+        self.assertIn("手機標記：1 首", store.checklist_notice)
+        number = next(item["index"] for item in self.get("/api/songs") if item["song"].startswith("01. 雨模様"))
+        status, _ = self.call("POST", f"/api/song/{number}/flag-resolve", {"song_id": hidden["song_id"], "flag_id": "flag-hidden-0001"})
+        self.assertEqual(status, 200)
+        store.reload()
+        self.assertEqual(len(store.songs), 2)
+        self.assertEqual(len(store.hidden_songs), 3)
+        self.assertNotIn("手機標記", store.checklist_notice)
 
 
 if __name__ == "__main__":

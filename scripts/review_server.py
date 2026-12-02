@@ -2825,6 +2825,7 @@ class ReviewStore:
         self.checklist_statuses = tuple(checklist_statuses) if checklist_statuses else review_checklist.SHOWN_STATUSES
         self.checklist_notice = ""  # the page banner: what the checklist hid, or why it was ignored
         self._checklist_logged = None
+        self._checklist_text = ""
         self.targets = list(targets)
         self.scan_report_dir = bool(scan_report_dir)
         self.read_only = bool(read_only)
@@ -3062,8 +3063,10 @@ class ReviewStore:
         """Our own save: re-read this song and adopt the new stats of its own files (LRC, auto snapshot, edits log...) as the baseline,
         stat-ing only those files; the generation moves so other tabs refresh, and the saving page (which gets the number back) does not."""
         with self.lock:
-            self.song(index)
+            current = self.song(index)
             if index >= HIDDEN_INDEX_BASE:
+                if current is not None and (current.get("flags") or {}).get("active"):
+                    return self._promote_flagged(index)
                 return self.generation  # a hidden song is in no page list and its files are not in the poll baseline
             own = set(self._own_files(index))
             owners = self._owners()
@@ -3134,14 +3137,16 @@ class ReviewStore:
         for path in reports:
             data = parsed.get(path)
             key = review_checklist.audio_key(data.get("audio_path")) if isinstance(data, dict) else None
-            if key is not None:
-                seen.add(key)
+            if key is None:  # unreadable report or no audio_path: listed as the error stub, never hidden by a checklist it cannot be matched against
+                kept.append(path)
+                continue
+            seen.add(key)
             if key in info["shown"] or key in self._pinned:
                 kept.append(path)
                 continue
             hidden.append(path)
-            if key is None or key not in info["statuses"]:  # no row at all (aligned after the checklist was made): hidden, but named
-                rowless.append(pathlib.PureWindowsPath(data["audio_path"]).stem if key is not None else path.name)
+            if key not in info["statuses"]:  # no row at all (aligned after the checklist was made): hidden, but named
+                rowless.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
         missing = [title for title, keys in info["shown_rows"] if not keys & seen]  # a row is missing only when none of its candidate keys matched
         text = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, len(kept), len(hidden))
         banner = text
@@ -3152,6 +3157,7 @@ class ReviewStore:
             text += "；沒有清單列: %d (%s)" % (len(rowless), "、".join(rowless))
             banner += "；沒有清單列: %d (%s%s)" % (len(rowless), "、".join(rowless[:5]), "…" if len(rowless) > 5 else "")
         self.checklist_notice = banner
+        self._checklist_text = text
         self._log_checklist(text)
         return kept, hidden
 
@@ -3184,8 +3190,6 @@ class ReviewStore:
             self.targets, self.report_dir, scan_report_dir=self.scan_report_dir, anchors=anchors, cache=parsed
         )
         reports, hidden = self._apply_checklist(reports, parsed)
-        if hidden:
-            excluded = sorted(excluded + hidden, key=lambda item: item.name.casefold())
         self.reload_progress["total"] = len(reports) + len(hidden)
 
         def load(paths, into):
@@ -3207,9 +3211,30 @@ class ReviewStore:
         hidden_songs = []
         load(reports, songs)
         load(hidden, hidden_songs)  # kept out of the listed songs; the phone lookup still finds them
+        flagged = [song for song in hidden_songs if (song.get("flags") or {}).get("active")]
+        if flagged:  # a phone flag is a line waiting for the reviewer: that song is listed until the flags are resolved
+            hidden_songs = [song for song in hidden_songs if song not in flagged]
+            songs = sorted(songs + flagged, key=lambda song: pathlib.Path(song["report"]).name.casefold())
+            self._note_flagged(flagged)
         excluded = _Excluded(excluded)
         excluded.hidden_songs = hidden_songs  # swapped in with the list, so the two never disagree
         return songs, excluded
+
+    def _note_flagged(self, flagged):
+        """Name the checklist-hidden songs shown for their phone flags in the banner and the log."""
+        titles = [pathlib.PureWindowsPath(song.get("audio_path") or song["report"]).stem for song in flagged]
+        self.checklist_notice += "；手機標記：%d 首（%s%s）" % (len(titles), "、".join(titles[:5]), "…" if len(titles) > 5 else "")
+        self._log_checklist(self._checklist_text + "；手機標記：%d 首（%s）" % (len(titles), "、".join(titles)))
+
+    def _promote_flagged(self, index):
+        """A phone just flagged a song the checklist hides: move it into the list now (caller holds the lock) and bump, so open pages reload."""
+        song = self.hidden_songs.pop(index - HIDDEN_INDEX_BASE)
+        self.songs = sorted(self.songs + [song], key=lambda item: pathlib.Path(item["report"]).name.casefold())  # replaced, never edited in place
+        self._note_flagged([song])
+        self.file_stats.update(self._stats([song], folders=False))
+        self.version = self._digest(self.file_stats)
+        self.epoch += 1
+        return self._bump("full", changed=[song["report"]], source="flag")
 
     def _pool(self, index):
         """(list, position) of a song number: a listed song is its own position; a checklist-hidden song is HIDDEN_INDEX_BASE + position,
@@ -3480,6 +3505,8 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                 return
             with self.server.store.lock:
                 payload = {"excluded_files": [path.name for path in self.server.store.excluded]}
+                if self.server.store.hidden_songs:  # only with a checklist that hid something: the answer is otherwise what it always was
+                    payload["checklist_hidden"] = len(self.server.store.hidden_songs)
             self._json(200, payload)
             return
         match = re.fullmatch(r"/api/song/(\d+)", parsed.path)

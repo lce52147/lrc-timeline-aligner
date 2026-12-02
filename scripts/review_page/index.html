@@ -1509,8 +1509,8 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     return div;
   }
   function emptyText() {
-    const skipped = state.excluded || [];
-    if (!skipped.length) return '沒有歌曲：這次沒有找到對齊報告。';
+    const skipped = state.excluded || [], hidden = state.checklistHidden || 0;
+    if (!skipped.length) return hidden ? '清單裡沒有未審/LOSS 的歌（隱藏 ' + hidden + ' 首）' : '沒有歌曲：這次沒有找到對齊報告。';
     return '沒有可審的歌曲：' + skipped.length + ' 份報告被略過（放在 LRC bk 資料夾或報告損壞）：' + skipped.join('、');
   }
   // A save with deletes returns old line_key -> new line_key (null = the deleted line). Done marks, staged edits, stored drafts and
@@ -1618,7 +1618,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
         if (activeId != null && newIndex.has(activeId)) state.activeSong = newIndex.get(activeId);
       }
       state.excluded = [];
-      if (!list.length) { try { state.excluded = (await api('/api/excluded')).excluded_files || []; } catch (error) { state.excluded = []; } }
+      if (!list.length) { try { const answer = await api('/api/excluded'); state.excluded = answer.excluded_files || []; state.checklistHidden = answer.checklist_hidden || 0; } catch (error) { state.excluded = []; state.checklistHidden = 0; } }
       let fetched = 0, failedDetails = 0;
       busy.update('load', '載入中… 0/' + list.length + ' 首');
       const details = await Promise.all(list.map(async song => {
