@@ -34,6 +34,46 @@ class TolerantDecodeTest(unittest.TestCase):
         self.bad = self.dir / "bad.flac"
         self.bad.write_bytes(raw[:offset] + junk + raw[offset:])
 
+    def _junk_flac(self, name: str, subtype: str, rate: int, channels: int, seconds: float = 2.0):
+        rng = np.random.default_rng(7)
+        frames = int(rate * seconds)
+        t = np.arange(frames) / rate
+        wave = np.stack([np.sin(2 * np.pi * (220 + 110 * c) * t) for c in range(channels)], axis=1)
+        if subtype == "PCM_24":  # low 8 bits of the 24-bit values are used too
+            data = (wave * 6_000_000).astype("int32") + rng.integers(-200, 200, wave.shape, dtype="int32")
+            data = data << 8
+        else:
+            data = ((wave * 12000).astype("int32") + rng.integers(-50, 50, wave.shape, dtype="int32")) << 16
+        clean = self.dir / f"{name}_clean.flac"
+        sf.write(clean, data, rate, subtype=subtype, format="FLAC")
+        raw = clean.read_bytes()
+        offset, total = runtime_paths._flac_layout(clean)
+        self.assertEqual(total, frames)
+        bad = self.dir / f"{name}_bad.flac"
+        bad.write_bytes(raw[:offset] + random.Random(2).randbytes(1_400_000) + raw[offset:])
+        return clean, bad, frames
+
+    def _assert_exact_fallback(self, subtype: str, rate: int, channels: int):
+        clean, bad, frames = self._junk_flac(f"{subtype}_{rate}_{channels}", subtype, rate, channels)
+        self.assertFalse(runtime_paths._ffmpeg_decodes(bad))
+        wav = runtime_paths.tolerant_decode_source(bad, self.dir / "work")
+        self.assertNotEqual(wav, bad)
+        self.assertEqual(wav.suffix, ".wav")
+        info = sf.info(str(wav))
+        self.assertEqual((info.frames, info.channels, info.samplerate, info.subtype),
+                         (frames, channels, rate, subtype))
+        want, _ = sf.read(clean, dtype="int32", always_2d=True)
+        got, _ = sf.read(wav, dtype="int32", always_2d=True)
+        self.assertEqual(got.shape, (frames, channels))
+        self.assertTrue(np.array_equal(got, want))
+        self.assertTrue(runtime_paths._ffmpeg_decodes(wav))
+
+    def test_junk_flac_24bit_stereo_44k_fallback_is_exact(self):
+        self._assert_exact_fallback("PCM_24", 44100, 2)
+
+    def test_junk_flac_16bit_stereo_44k_fallback_is_exact(self):
+        self._assert_exact_fallback("PCM_16", 44100, 2)
+
     def test_clean_flac_is_returned_unchanged_without_ffmpeg(self):
         with mock.patch.object(runtime_paths, "_ffmpeg_decodes") as probe:
             self.assertEqual(runtime_paths.tolerant_decode_source(self.good, self.dir), self.good)
