@@ -800,6 +800,16 @@ def _seconds_cs(value):
     return None if number is None else _round_cs(number)
 
 
+def _stage_suggestion(report: dict, entry: int) -> float | None:
+    """The time a stage proposed for a supported line it left in place (span rescue or order stage)."""
+    for key in ("span_rescue", "order_enforcement"):
+        stage = report.get(key)
+        for item in (stage.get("suggestions") or []) if isinstance(stage, dict) else []:
+            if isinstance(item, dict) and item.get("entry") == entry and isinstance(item.get("suggested_seconds"), (int, float)):
+                return float(item["suggested_seconds"])
+    return None
+
+
 def _candidate_rows(assignment, current_cs, auto_cs):
     raw = []
     diagnostic_sources = {"raw_asr", "precentral-recommendation"}
@@ -1470,6 +1480,7 @@ def _song_payload(report_path, report, anchor=None):
             )
             detail = review_presentation.reason_detail(
                 reason_codes, options=options, evidence=review_presentation.evidence_summary(assignment, current_cs),
+                suggested_seconds=_stage_suggestion(report, link + 1) if link is not None else None,
             )
             reason_text, reason_kind = detail["text"], detail["kind"]
             if status == "REVIEW" and reason_kind == review_presentation.KIND_AGREE and risk_tier != "high":

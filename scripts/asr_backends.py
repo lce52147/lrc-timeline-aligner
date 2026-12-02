@@ -20,7 +20,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, candidate_support, choose_consensus_overrides, choose_span_decisions, consensus_report, enforce_lyric_order_ex, order_row_supported, OrderReplacement, questioned_overrides, model_disagreement_review, model_identity, span_thresholds, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_decisions, consensus_report, CTC_SUPPORT_SOURCES, enforce_lyric_order, is_supported, OrderReplacement, questioned_overrides, split_supported, model_disagreement_review, model_identity, span_thresholds, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -348,24 +348,21 @@ def _report_stem(report: dict[str, object]) -> Path | None:
     return None
 
 
-def _decision_candidates(decision: object) -> list[tuple[str, float]]:
-    """(source, time) of every candidate the row holds: selected, displaced, rejected."""
-    found: list[tuple[str, float]] = []
+def _decision_ctc_times(decision: object) -> list[float]:
+    """Times of the row's own CTC candidates (selected, displaced, rejected)."""
+    found: list[float] = []
     for candidate in (
         getattr(decision, "candidate", None),
         getattr(decision, "replaced_candidate", None),
         *(getattr(item, "candidate", None) for item in getattr(decision, "rejected_candidates", ()) or ()),
     ):
-        if candidate is None:
+        if candidate is None or str(getattr(candidate, "source", "")) not in CTC_SUPPORT_SOURCES:
             continue
         try:
-            found.append((str(candidate.source), float(candidate.written_time.seconds)))
+            found.append(float(candidate.written_time.seconds))
         except (AttributeError, TypeError, ValueError):
             continue
     return found
-
-
-_SPAN_SUPPORT_SOURCES = frozenset({"ctc-current", "audio-validated-current"})
 
 
 def _apply_span_rescue_runtime(
@@ -522,26 +519,25 @@ def _apply_span_rescue_runtime(
         return state
     diagnostic["model_outputs"] = span_outputs
     diagnostic["errors"] = payload.get("errors", {})
-    written_support = {
-        index: candidate_support(
-            written_times[index], _decision_candidates(state.decisions[index]),
-            min_sources=len(_SPAN_SUPPORT_SOURCES), sources=_SPAN_SUPPORT_SOURCES,
-        )
-        for index in suspects
-    }
-    replacements, declined = choose_span_decisions(
-        written_times, statuses, windows, span_outputs, suspects,
-        onsets=onsets, written_support=written_support,
+    replacements, suggestions = choose_span_decisions(
+        written_times, statuses, windows, span_outputs, suspects, onsets=onsets,
+        ctc_times={index: _decision_ctc_times(state.decisions[index]) for index in suspects},
     )
     diagnostic["status"] = "replaced" if replacements else "no-replacement"
     timings["total"] = round(time.monotonic() - started, 3)
     diagnostic["entries"] = [index + 1 for index in sorted(replacements)]
-    # Rows a rival cloud would have moved but whose written time is supported:
-    # left alone and flagged F3-span-declined by the final self-check.
-    diagnostic["declined_entries"] = [index + 1 for index in sorted(declined)]
-    diagnostic["declined"] = [
-        {"entry": index + 1, "reason": reason, "kept_seconds": round(written_times[index], 3)}
-        for index, reason in sorted(declined.items())
+    # Supported written times are kept; the proposal is only a suggestion
+    # (flagged F3-span-suggested by the final self-check).
+    diagnostic["suggested_entries"] = [index + 1 for index in sorted(suggestions)]
+    diagnostic["suggestions"] = [
+        {
+            "entry": index + 1,
+            "kept_seconds": round(item.old_seconds, 3),
+            "suggested_seconds": round(item.seconds, 3),
+            "support_families": list(item.support_families),
+            "reason": item.reason,
+        }
+        for index, item in sorted(suggestions.items())
     ]
     diagnostic["rows"] = [
         {
@@ -649,8 +645,8 @@ def _enforce_timing_order(
     model_outputs = outputs if isinstance(outputs, dict) else None
     silences: list[tuple[float, float]] = []
     replacements: dict[int, OrderReplacement] = {}
+    suggestions: dict[int, OrderReplacement] = {}
     reverted: dict[int, OrderReplacement] = {}
-    declined: list[int] = []
     if any(b < a for a, b in zip(times, times[1:])):
         # Silences come from the stem itself, whatever the span-rescue switch says.
         span_on = str(getattr(args, "span_rescue", "on")) != "off"
@@ -666,40 +662,24 @@ def _enforce_timing_order(
             for item in ((consensus or {}).get("overrides") or [] if isinstance(consensus, dict) else [])
             if isinstance(item, dict) and isinstance(item.get("entry_index"), int)
         }
-        candidates = [_decision_candidates(decision) for decision in state.decisions]
+        def place() -> tuple[dict[int, OrderReplacement], dict[int, OrderReplacement]]:
+            # A row whose written time is supported (two sources within the
+            # consensus tolerance) is never moved: the proposal is a suggestion.
+            found = enforce_lyric_order(times, movable, model_outputs, weights, silences, duration)
+            supported = []
+            for index, time_value in enumerate(times):
+                values = (model_outputs or {}).get(index, (model_outputs or {}).get(str(index)))
+                supported.append(index in found and is_supported(
+                    time_value, values if isinstance(values, dict) else None,
+                    _decision_ctc_times(state.decisions[index]),
+                ))
+            return split_supported(found, supported)
 
-        def row_models(index: int) -> list[object]:
-            values = (model_outputs or {}).get(index, (model_outputs or {}).get(str(index)))
-            return list(values.values()) if isinstance(values, dict) else []
-
-        def supported_rows() -> list[bool]:
-            # A row whose own CTC time is the written time and whose first-pass
-            # models agree with it is never moved by this stage.
-            return [
-                order_row_supported(times[i], candidates[i], row_models(i))
-                for i in range(len(times))
-            ]
-
-        replacements, declined = enforce_lyric_order_ex(
-            times, movable, model_outputs, weights, silences, duration, supported_rows()
-        )
-        prior_supported: dict[int, bool] = {}
-        for index in overridden:
-            before = state.decisions[index].replaced_candidate if 0 <= index < len(times) else None
-            if before is None:
-                continue
-            old_seconds = before.written_time.seconds
-            prior_supported[index] = candidate_support(old_seconds, candidates[index]) or sum(
-                1 for value in row_models(index)
-                if isinstance(value, (int, float)) and abs(float(value) - old_seconds) <= 0.5
-            ) >= 3
+        replacements, suggestions = place()
         # Only question an override when span rescue is on: it is what re-places
         # the followers a revert would otherwise leave behind the override's
         # correct time (with it off, the revert undid a right consensus row).
-        for index in (
-            questioned_overrides(times, overridden, replacements, declined, prior_supported)
-            if span_on else ()
-        ):
+        for index in (questioned_overrides(times, overridden, replacements) if span_on else ()):
             before = state.decisions[index].replaced_candidate
             if before is None:
                 continue
@@ -710,9 +690,7 @@ def _enforce_timing_order(
             )
             times[index] = old_seconds
         if reverted:
-            replacements, declined = enforce_lyric_order_ex(
-                times, movable, model_outputs, weights, silences, duration, supported_rows()
-            )
+            replacements, suggestions = place()
             for index, item in reverted.items():
                 replacements.setdefault(index, item)
             for item in ((consensus or {}).get("overrides") or [] if isinstance(consensus, dict) else []):
@@ -724,9 +702,19 @@ def _enforce_timing_order(
         "thresholds": span_thresholds(),
         "reverted_overrides": [index + 1 for index in sorted(reverted)],
         "entries": [index + 1 for index in sorted(replacements)],
-        # Supported rows left behind an earlier row: kept at their time, flagged
-        # F3-order-declined (the sung order may differ from the lyric order).
-        "declined_entries": [index + 1 for index in sorted(declined)],
+        # Supported rows left behind an earlier row: kept at their time and
+        # flagged F3-order-suggested (the sung order may differ from the lyrics).
+        "suggested_entries": [index + 1 for index in sorted(suggestions)],
+        "suggestions": [
+            {
+                "entry": index + 1,
+                "kept_seconds": round(item.old_seconds, 3),
+                "suggested_seconds": round(item.seconds, 3),
+                "method": item.method,
+                "reason": item.reason,
+            }
+            for index, item in sorted(suggestions.items())
+        ],
         "rows": [
             {
                 "entry": index + 1,
@@ -745,11 +733,6 @@ def _enforce_timing_order(
     for index, item in replacements.items():
         decision = decisions[index]
         old_candidate = decision.candidate
-        if item.method == "override-reverted" and decision.replaced_candidate is not None:
-            # The override is undone: the row displaces the consensus candidate and
-            # goes back to the one the override had displaced (its ctc-current), so
-            # the report keeps exactly one ctc-current for R2 instead of a third row.
-            old_candidate = decision.replaced_candidate
         written_time = canonicalize_lrc_time(item.seconds)
         candidate_id = _timing_content_digest({
             "source": "order-enforcement",

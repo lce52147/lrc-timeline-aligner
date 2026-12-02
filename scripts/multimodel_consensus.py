@@ -500,6 +500,56 @@ def choose_consensus_overrides(
 # ORDER_* constants: see _THRESHOLDS below (read at call time).
 
 
+# A written time is SUPPORTED when at least two independent sources sit within
+# the consensus tolerance (TAU_SECONDS) of it: model families, plus the row's
+# own CTC time (ctc-current and audio-validated-current are one source).
+# A supported time is never rewritten by the span or order stage; the stage's
+# proposal is kept as a suggestion for the reviewer.
+CTC_SUPPORT_SOURCES = frozenset({"ctc-current", "audio-validated-current"})
+CTC_SUPPORT_SOURCE = "ctc-current"
+SUPPORT_MIN_SOURCES = 2
+
+
+def written_time_support(
+    seconds: float,
+    model_times: Mapping[str, object] | None,
+    ctc_times: Iterable[object] = (),
+    *,
+    tau: float = TAU_SECONDS,
+) -> tuple[str, ...]:
+    """Distinct sources (model families, one CTC source) within ``tau`` of ``seconds``."""
+    sources = {
+        model_family(model)
+        for model, value in (model_times or {}).items()
+        if _finite(value) and abs(float(value) - seconds) <= tau + 1e-9
+    }
+    if any(_finite(value) and abs(float(value) - seconds) <= tau + 1e-9 for value in ctc_times):
+        sources.add(CTC_SUPPORT_SOURCE)
+    return tuple(sorted(sources))
+
+
+def is_supported(
+    seconds: float,
+    model_times: Mapping[str, object] | None,
+    ctc_times: Iterable[object] = (),
+) -> bool:
+    return len(written_time_support(seconds, model_times, ctc_times)) >= SUPPORT_MIN_SOURCES
+
+
+def split_supported(
+    replacements: Mapping[int, OrderReplacement], supported: Sequence[bool]
+) -> tuple[dict[int, OrderReplacement], dict[int, OrderReplacement]]:
+    """(applied, suggestions): a replacement of a supported row is only a suggestion."""
+    applied: dict[int, OrderReplacement] = {}
+    suggestions: dict[int, OrderReplacement] = {}
+    for index, item in replacements.items():
+        if 0 <= index < len(supported) and supported[index]:
+            suggestions[index] = item
+        else:
+            applied[index] = item
+    return applied, suggestions
+
+
 @dataclass(frozen=True)
 class OrderReplacement:
     entry_index: int
@@ -520,31 +570,8 @@ def enforce_lyric_order(
     weights: Sequence[float] | None = None,
     silences: Sequence[tuple[float, float]] = (),
     duration: float | None = None,
-    supported: Sequence[bool] | None = None,
 ) -> dict[int, OrderReplacement]:
-    """The replacements of ``enforce_lyric_order_ex`` (see there)."""
-    return enforce_lyric_order_ex(
-        times, movable, model_outputs, weights, silences, duration, supported
-    )[0]
-
-
-def enforce_lyric_order_ex(
-    times: Sequence[float],
-    movable: Sequence[bool],
-    model_outputs: Mapping[int | str, Mapping[str, object]] | None = None,
-    weights: Sequence[float] | None = None,
-    silences: Sequence[tuple[float, float]] = (),
-    duration: float | None = None,
-    supported: Sequence[bool] | None = None,
-) -> tuple[dict[int, OrderReplacement], list[int]]:
     """Re-place rows whose time falls before an earlier lyric row.
-
-    Returns ``(replacements, declined)``. A violator flagged in ``supported``
-    (its own CTC time is the written time and the models agree with it) is
-    left where it is and listed in ``declined``: the sung order may differ
-    from the lyric order, or the row before it is the wrong one. Declined rows
-    do not take part in the layout of the violators around them; the caller
-    marks them for review.
 
     A row is a violator when it is earlier than the largest time before it.
     The violators form a run that is laid out again between the last good
@@ -566,8 +593,6 @@ def enforce_lyric_order_ex(
     n = len(times)
     if len(movable) != n:
         raise ValueError("times/movable cardinality mismatch")
-    if supported is not None and len(supported) != n:
-        raise ValueError("times/supported cardinality mismatch")
     if not all(_finite(value) for value in times):
         raise ValueError("enforce_lyric_order needs finite times")
     outputs: dict[int, Mapping[str, object]] = {}
@@ -577,7 +602,6 @@ def enforce_lyric_order_ex(
         except (TypeError, ValueError):
             continue
     result: dict[int, OrderReplacement] = {}
-    declined: list[int] = []
     floor = -math.inf
     i = 0
     while i < n:
@@ -589,11 +613,7 @@ def enforce_lyric_order_ex(
         while end < n and times[end] < floor:
             end += 1
         # [i, end) violate the order; times[end] (if any) is in order.
-        run = [k for k in range(i, end) if not (supported is not None and supported[k])]
-        declined.extend(k for k in range(i, end) if supported is not None and supported[k])
-        if not run:
-            i = end
-            continue
+        run = list(range(i, end))
         count = len(run)
         upper = times[end] if end < n else None
         if upper is None:
@@ -667,24 +687,15 @@ def enforce_lyric_order_ex(
             previous = seconds
         floor = previous
         i = end
-    return result, declined
+    return result
 
 
 def questioned_overrides(
     times: Sequence[float],
     overridden: Iterable[int],
     replacements: Mapping[int, OrderReplacement],
-    declined: Iterable[int] = (),
-    prior_supported: Mapping[int, bool] | None = None,
 ) -> list[int]:
     """Consensus-override rows whose time is the outlier, not their successors.
-
-    A supported row left in place by the order stage (``declined``) right after
-    an override that is later than it puts the override in question when the
-    time the override replaced is itself supported (``prior_supported``): the
-    override is then the odd one out and is reverted instead of leaving two
-    rows out of order. Without support for the earlier time nothing is
-    reverted and the pair is only flagged.
 
     An override that sits after (in time) a run of rows that were in order
     pushes that run. Pushing up to ``ORDER_MAX_PUSHED_ROWS`` rows by less than
@@ -693,19 +704,14 @@ def questioned_overrides(
     it (flagged) instead of moving many correct rows.
     """
     questioned: list[int] = []
-    left = set(declined)
     for k in sorted(set(overridden)):
         if not 0 <= k < len(times) or k in replacements:
             continue
         pushed = []
-        kept = []
         j = k + 1
-        while (j in replacements or j in left) and times[j] < times[k]:
-            (pushed if j in replacements else kept).append(j)
+        while j in replacements and times[j] < times[k]:
+            pushed.append(j)
             j += 1
-        if kept and prior_supported and prior_supported.get(k):
-            questioned.append(k)
-            continue
         if not pushed:
             continue
         shift = max(abs(replacements[j].seconds - times[j]) for j in pushed)
@@ -795,23 +801,6 @@ _THRESHOLDS: dict[str, float] = {
     "order_forced_gap_seconds": 0.01,
     "order_max_pushed_rows": 2,
     "order_max_push_seconds": 15.0,
-    # STAGEFIX: a written time that is itself supported is not overwritten.
-    # Span clusters whose nearest members are within span_link_seconds are one
-    # physical cloud (a cloud may reach span_cloud_max_seconds from the written
-    # time); a written time is supported when that cloud holds
-    # span_support_min_models models of span_support_min_families families and
-    # is not out-voted by the rival cluster, or when its own CTC and audio-check
-    # candidates agree (support_candidate_tol_seconds).
-    "span_link_seconds": 0.70,
-    "span_cloud_max_seconds": 1.5,
-    "span_support_min_models": 3,
-    "span_support_min_families": 2,
-    "support_candidate_tol_seconds": 0.05,
-    "support_min_candidate_sources": 2,
-    # Order stage: a row is left where it is when its CTC time equals the
-    # written time and this many first-pass models are within the tolerance.
-    "order_support_models": 3,
-    "order_support_tol_seconds": 0.3,
 }
 
 
@@ -849,60 +838,6 @@ ORDER_MIN_GAP_SECONDS = _THRESHOLDS["order_min_gap_seconds"]
 ORDER_FORCED_GAP_SECONDS = _THRESHOLDS["order_forced_gap_seconds"]
 ORDER_MAX_PUSHED_ROWS = int(_THRESHOLDS["order_max_pushed_rows"])
 ORDER_MAX_PUSH_SECONDS = _THRESHOLDS["order_max_push_seconds"]
-SPAN_LINK_SECONDS = _THRESHOLDS["span_link_seconds"]
-SPAN_CLOUD_MAX_SECONDS = _THRESHOLDS["span_cloud_max_seconds"]
-SPAN_SUPPORT_MIN_MODELS = int(_THRESHOLDS["span_support_min_models"])
-SPAN_SUPPORT_MIN_FAMILIES = int(_THRESHOLDS["span_support_min_families"])
-SUPPORT_CANDIDATE_TOL_SECONDS = _THRESHOLDS["support_candidate_tol_seconds"]
-SUPPORT_MIN_CANDIDATE_SOURCES = int(_THRESHOLDS["support_min_candidate_sources"])
-ORDER_SUPPORT_MODELS = int(_THRESHOLDS["order_support_models"])
-ORDER_SUPPORT_TOL_SECONDS = _THRESHOLDS["order_support_tol_seconds"]
-
-# Candidate sources that are one time-measurement of the audio by the CTC
-# aligner (or its audio check), i.e. what "the row's own CTC" means. Stage
-# outputs (consensus, span, order) and the posterior list are not support.
-OWN_CTC_SOURCES = frozenset({
-    "ctc-current", "audio-validated-current", "ctc-local-window",
-    "ctc-local-window-wide", "ctc-opening-local-retry",
-    "ctc-joint-boundary-consensus", "ctc-nearby-phonetic-peak",
-})
-
-
-def candidate_support(
-    seconds: float,
-    candidates: Iterable[tuple[str, float]],
-    *,
-    tol: float = SUPPORT_CANDIDATE_TOL_SECONDS,
-    min_sources: int = SUPPORT_MIN_CANDIDATE_SOURCES,
-    sources: frozenset[str] = OWN_CTC_SOURCES,
-) -> bool:
-    """True when ``min_sources`` distinct ``sources`` sit within ``tol`` of ``seconds``.
-
-    ``candidates`` are ``(source, time)`` pairs from the row's candidate list.
-    """
-    agreeing = {
-        str(source) for source, value in candidates
-        if str(source) in sources and _finite(value) and abs(float(value) - seconds) <= tol + 1e-9
-    }
-    return len(agreeing) >= min_sources
-
-
-def order_row_supported(
-    seconds: float,
-    candidates: Iterable[tuple[str, float]],
-    model_times: Iterable[object],
-    *,
-    models: int = ORDER_SUPPORT_MODELS,
-    tol: float = ORDER_SUPPORT_TOL_SECONDS,
-) -> bool:
-    """The row's own CTC time is the written time and the first-pass models agree with it."""
-    own = any(
-        str(source) == "ctc-current" and _finite(value)
-        and abs(float(value) - seconds) <= SUPPORT_CANDIDATE_TOL_SECONDS + 1e-9
-        for source, value in candidates
-    )
-    near = [float(v) for v in model_times if _finite(v) and abs(float(v) - seconds) <= tol + 1e-9]
-    return own and len(near) >= models
 
 
 def active_level_db(envelope_db: Sequence[float]) -> float | None:
@@ -1207,33 +1142,6 @@ def _span_clusters(
     return clusters
 
 
-def _written_cloud(
-    row_times: Mapping[str, object], written: float, tau: float
-) -> list[tuple[str, float]]:
-    """Models forming one physical cloud with the written time.
-
-    Seeds are the models within ``tau`` of ``written``; a model within
-    ``SPAN_LINK_SECONDS`` of a member joins (chained), while the cloud stays
-    within ``SPAN_CLOUD_MAX_SECONDS`` of the written time on both sides. A
-    cloud of models 0.66 s apart is one sung syllable seen with different
-    latency; ``tau`` alone cuts it in two and counts only one half.
-    """
-    points = sorted(
-        (float(value), str(model)) for model, value in row_times.items() if _finite(value)
-    )
-    cloud = {(v, m) for v, m in points if abs(v - written) <= tau + 1e-9}
-    changed = True
-    while changed:
-        changed = False
-        for v, m in points:
-            if (v, m) in cloud or abs(v - written) > SPAN_CLOUD_MAX_SECONDS + 1e-9:
-                continue
-            if any(abs(v - other) <= SPAN_LINK_SECONDS + 1e-9 for other, _ in cloud):
-                cloud.add((v, m))
-                changed = True
-    return sorted((m, v) for v, m in cloud)
-
-
 def _nearest_onset(
     onsets: Sequence[tuple[float, str]], center: float, tau: float
 ) -> tuple[float, str] | None:
@@ -1294,16 +1202,15 @@ def choose_span_decisions(
     min_families: int = SPAN_MIN_FAMILIES,
     min_models: int = SPAN_MIN_MODELS,
     min_shift: float = SPAN_MIN_SHIFT_SECONDS,
-    written_support: Mapping[int, bool] | None = None,
-) -> tuple[dict[int, SpanReplacement], dict[int, str]]:
+    ctc_times: Mapping[int, Sequence[float]] | None = None,
+) -> tuple[dict[int, SpanReplacement], dict[int, SpanReplacement]]:
     """Replace suspect CTC rows by span evidence; touch nothing else.
 
-    Returns ``(replacements, declined)``. ``declined`` maps a suspect row that
-    a strong rival cloud would have moved, but whose written time is itself
-    supported (``written_support``: its own CTC candidates agree, or two
-    models of two families sit within ``tau`` of it) or has a CTC side that
-    is not clearly out-voted, to the reason it was left alone; the caller
-    marks those rows for review.
+    Returns ``(replacements, suggestions)``. A row whose written time is
+    supported (``written_time_support``: two sources within the consensus
+    tolerance, counting the span models of this row and its own CTC times in
+    ``ctc_times``) is never replaced: the replacement the rules above would
+    have made is returned in ``suggestions`` and the caller flags the row.
 
     Per suspect row the model times form disjoint clusters. A cluster that
     sits at a vocal onset (re-entry after a silence gap or breath dip) counts
@@ -1322,13 +1229,14 @@ def choose_span_decisions(
     does not vote. When no cluster of two models exists, the first row after
     a trusted row is placed on the first gap onset after the previous line
     has had time to be sung (with a model within ``ONSET_MODEL_HINT_SECONDS``).
-    An onset-seated winner goes through the same split-cloud / CTC-side test as
-    any other (it only skips it when no cluster of the CTC time's side exists),
-    and a supported written time is never overwritten.
     """
     result: dict[int, SpanReplacement] = {}
-    declined: dict[int, str] = {}
+    suggestions: dict[int, SpanReplacement] = {}
     gap_onsets = tuple(sorted(t for t, tier in onsets if tier == "gap"))
+
+    def supported(k: int, row_times: Mapping[str, object], written: float) -> bool:
+        return is_supported(written, row_times, (ctc_times or {}).get(k, ()))
+
     for window in windows:
         try:
             key = int(window["entry_index"])
@@ -1441,22 +1349,7 @@ def choose_span_decisions(
                     center = chosen.onset
                 if abs(center - written) <= min_shift or not feasible(center):
                     continue
-                # A written time that is itself supported is not overwritten: its
-                # own CTC and audio-check candidates agree, or models outside the
-                # chosen cloud form one physical cloud with it (at least as many
-                # as the chosen cloud). The row stays and is flagged for review.
-                cloud = [
-                    (m, v) for m, v in _written_cloud(row_times, written, tau)
-                    if (m, v) not in {(mm, float(vv)) for mm, vv in chosen.members}
-                ]
-                if (written_support and written_support.get(k)) or (
-                    len(cloud) >= SPAN_SUPPORT_MIN_MODELS
-                    and len({model_family(m) for m, _ in cloud}) >= SPAN_SUPPORT_MIN_FAMILIES
-                    and len(cloud) >= chosen.votes
-                ):
-                    declined[k] = "written-supported"
-                    continue
-                result[k] = SpanReplacement(
+                proposal = SpanReplacement(
                     entry_index=k,
                     seconds=float(center),
                     old_seconds=written,
@@ -1466,6 +1359,10 @@ def choose_span_decisions(
                     model_times=tuple(sorted(chosen.members)),
                     reason=f"suspect-{suspects[k]}" + ("+onset" if chosen.onset is not None else ""),
                 )
+                if supported(k, row_times, written):
+                    suggestions[k] = proposal
+                    continue
+                result[k] = proposal
                 previous = center
                 continue
             if any(len(c.members) >= 2 for c in clusters):
@@ -1487,10 +1384,7 @@ def choose_span_decisions(
                     break
                 if not feasible(onset_time):
                     break
-                if written_support and written_support.get(k):
-                    declined[k] = "written-supported"
-                    break
-                result[k] = SpanReplacement(
+                proposal = SpanReplacement(
                     entry_index=k,
                     seconds=float(onset_time),
                     old_seconds=written,
@@ -1500,6 +1394,10 @@ def choose_span_decisions(
                     )),
                     reason=f"suspect-{suspects[k]}+onset-only",
                 )
+                if supported(k, row_times, written):
+                    suggestions[k] = proposal
+                    break
+                result[k] = proposal
                 previous = onset_time
                 break
-    return result, declined
+    return result, suggestions

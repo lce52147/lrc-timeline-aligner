@@ -123,11 +123,25 @@ def evidence_summary(assignment: object, current_cs: object) -> dict[str, int]:
     return {"sources": len(sources), "supporting": len(near)}
 
 
+SUGGESTED_CODES = ("F3-span-suggested", "F3-order-suggested")
+
+
+def suggested_text(suggested_seconds: object) -> str:
+    """The sentence of a line whose supported time a stage did not move (it only suggests one)."""
+    try:
+        seconds = float(suggested_seconds)
+    except (TypeError, ValueError):
+        return "原時間有模型支持，未自動修改，請聽確認。"
+    minutes, rest = divmod(max(seconds, 0.0), 60.0)
+    return "建議時間 %02d:%05.2f，原時間有模型支持，未自動修改。" % (int(minutes), rest)
+
+
 def reason_detail(
     codes: object,
     *,
     options: object = None,
     evidence: object = None,
+    suggested_seconds: object = None,
 ) -> dict[str, str]:
     """Honest reason for a REVIEW row: ``kind`` is "detected", "unconfirmed" or "agree".
 
@@ -139,6 +153,8 @@ def reason_detail(
     texts = _code_texts(codes)
     rows = [o for o in options if isinstance(o, dict)] if isinstance(options, list) else []
     alternatives = [o for o in rows if o.get("kind") != "keep"]
+    if _has(texts, SUGGESTED_CODES):
+        return {"kind": KIND_DETECTED, "text": suggested_text(suggested_seconds)}
     for keys, sentence in REASON_SENTENCES[:-1]:
         if not _has(texts, keys):
             continue
@@ -406,6 +422,9 @@ def classify_risk(
     """
     written = _int(written_cs)
     code_set = {str(code) for code in codes} if isinstance(codes, (list, tuple, set)) else set()
+    if code_set & set(SUGGESTED_CODES):
+        # A supported time a stage left in place: always listened to, never skippable.
+        return "normal", "stage-suggestion"
     if written is not None:
         agreeing: set[str] = set()
         competitor = 0.0

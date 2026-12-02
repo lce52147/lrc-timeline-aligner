@@ -1,7 +1,10 @@
-"""STAGEFIX: span rescue and order enforcement keep a written time that its own CTC and the models support.
+"""STAGEFIX-RULE: a written time that two sources support is never rewritten by span rescue or order enforcement.
 
-The numbers are the stored model times of the CC2 reports (DF 22, 40, 70, 247, 248) and of the Choir 'S' Choir
-bench (lines that the stages must still repair).
+Supported = at least two distinct sources (model families, plus the row's own CTC time: ctc-current and
+audio-validated-current are one source) within the consensus tolerance TAU_SECONDS of the written time.
+A supported row keeps its time; the stage's proposal is stored as a suggestion and the row is flagged for review.
+
+The numbers are the stored model times of the CC2 reports (DF 22, 40, 70, 247, 248) and of the Choir 'S' Choir bench.
 """
 import argparse
 import copy
@@ -15,14 +18,13 @@ import asr_backends
 import auto_lrc
 import central_commit
 import multimodel_consensus as mc
+import review_presentation
+import review_server
 from multimodel_consensus import (
-    candidate_support,
     choose_span_decisions,
     choose_span_replacements,
-    enforce_lyric_order,
-    enforce_lyric_order_ex,
-    order_row_supported,
-    questioned_overrides,
+    is_supported,
+    written_time_support,
 )
 from report_trust import FINAL_LINE_TRUST_CLASSIFICATION, self_check_flags_require_review
 from runtime_base import canonicalize_lrc_time
@@ -40,36 +42,35 @@ _REPORT_FIXTURE = os.path.join(
 )
 
 
-def span_case(written, target, models, prev=None, nxt=None, texts=None):
+def span_case(written, target, models):
     """One span window: trusted row before, the suspect row ``target`` (index in ``written``), trusted row after."""
-    prev_time = written[target - 1] if prev is None else prev
-    next_time = written[target + 1] if nxt is None else nxt
+    prev_time, next_time = written[target - 1], written[target + 1]
     window = {
         "entry_index": target, "span": True, "start": prev_time - 0.3, "end": next_time + 4.0,
         "text_start_index": target - 1, "target_offset": 0,
         "line_indices": [target - 1, target, target + 1], "run": [target],
-        "texts": texts or ["x" * 10] * 3,
+        "texts": ["x" * 10] * 3,
     }
     outputs = {target: {name: [prev_time, value, next_time] for name, value in models.items()}}
     statuses = ["provisional_unresolved"] * len(written)
     return statuses, [window], outputs, {target: "cloud-outlier"}
 
 
-def decide(written, target, models, onsets=(), support=None):
+def decide(written, target, models, onsets=(), ctc=None):
+    """(replacements, suggestions); ``ctc`` = times of the row's own ctc-current / audio-validated-current candidates."""
     statuses, windows, outputs, suspects = span_case(written, target, models)
-    kwargs = {"onsets": list(onsets)}
-    if support is not None:
-        kwargs["written_support"] = support
-    return choose_span_decisions(written, statuses, windows, outputs, suspects, **kwargs)
+    return choose_span_decisions(
+        written, statuses, windows, outputs, suspects, onsets=list(onsets),
+        ctc_times={target: ctc if ctc is not None else [written[target]]},
+    )
 
 
 def replacements_only(written, target, models, onsets=()):
-    """The stage output through the old entry point (no support information)."""
     statuses, windows, outputs, suspects = span_case(written, target, models)
     return choose_span_replacements(written, statuses, windows, outputs, suspects, onsets=list(onsets))
 
 
-# DF 248 line 7 (index 6): written 89.59 is the CTC time and the reviewed time.
+# DF 248 line 7 (index 6): written 89.59 is the CTC time (ctc-current + audio-validated-current) and the reviewed time.
 DF248_WRITTEN = [60.0, 65.0, 68.0, 70.0, 71.0, 71.91, 89.59, 108.9]
 DF248_MODELS = {
     EN_LV60: 97.763, EN_XLSR: 88.638, EN_TORCH: 88.678, JA: 98.143,
@@ -77,14 +78,22 @@ DF248_MODELS = {
 }
 DF248_ONSETS = [(97.7, "gap")]
 
-# DF 247 line 9 (index 8): written 143.26, every model and the onset say 138.75 (truth contested).
+# DF 247 line 9 (index 8): written 143.26 (a ctc-local-window-wide time, no model near it), every model says 138.75.
 DF247_WRITTEN = [100.0, 105.0, 110.0, 115.0, 120.0, 125.0, 130.0, 134.0, 143.26, 150.0]
 DF247_MODELS = {
     EN_LV60: 138.799, EN_XLSR: 137.97, EN_TORCH: 138.819, JA: 138.779,
     MMS: 138.759, MMS1B_ENG: 138.759, MMS1B_JPN: 138.759,
 }
 
-# Choir 'S' Choir lines the stages must keep repairing (written time wrong, models right).
+# Choir 'S' Choir, repaired lines whose written time has no support (still rewritten).
+S13_25_WRITTEN = [120.0, 126.0, 132.44, 138.71, 144.0, 150.0]
+S13_25_MODELS = {MMS1B_JPN: 134.22, MMS: 134.90, MMS1B_ENG: 134.90, EN_LV60: 135.24, EN_TORCH: 135.26, JA: 137.09}
+S13_25_ONSETS = [(139.55, "step")]
+S13_30_WRITTEN = [150.0, 156.0, 161.81, 165.19, 174.59, 180.0]
+S13_30_MODELS = {EN_LV60: 168.25, MMS: 168.23, MMS1B_ENG: 168.23, MMS1B_JPN: 168.23, EN_TORCH: 168.25, JA: 168.31}
+
+# CONFLICT lines: repaired on the dev set, but the written CTC time is supported by this definition
+# (a model family within 0.10 s plus the row's own CTC time), so the rule stops repairing them.
 S13_6_WRITTEN = [30.0, 36.0, 40.0, 41.0, 42.0, 45.4, 50.0]
 S13_6_MODELS = {
     JA: 34.09, EN_LV60: 44.55, EN_XLSR: 44.55, EN_TORCH: 44.61,
@@ -104,124 +113,90 @@ S13_40_MODELS = {
 S13_40_ONSETS = [(241.15, "step"), (241.5, "dip")]
 
 
+class SupportDefinition(unittest.TestCase):
+    def test_tolerance_is_the_consensus_tau(self):
+        self.assertEqual(mc.TAU_SECONDS, 0.10)
+
+    def test_two_families_within_tau_support(self):
+        models = {EN_LV60: 10.05, EN_XLSR: 10.08, MMS: 10.10, JA: 10.3}
+        # en-ctc counts once (two variants), mms is the second family, ja-ctc is out of tolerance
+        self.assertEqual(written_time_support(10.0, models), ("en-ctc", "mms"))
+        self.assertTrue(is_supported(10.0, models))
+
+    def test_two_variants_of_one_family_are_one_source(self):
+        self.assertFalse(is_supported(10.0, {EN_LV60: 10.0, EN_XLSR: 10.01}))
+
+    def test_ctc_current_and_audio_validated_current_are_one_source(self):
+        self.assertEqual(written_time_support(10.0, {}, [10.0, 10.0]), ("ctc-current",))
+        self.assertFalse(is_supported(10.0, {}, [10.0, 10.0]))
+
+    def test_ctc_plus_one_model_family_is_supported(self):
+        self.assertTrue(is_supported(10.0, {MMS: 10.07}, [10.0]))
+        self.assertFalse(is_supported(10.0, {MMS: 10.12}, [10.0]))
+
+    def test_no_threshold_was_added_or_changed(self):
+        table = mc.span_thresholds()
+        for key in ("span_link_seconds", "span_cloud_max_seconds", "span_support_min_models",
+                    "order_support_models", "order_support_tol_seconds", "support_candidate_tol_seconds"):
+            self.assertNotIn(key, table)
+        self.assertEqual(table["span_tau_seconds"], 0.60)
+
+
 class SpanKeepsSupportedWrittenTime(unittest.TestCase):
-    def test_df248_line7_one_cloud_of_four_models_keeps_the_ctc_time(self):
-        # 88.64/88.68 and 89.34/89.56 are 0.66 s apart: one cloud of four against three onset-seated models.
-        self.assertEqual(replacements_only(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS), {})
-
-    def test_df248_line7_is_listed_as_declined_for_review(self):
-        replaced, declined = decide(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS)
+    def test_df248_line7_is_kept_and_the_proposal_becomes_a_suggestion(self):
+        replaced, suggested = decide(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS, ctc=[89.59, 89.59])
         self.assertEqual(replaced, {})
-        self.assertEqual(declined, {6: "written-supported"})
+        self.assertAlmostEqual(suggested[6].seconds, 97.76, delta=0.03)
+        self.assertEqual(suggested[6].old_seconds, 89.59)
 
-    def test_df248_line7_ctc_and_audio_check_agreeing_keep_it_even_without_the_cloud(self):
-        models = {name: value for name, value in DF248_MODELS.items() if value > 90}
-        replaced, declined = decide(DF248_WRITTEN, 6, models, DF248_ONSETS, support={6: True})
-        self.assertEqual(replaced, {})
-        self.assertEqual(declined, {6: "written-supported"})
-        replaced, declined = decide(DF248_WRITTEN, 6, models, DF248_ONSETS, support={6: False})
-        self.assertIn(6, replaced)
-        self.assertEqual(declined, {})
+    def test_df248_line7_without_support_it_is_rewritten_as_in_v1_10(self):
+        replaced, suggested = decide(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS, ctc=[])
+        self.assertAlmostEqual(replaced[6].seconds, 97.76, delta=0.03)
+        self.assertEqual(suggested, {})
+        old = replacements_only(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS)
+        self.assertEqual(old[6].seconds, replaced[6].seconds)
 
-    def test_written_cloud_chains_models_up_to_the_link_distance(self):
-        cloud = mc._written_cloud({name: [0, value, 0][1] for name, value in DF248_MODELS.items()}, 89.59, 0.6)
-        self.assertEqual(sorted(round(value, 2) for _, value in cloud), [88.64, 88.68, 89.34, 89.56])
-        short = mc._written_cloud(S13_6_MODELS, 45.4, 0.6)
-        self.assertEqual(sorted(round(value, 2) for _, value in short), [45.41, 45.43])
-
-    def test_df247_line9_unsupported_written_time_is_still_rescued_and_flagged_by_the_stage(self):
-        replaced, declined = decide(DF247_WRITTEN, 8, DF247_MODELS, [(138.75, "gap")], support={8: False})
+    def test_df247_line9_is_unsupported_and_still_rescued_for_review(self):
+        replaced, suggested = decide(DF247_WRITTEN, 8, DF247_MODELS, [(138.75, "gap")], ctc=[])
         self.assertAlmostEqual(replaced[8].seconds, 138.77, delta=0.05)
         self.assertEqual(replaced[8].old_seconds, 143.26)
-        self.assertEqual(declined, {})
+        self.assertEqual(suggested, {})
         self.assertEqual(FINAL_LINE_TRUST_CLASSIFICATION["F3-span-rescued"], "REVIEW")
 
+    def test_the_old_entry_point_returns_only_replacements(self):
+        self.assertEqual(sorted(replacements_only(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS)), [6])
 
-class ChoirRepairsStillHappen(unittest.TestCase):
+
+class UnsupportedChoirLinesAreStillRepaired(unittest.TestCase):
     def check(self, written, target, models, onsets, expected):
-        for support in (None, {target: False}):
-            replaced, declined = decide(written, target, models, onsets, support=support)
-            self.assertIn(target, replaced, support)
-            self.assertAlmostEqual(replaced[target].seconds, expected, delta=0.02)
-            self.assertEqual(declined, {})
+        replaced, suggested = decide(written, target, models, onsets)
+        self.assertIn(target, replaced)
+        self.assertAlmostEqual(replaced[target].seconds, expected, delta=0.03)
+        self.assertEqual(suggested, {})
 
-    def test_s13_line6_four_model_cloud_beside_a_two_model_ctc_pair(self):
-        self.check(S13_6_WRITTEN, 5, S13_6_MODELS, [(43.45, "dip")], 44.61)
+    def test_s13_line25_cloud_against_a_ctc_time_no_model_supports(self):
+        self.check(S13_25_WRITTEN, 3, S13_25_MODELS, S13_25_ONSETS, 134.9)
 
-    def test_s13_line26_onset_seated_cluster_beside_the_ctc_side(self):
-        self.check(S13_26_WRITTEN, 6, S13_26_MODELS, S13_26_ONSETS, 142.89)
-
-    def test_s13_line40_single_model_at_an_onset_beats_the_ctc_pair(self):
-        self.check(S13_40_WRITTEN, 5, S13_40_MODELS, S13_40_ONSETS, 241.5)
+    def test_s13_line30_six_models_agree_against_the_ctc_time(self):
+        self.check(S13_30_WRITTEN, 3, S13_30_MODELS, [], 168.24)
 
 
-class OrderKeepsSupportedRows(unittest.TestCase):
-    DF70_TIMES = [112.0, 117.32, 115.05, 118.73]
-    DF70_MODELS = {2: {f"m{i}": value for i, value in enumerate([114.9, 114.92, 115.02, 115.04, 115.08, 115.1, 115.1])}}
+class ConflictChoirLinesAreSupportedSoKept(unittest.TestCase):
+    """The rule, applied as defined, stops repairing these dev-set lines (reported as a conflict, not bent)."""
 
-    def test_df70_line15_models_and_ctc_agree_so_the_row_is_not_pushed(self):
-        movable = [False, True, True, True]
-        # the old entry point with no support information pushes it (the base behaviour)
-        self.assertIn(2, enforce_lyric_order(self.DF70_TIMES, movable, self.DF70_MODELS))
-        supported = [
-            order_row_supported(
-                self.DF70_TIMES[i], [("ctc-current", self.DF70_TIMES[i])], self.DF70_MODELS.get(i, {}).values()
-            )
-            for i in range(4)
-        ]
-        self.assertEqual(supported, [False, False, True, False])
-        replaced, declined = enforce_lyric_order_ex(self.DF70_TIMES, movable, self.DF70_MODELS, None, (), None, supported)
-        self.assertEqual((replaced, declined), ({}, [2]))
+    def check(self, written, target, models, onsets):
+        replaced, suggested = decide(written, target, models, onsets)
+        self.assertEqual(replaced, {})
+        self.assertIn(target, suggested)
 
-    def test_df70_line14_override_is_not_reverted_its_earlier_time_has_no_support(self):
-        # 14's ctc-current is 106.71 with no second source and no model near it; reviewed time is the override's 117.32
-        prior = candidate_support(106.71, [("ctc-current", 106.71), ("ctc-nearby-phonetic-peak", 106.57)])
-        self.assertFalse(prior)
-        replaced, declined = enforce_lyric_order_ex(
-            self.DF70_TIMES, [False, True, True, True], None, None, (), None, [False, False, True, False]
-        )
-        self.assertEqual(questioned_overrides(self.DF70_TIMES, {1}, replaced, declined, {1: prior}), [])
+    def test_s13_line6(self):
+        self.check(S13_6_WRITTEN, 5, S13_6_MODELS, [(43.45, "dip")])
 
-    def test_df40_line46_is_kept_and_line45_stays_because_its_ctc_time_is_unsupported(self):
-        times = [119.0, 123.175, 122.73, 124.0]
-        models = {2: {f"m{i}": v for i, v in enumerate([122.72, 122.73, 122.73, 122.78, 124.06, 125.12, 126.08])}}
-        supported = [order_row_supported(t, [("ctc-current", t)], models.get(i, {}).values()) for i, t in enumerate(times)]
-        self.assertEqual(supported, [False, False, True, False])
-        replaced, declined = enforce_lyric_order_ex(times, [True] * 4, models, None, (), None, supported)
-        self.assertEqual((replaced, declined), ({}, [2]))
-        prior = candidate_support(120.27, [("ctc-current", 120.27), ("ctc-opening-local-retry", 119.49)])
-        self.assertFalse(prior)
-        self.assertEqual(questioned_overrides(times, {1}, replaced, declined, {1: prior}), [])
+    def test_s13_line26(self):
+        self.check(S13_26_WRITTEN, 6, S13_26_MODELS, S13_26_ONSETS)
 
-    def test_df22_line2_override_is_reverted_when_its_ctc_time_is_supported(self):
-        times = [2.0, 7.41, 5.82, 9.5]
-        models = {2: {f"m{i}": v for i, v in enumerate([5.36, 5.38, 5.82, 5.82, 5.82, 5.84, 5.84])}}
-        supported = [order_row_supported(t, [("ctc-current", t)], models.get(i, {}).values()) for i, t in enumerate(times)]
-        replaced, declined = enforce_lyric_order_ex(times, [True] * 4, models, None, (), None, supported)
-        self.assertEqual((replaced, declined), ({}, [2]))
-        prior = candidate_support(4.9, [
-            ("ctc-current", 4.9), ("ctc-local-window", 4.9), ("ctc-local-window-wide", 4.9),
-            ("ctc-first-token-posterior", 4.82),
-        ])
-        self.assertTrue(prior)
-        self.assertEqual(questioned_overrides(times, {1}, replaced, declined, {1: prior}), [1])
-
-    def test_a_pushed_row_without_support_is_still_pushed(self):
-        times = [10, 20, 5, 30]
-        replaced, declined = enforce_lyric_order_ex(times, [True] * 4, None, None, (), None, [False] * 4)
-        self.assertIn(2, replaced)
-        self.assertEqual(declined, [])
-
-    def test_support_needs_the_ctc_time_and_three_models(self):
-        near = [114.9, 115.0, 115.1]
-        self.assertTrue(order_row_supported(115.05, [("ctc-current", 115.05)], near))
-        self.assertFalse(order_row_supported(115.05, [("ctc-current", 115.05)], near[:2]))
-        self.assertFalse(order_row_supported(115.05, [("ctc-current", 117.0)], near))
-        self.assertFalse(order_row_supported(115.05, [("audio-validated-current", 115.05)], near))
-
-    def test_supported_cardinality_is_checked(self):
-        with self.assertRaises(ValueError):
-            enforce_lyric_order_ex([1, 2, 3], [True] * 3, None, None, (), None, [True])
+    def test_s13_line40(self):
+        self.check(S13_40_WRITTEN, 5, S13_40_MODELS, S13_40_ONSETS)
 
 
 def _candidate(source, seconds, cid):
@@ -232,7 +207,9 @@ def _decision(index, seconds, source, status="provisional_unresolved", rejected=
     return SimpleNamespace(
         written_time=canonicalize_lrc_time(seconds), status=status,
         candidate=_candidate(source, seconds, f"c{index}"),
-        rejected_candidates=tuple(SimpleNamespace(candidate=_candidate(s, t, f"r{index}{n}")) for n, (s, t) in enumerate(rejected)),
+        rejected_candidates=tuple(
+            SimpleNamespace(candidate=_candidate(s, t, f"r{index}{n}")) for n, (s, t) in enumerate(rejected)
+        ),
         replaced_candidate=_candidate(*replaced, f"p{index}") if replaced else None,
         selection_revision=1, timestamp_revision=1, timing_evidence_revision=1,
     )
@@ -254,65 +231,82 @@ def run_order_stage(decisions, report):
         return asr_backends._enforce_timing_order(state, report, None, args)
 
 
-class OrderRuntime(unittest.TestCase):
-    def test_df70_supported_row_stays_and_is_listed_as_declined(self):
-        models = {"2": {f"m{i}": v for i, v in enumerate([114.9, 114.92, 115.02, 115.04, 115.08, 115.1, 115.1])}}
-        decisions = [
-            _decision(0, 112.0, "ctc-current"),
-            _decision(1, 117.32, "multi-model-consensus", replaced=("ctc-current", 106.71)),
-            _decision(2, 115.05, "ctc-current", rejected=[("audio-validated-current", 115.05)]),
-            _decision(3, 118.73, "ctc-current"),
-        ]
-        report = {"multimodel_consensus": {"model_outputs": models, "overrides": [{"entry_index": 1}]}}
-        result = run_order_stage(decisions, report)
-        self.assertEqual([d.written_time.seconds for d in result.decisions], [112.0, 117.32, 115.05, 118.73])
-        self.assertEqual(report["order_enforcement"]["declined_entries"], [3])
-        self.assertEqual(report["order_enforcement"]["entries"], [])
-        self.assertEqual(report["order_enforcement"]["reverted_overrides"], [])
+def models_of(values):
+    return dict(zip([EN_LV60, EN_XLSR, EN_TORCH, JA, MMS, MMS1B_ENG, MMS1B_JPN], values))
 
-    def test_df22_wrong_override_is_reverted_and_the_supported_row_stays(self):
-        models = {"2": {f"m{i}": v for i, v in enumerate([5.36, 5.38, 5.82, 5.82, 5.82, 5.84, 5.84])}}
-        decisions = [
-            _decision(0, 2.0, "ctc-current"),
-            _decision(1, 7.41, "multi-model-consensus", replaced=("ctc-current", 4.9),
-                      rejected=[("ctc-local-window", 4.9), ("ctc-local-window-wide", 4.9)]),
-            _decision(2, 5.82, "ctc-current", rejected=[("audio-validated-current", 5.82)]),
-            _decision(3, 9.5, "ctc-current"),
-        ]
-        report = {"multimodel_consensus": {"model_outputs": models, "overrides": [{"entry_index": 1}]}}
-        result = run_order_stage(decisions, report)
-        self.assertEqual([d.written_time.seconds for d in result.decisions], [2.0, 4.9, 5.82, 9.5])
-        self.assertEqual(report["order_enforcement"]["reverted_overrides"], [2])
-        self.assertEqual(report["order_enforcement"]["declined_entries"], [])
-        # the reverted row displaces the consensus candidate back to its ctc-current: one ctc-current stays
-        # in the row (a third candidate stacked on the consensus row made R2 skip the song, exit 3)
-        self.assertEqual(result.decisions[1].replaced_candidate.source, "ctc-current")
-        self.assertEqual(result.decisions[1].candidate.source, "order-enforcement")
 
-    def test_a_row_without_model_support_is_pushed_as_before(self):
-        decisions = [_decision(i, t, "ctc-current") for i, t in enumerate([10, 20, 5, 30])]
+# first-pass model times of the pushed row, as stored in the CC2 reports
+DF70_15 = models_of([115.099, 115.079, 115.099, 114.899, 115.039, 115.019, 114.919])
+DF22_3 = models_of([5.384, 5.824, 5.844, 5.824, 5.824, 5.364, 5.844])
+DF40_46 = models_of([124.056, 125.117, 122.775, 122.735, 122.715, 126.078, 122.735])
+
+
+class OrderKeepsSupportedRows(unittest.TestCase):
+    def run_case(self, times, models, overridden_prior):
+        decisions = [_decision(0, times[0], "ctc-current", status="selected_valid"),
+                     _decision(1, times[1], "multi-model-consensus", replaced=("ctc-current", overridden_prior)),
+                     _decision(2, times[2], "ctc-current", rejected=[("audio-validated-current", times[2])]),
+                     _decision(3, times[3], "ctc-current")]
+        report = {"multimodel_consensus": {"model_outputs": {"2": models}, "overrides": [{"entry_index": 1}]}}
+        return run_order_stage(decisions, report), report
+
+    def check_kept(self, times, models, prior, proposed_min):
+        result, report = self.run_case(times, models, prior)
+        self.assertEqual([d.written_time.seconds for d in result.decisions], times)
+        stage = report["order_enforcement"]
+        self.assertEqual(stage["entries"], [])
+        self.assertEqual(stage["reverted_overrides"], [])
+        self.assertEqual(stage["suggested_entries"], [3])
+        self.assertGreaterEqual(stage["suggestions"][0]["suggested_seconds"], proposed_min)
+        self.assertEqual(stage["suggestions"][0]["kept_seconds"], times[2])
+
+    def test_df70_line15_is_kept(self):
+        self.check_kept([99.31, 117.32, 115.05, 118.73], DF70_15, 106.71, 117.0)
+
+    def test_df22_line3_is_kept_and_the_predecessor_override_is_not_reverted(self):
+        self.check_kept([0.84, 7.41, 5.82, 13.0], DF22_3, 4.9, 7.4)
+
+    def test_df40_line46_is_kept(self):
+        self.check_kept([117.83, 123.17, 122.73, 125.23], DF40_46, 120.27, 123.1)
+
+    def test_supported_row_written_time_equals_the_stage_off_output(self):
+        times = [0.84, 7.41, 5.82, 13.0]
+        result, _ = self.run_case(times, DF22_3, 4.9)
+        off_decisions = [_decision(i, t, "ctc-current") for i, t in enumerate(times)]
+        off_report = {}
+        with mock.patch.object(asr_backends, "replace", _fake_replace):
+            off = asr_backends._enforce_timing_order(
+                SimpleNamespace(decisions=tuple(off_decisions), written_times=(), audits=()),
+                off_report, None, argparse.Namespace(order_enforcement="off", span_rescue="on"),
+            )
+        self.assertEqual(
+            [d.written_time.seconds for d in result.decisions], [d.written_time.seconds for d in off.decisions]
+        )
+
+    def test_a_row_with_only_its_ctc_time_is_pushed_as_before(self):
+        # Choir s13 lines 33/34: their CTC times agree with no model
+        decisions = [_decision(i, t, "ctc-current") for i, t in enumerate([180.0, 171.33, 173.35, 190.0])]
         report = {}
         result = run_order_stage(decisions, report)
         values = [d.written_time.seconds for d in result.decisions]
         self.assertTrue(all(b >= a for a, b in zip(values, values[1:])))
-        self.assertEqual(report["order_enforcement"]["entries"], [3])
-        self.assertEqual(report["order_enforcement"]["declined_entries"], [])
+        self.assertEqual(report["order_enforcement"]["entries"], [2, 3])
+        self.assertEqual(report["order_enforcement"]["suggested_entries"], [])
+
+    def test_the_base_entry_point_still_pushes_every_violator(self):
+        replaced = mc.enforce_lyric_order([99.31, 117.32, 115.05, 118.73], [True] * 4, {2: DF70_15})
+        self.assertIn(2, replaced)
+        applied, suggested = mc.split_supported(replaced, [False, False, True, False])
+        self.assertEqual((applied, sorted(suggested)), ({}, [2]))
 
 
-class SpanRuntimeAndFlags(unittest.TestCase):
-    def test_decision_candidates_collects_selected_displaced_and_rejected(self):
-        decision = _decision(0, 5.0, "span-rescue", rejected=[("audio-validated-current", 4.9)], replaced=("ctc-current", 4.9))
-        self.assertEqual(
-            asr_backends._decision_candidates(decision),
-            [("span-rescue", 5.0), ("ctc-current", 4.9), ("audio-validated-current", 4.9)],
-        )
-
+class FlagsAndReviewPage(unittest.TestCase):
     def test_new_flags_need_review(self):
-        for flag in ("F3-span-declined", "F3-order-declined"):
+        for flag in ("F3-span-suggested", "F3-order-suggested"):
             self.assertEqual(FINAL_LINE_TRUST_CLASSIFICATION[flag], "REVIEW")
             self.assertTrue(self_check_flags_require_review([flag]))
 
-    def test_self_check_flags_declined_rows(self):
+    def test_self_check_flags_suggested_rows(self):
         n = 4
         entries = [SimpleNamespace(lines=[f"line {i}"], alignment_text=f"line {i}") for i in range(n)]
         times = [10.0, 20.0, 30.0, 40.0]
@@ -322,31 +316,62 @@ class SpanRuntimeAndFlags(unittest.TestCase):
         ])
         report = {
             "assignments": [{"entry": i + 1} for i in range(n)],
-            "order_enforcement": {"entries": [], "declined_entries": [3]},
-            "span_rescue": {"entries": [], "declined_entries": [2]},
+            "order_enforcement": {"entries": [], "suggested_entries": [3]},
+            "span_rescue": {"entries": [], "suggested_entries": [2]},
         }
         check = central_commit.compute_final_timing_self_check(report, state, entries)
-        self.assertIn("F3-span-declined", check["flags_by_entry"]["2"])
-        self.assertIn("F3-order-declined", check["flags_by_entry"]["3"])
+        self.assertIn("F3-span-suggested", check["flags_by_entry"]["2"])
+        self.assertIn("F3-order-suggested", check["flags_by_entry"]["3"])
         self.assertNotIn("1", check["flags_by_entry"])
 
-    def test_thresholds_are_recorded(self):
-        table = mc.span_thresholds()
-        for key in ("span_link_seconds", "span_cloud_max_seconds", "span_support_min_models",
-                    "order_support_models", "order_support_tol_seconds"):
-            self.assertIn(key, table)
+    def test_suggestion_text_names_the_time_and_says_nothing_was_changed(self):
+        detail = review_presentation.reason_detail(
+            ["F3-span-suggested"], suggested_seconds=97.76,
+        )
+        self.assertEqual(detail["kind"], review_presentation.KIND_DETECTED)
+        self.assertEqual(detail["text"], "建議時間 01:37.76，原時間有模型支持，未自動修改。")
+
+    def test_suggested_line_is_never_low_risk_even_when_every_source_agrees(self):
+        assignment = {
+            "candidates": [{"source": f"s{i}", "time": 89.59, "score": 1.0} for i in range(7)],
+        }
+        self.assertEqual(review_presentation.classify_risk(assignment, ["review-required"], 8959)[0], "low")
+        self.assertEqual(
+            review_presentation.classify_risk(assignment, ["F3-span-suggested"], 8959), ("normal", "stage-suggestion")
+        )
+        self.assertEqual(
+            review_presentation.classify_risk(assignment, ["F3-order-suggested"], 8959), ("normal", "stage-suggestion")
+        )
+
+    def test_server_reads_the_suggested_time_from_the_stage_report(self):
+        report = {
+            "span_rescue": {"suggestions": [{"entry": 7, "suggested_seconds": 97.763}]},
+            "order_enforcement": {"suggestions": [{"entry": 15, "suggested_seconds": 117.67}]},
+        }
+        self.assertEqual(review_server._stage_suggestion(report, 7), 97.763)
+        self.assertEqual(review_server._stage_suggestion(report, 15), 117.67)
+        self.assertIsNone(review_server._stage_suggestion(report, 3))
+
+    def test_page_labels_the_suggestion_codes_and_ranks_them_as_stage_moves(self):
+        page_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_page", "index.html")
+        with open(page_path, encoding="utf-8") as handle:
+            page = handle.read()
+        for code in ("F3-span-suggested", "F3-order-suggested"):
+            self.assertIn("'%s':'" % code, page)
+            self.assertIn("'%s'" % code, page.split("const MOVED_CODES", 1)[1].split("\n", 1)[0])
+        self.assertIn("未自動修改", page)
 
 
-class OutputGuardKeepsDeclinedRows(unittest.TestCase):
+class OutputGuardKeepsSuggestedRows(unittest.TestCase):
     def report(self):
         with open(_REPORT_FIXTURE, encoding="utf-8") as handle:
             return copy.deepcopy(json.load(handle))
 
-    def test_declined_row_is_not_forced_to_its_predecessor(self):
+    def test_suggested_row_is_not_forced_to_its_predecessor(self):
         report = self.report()
         times = [canonicalize_lrc_time(a["timestamp"]) for a in report["assignments"]]
         times[5] = canonicalize_lrc_time(times[4].seconds - 1.0)
-        report["order_enforcement"] = {"entries": [], "status": "ordered", "declined_entries": [6]}
+        report["order_enforcement"] = {"entries": [], "status": "ordered", "suggested_entries": [6]}
         fixed = auto_lrc._final_output_order_guard(report, tuple(times), argparse.Namespace(order_enforcement="on"))
         self.assertEqual([t.seconds for t in fixed], [t.seconds for t in times])
         self.assertNotIn("order_enforcement_output_guard", report)
@@ -355,7 +380,7 @@ class OutputGuardKeepsDeclinedRows(unittest.TestCase):
         report = self.report()
         times = [canonicalize_lrc_time(a["timestamp"]) for a in report["assignments"]]
         times[5] = canonicalize_lrc_time(times[4].seconds - 1.0)
-        report["order_enforcement"] = {"entries": [], "status": "ordered", "declined_entries": [9]}
+        report["order_enforcement"] = {"entries": [], "status": "ordered", "suggested_entries": [9]}
         fixed = auto_lrc._final_output_order_guard(report, tuple(times), argparse.Namespace(order_enforcement="on"))
         self.assertEqual(fixed[5].seconds, times[4].seconds)
 

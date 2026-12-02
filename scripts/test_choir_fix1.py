@@ -163,10 +163,7 @@ def _decisions(times, statuses, replaced=None):
     for index, (seconds, status) in enumerate(zip(times, statuses)):
         before = None
         if replaced and index in replaced:
-            before = SimpleNamespace(
-                written_time=canonicalize_lrc_time(replaced[index]),
-                candidate_id=f"p{index}", source="ctc-current",
-            )
+            before = SimpleNamespace(written_time=canonicalize_lrc_time(replaced[index]))
         out.append(SimpleNamespace(
             written_time=canonicalize_lrc_time(seconds), status=status,
             candidate=SimpleNamespace(candidate_id=f"c{index}"),

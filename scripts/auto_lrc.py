@@ -2555,7 +2555,7 @@ def _final_output_order_guard(
     # and models; sung order differs from lyric order) stay where they are.
     stage = report.get("order_enforcement")
     kept = {
-        entry for entry in ((stage or {}).get("declined_entries") or ())
+        entry for entry in ((stage or {}).get("suggested_entries") or ())
         if isinstance(entry, int)
     } if isinstance(stage, dict) else set()
     for index in range(1, len(fixed)):
