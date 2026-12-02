@@ -27,6 +27,7 @@ import lrc_review_tsv
 import lyrics_tag_export
 import harmony_candidates
 import paren_flag_marks
+import review_checklist
 import review_hot_update
 import review_peaks
 import review_presentation
@@ -2810,8 +2811,12 @@ def _song_files(song):
 
 
 class ReviewStore:
-    def __init__(self, report_dir, targets, read_only=False, scan_report_dir=True):
+    def __init__(self, report_dir, targets, read_only=False, scan_report_dir=True, checklist=None, checklist_statuses=None):
         self.report_dir = pathlib.Path(report_dir).expanduser().resolve()
+        self.checklist_path = pathlib.Path(checklist).expanduser() if checklist else None
+        self.checklist_statuses = tuple(checklist_statuses) if checklist_statuses else review_checklist.SHOWN_STATUSES
+        self.checklist_notice = ""  # the page banner: what the checklist hid, or why it was ignored
+        self._checklist_logged = None
         self.targets = list(targets)
         self.scan_report_dir = bool(scan_report_dir)
         self.read_only = bool(read_only)
@@ -2853,6 +2858,8 @@ class ReviewStore:
                 seen[str(folder)] = "unreadable"
 
         listing(self.report_dir, (".align-report.json", ".review.tsv"))
+        if self._checklist_active():
+            stat(self.checklist_path)  # editing the checklist moves the baseline, so the next poll reloads
         folders = set()
         for raw in self.targets:
             path = pathlib.Path(raw).expanduser()
@@ -2977,8 +2984,9 @@ class ReviewStore:
                         by_folder.setdefault(folder_key(song[field]), set()).add(index)
             report_folder = os.path.normcase(os.path.realpath(str(self.report_dir))).casefold()
             neighbours = {}
+            checklist_key = str(self.checklist_path) if self._checklist_active() else None
             for key in changed:
-                if key not in owners:
+                if key not in owners and key != checklist_key:
                     folder = folder_key(key)
                     if folder != report_folder and folder in by_folder:
                         neighbours[key] = by_folder[folder]
@@ -3079,6 +3087,52 @@ class ReviewStore:
         self.songs, self.excluded = songs, excluded
         self.epoch += 1
 
+    def _checklist_active(self):
+        """The checklist filters only the plain report-folder review: a dragged file or folder shows exactly what was asked for."""
+        return self.checklist_path is not None and self.scan_report_dir and not self.targets
+
+    def _log_checklist(self, text):
+        if text == self._checklist_logged:
+            return
+        self._checklist_logged = text
+        try:
+            line = "%s checklist %s" % (datetime.now(timezone.utc).isoformat(timespec="seconds"), text)
+            with open(self.report_dir.parent / "review-server.log", "a", encoding="utf-8", newline="\n") as handle:
+                handle.write(line + "\n")
+        except OSError:
+            pass
+
+    def _apply_checklist(self, reports, parsed):
+        """Keep the reports whose song the checklist lists as 未審/LOSS; ``(kept, hidden)``. Reads the checklist anew each load
+        (a poll that saw it change), and shows everything when it cannot be trusted. Nothing on disk changes."""
+        if not self._checklist_active():
+            self.checklist_notice = ""
+            return reports, []
+        names = "/".join(self.checklist_statuses)
+        info = review_checklist.load(self.checklist_path, self.checklist_statuses)
+        if not info["ok"]:
+            text = "清單檔 %s 無法使用：%s，已顯示全部歌曲" % (self.checklist_path.name, info["reason"])
+            self.checklist_notice = text
+            self._log_checklist("WARN " + text)
+            return reports, []
+        kept, hidden, seen = [], [], set()
+        for path in reports:
+            data = parsed.get(path)
+            key = review_checklist.audio_key(data.get("audio_path")) if isinstance(data, dict) else None
+            if key is not None:
+                seen.add(key)
+            (kept if key in info["shown"] else hidden).append(path)
+        missing = [info["titles"][key] for key in sorted(info["shown"]) if key not in seen]
+        text = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, len(kept), len(hidden))
+        banner = text
+        if missing:
+            line = "%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))
+            text += "；" + line
+            banner += "；" + "%s 但沒有報告: %d (%s%s)" % (names, len(missing), "、".join(missing[:5]), "…" if len(missing) > 5 else "")
+        self.checklist_notice = banner
+        self._log_checklist(text)
+        return kept, hidden
+
     def _step_aside(self):
         """Between two reports of a rescan: an export in flight goes first (the rescan resumes when it is done), and a short nap
         leaves the GIL to request threads, whose many small disk calls would otherwise each wait for a whole slice."""
@@ -3107,6 +3161,9 @@ class ReviewStore:
         reports, excluded = _report_files(
             self.targets, self.report_dir, scan_report_dir=self.scan_report_dir, anchors=anchors, cache=parsed
         )
+        reports, hidden = self._apply_checklist(reports, parsed)
+        if hidden:
+            excluded = sorted(excluded + hidden, key=lambda item: item.name.casefold())
         self.reload_progress["total"] = len(reports)
         for path in reports:
             self._step_aside()
@@ -3339,7 +3396,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                 return
             store = self.server.store
             generation = store.refresh_if_changed()
-            payload = {"generation": generation, "port_notice": getattr(self.server, "port_notice", "")}
+            payload = {"generation": generation, "port_notice": getattr(self.server, "port_notice", ""), "checklist_notice": store.checklist_notice}
             payload.update(self._hot_fields())
             since = urllib.parse.parse_qs(parsed.query).get("since", [""])[0]
             if since.isdigit() and int(since) != generation:
@@ -3831,7 +3888,7 @@ def bind_server(port, handler=None):
     return server
 
 
-def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=False, dump_summary=False, targets_file=None, remote_hosts=None):
+def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=False, dump_summary=False, targets_file=None, remote_hosts=None, checklist=None, checklist_statuses=None):
     remote_hosts = review_remote.parse_remote_hosts(remote_hosts or ())  # also reads LRC_REVIEW_REMOTE_HOSTS; a bad name stops the start before anything is bound
     report_dir = pathlib.Path(report_dir).expanduser().resolve() if report_dir else runtime_paths.reports_dir()
     explicit_targets = bool(targets) or targets_file is not None
@@ -3848,7 +3905,8 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
                 webbrowser.open(existing["url"])
                 time.sleep(3)  # long enough to read the line before a launcher window closes
             return None
-    store = ReviewStore(report_dir, target_list, read_only=read_only, scan_report_dir=not explicit_targets)
+    store = ReviewStore(report_dir, target_list, read_only=read_only, scan_report_dir=not explicit_targets,
+                        checklist=None if explicit_targets else checklist, checklist_statuses=checklist_statuses)
     # The 220 loaded songs are a few million long-lived objects: a full garbage collection that lands inside an export or a page
     # request freezes the whole server for most of a second. Moving them out of the collector's sight keeps those pauses away.
     gc.collect()
@@ -3933,8 +3991,15 @@ def main():
     parser.add_argument("--targets-file", type=pathlib.Path)
     parser.add_argument("--remote-host", action="append", default=[], metavar="NAME[:PORT]",
                         help="allow remote requests that name this Host (a tailnet name behind `tailscale serve`); repeatable; also LRC_REVIEW_REMOTE_HOSTS")
+    parser.add_argument("--checklist", type=pathlib.Path, metavar="PATH",
+                        help="a DF_checklist.md: list only the songs it marks 未審 or LOSS (a dragged file or folder bypasses it); also LRC_REVIEW_CHECKLIST")
+    parser.add_argument("--checklist-status", action="append", default=[], metavar="STATUS[,STATUS]",
+                        help="which checklist statuses stay listed (default: %s)" % ",".join(review_checklist.SHOWN_STATUSES))
     args = parser.parse_args()
-    return run_server(args.targets, args.report_dir, args.port, args.no_browser, args.read_only, args.dump_summary, args.targets_file, args.remote_host)
+    checklist = args.checklist or (os.environ.get("LRC_REVIEW_CHECKLIST") or None)
+    statuses = [part.strip() for item in args.checklist_status for part in item.split(",") if part.strip()]
+    return run_server(args.targets, args.report_dir, args.port, args.no_browser, args.read_only, args.dump_summary, args.targets_file, args.remote_host,
+                      checklist=checklist, checklist_statuses=statuses or None)
 
 
 if __name__ == "__main__":

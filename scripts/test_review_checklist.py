@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import review_checklist
+import review_server
+
+HEADER = "# DF 審核 checklist\n\n| # | 完成 | 狀態 | 歌曲 | 專輯資料夾 | 備註 |\n|---|---|---|---|---|---|\n"
+
+
+def row(number, status, title, album, note=""):
+    done = "☑" if status in ("PASS", "CHECKED") else "☐"
+    return f"| {number} | {done} | {status} | {title} | {album} | {note} |\n"
+
+
+class ParserTests(unittest.TestCase):
+    def test_bom_marks_trailing_space_and_fullwidth(self) -> None:
+        text = "\ufeff" + HEADER + row(1, "未審", "Mas？uerade ", "Album A ") + row(2, "PASS", "Song B", "Album B")
+        parsed = review_checklist.parse(text)
+        self.assertEqual(parsed["table_rows"], 2)
+        self.assertEqual(parsed["parsed_rows"], 2)
+        keys = {key: status for key, _title, status in parsed["rows"]}
+        self.assertEqual(keys[review_checklist.key_of("album a", "Mas?uerade")], "未審")
+        self.assertEqual(keys[review_checklist.audio_key(r"D:\Music\Album A\Mas?uerade.flac")], "未審")
+        self.assertEqual(review_checklist.audio_key(r"D:\Music\Album A\Mas？uerade.flac"), review_checklist.key_of("Album A", "Mas?uerade"))
+
+    def test_pipe_in_title_and_in_note(self) -> None:
+        text = HEADER + row(1, "未審", "A | B", "Album", "x") + "| 2 | ☐ | LOSS | Plain | Album 2 | note | with pipe |\n"
+        keys = {key for key, _title, _status in review_checklist.parse(text)["rows"]}
+        self.assertIn(review_checklist.key_of("Album", "A | B"), keys)
+        self.assertIn(review_checklist.key_of("Album 2", "Plain"), keys)
+
+    def test_header_separator_and_prose_are_not_rows(self) -> None:
+        parsed = review_checklist.parse(HEADER + "some prose | with a pipe\n")
+        self.assertEqual((parsed["rows"], parsed["table_rows"]), ([], 0))
+
+    def test_status_column_with_checkbox_text(self) -> None:
+        parsed = review_checklist.parse(HEADER + "| 1 | ☐ | ☐ 未審 | T | A | |\n")
+        self.assertEqual(parsed["rows"][0][2], "未審")
+
+
+class StoreBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.reports = self.root / "outputs" / "reports"
+        self.reports.mkdir(parents=True)
+        self.music = self.root / "music"
+        self.checklist = self.root / "DF_checklist.md"
+        patcher = mock.patch.dict(os.environ, {"LRC_EXPORT_ARCHIVE_DIR": "off"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def report(self, album, stem, name=None, folder=None):
+        audio = self.music / album / (stem + ".flac")
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"x")
+        lrc = audio.with_suffix(".lrc")
+        lrc.write_bytes(b"[00:01.00]one\n")
+        data = {"audio_path": str(audio), "output_path": str(lrc), "timing_entries": 1, "duration_seconds": 10.0,
+                "assignments": [{"entry": 1, "lrc_tag": "[00:01.00]", "review_required": True, "verification_status": "review-required", "candidates": []}]}
+        target = (folder or self.reports)
+        target.mkdir(parents=True, exist_ok=True)
+        path = target / ((name or stem) + ".align-report.json")
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def write_checklist(self, *rows, bom=True):
+        text = HEADER + "".join(rows)
+        self.checklist.write_bytes((("\ufeff" if bom else "") + text).replace("\n", "\r\n").encode("utf-8"))
+
+    def store(self, **kw):
+        return review_server.ReviewStore(self.reports, kw.pop("targets", []), checklist=kw.pop("checklist", self.checklist), **kw)
+
+    def names(self, store):
+        return sorted(song["song"] for song in store.songs)
+
+    def bump(self):
+        info = self.checklist.stat()
+        os.utime(self.checklist, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+
+    def standard(self):
+        self.report("Album A", "01 Mas？uerade", "mas--a1")
+        self.report("ツユ - 雨模様", "01. 雨模様", "01. 雨模様--879e1cc984")
+        self.report("Album C", "03 Lost Song", "lost--c3")
+        self.report("Album D", "unlisted", "unlisted--d4")
+        self.report("lyricsee", "DEAREST DROP", "DEAREST DROP--a48d", folder=self.reports / "lyricsee_20261007_traditional")
+        self.write_checklist(row(1, "未審", "01 Mas?uerade ", "Album A"), row(2, "PASS", "01. 雨模様", "ツユ - 雨模様"),
+                             row(3, "LOSS", "03 Lost Song", "Album C"), row(4, "未審", "Never Aligned", "Album E"))
+
+
+class FilterTests(StoreBase):
+    def test_only_unreviewed_and_loss_are_listed(self) -> None:
+        self.standard()
+        store = self.store()
+        self.assertEqual(len(store.songs), 2)
+        listed = {Path(song["report"]).name for song in store.songs}
+        self.assertEqual(listed, {"mas--a1.align-report.json", "lost--c3.align-report.json"})
+        hidden = {path.name for path in store.excluded}
+        self.assertEqual(hidden, {"01. 雨模様--879e1cc984.align-report.json", "unlisted--d4.align-report.json", "DEAREST DROP--a48d.align-report.json"})
+
+    def test_no_report_notice_in_banner_and_log(self) -> None:
+        self.standard()
+        store = self.store()
+        self.assertIn("未審/LOSS 但沒有報告: 1 (Never Aligned)", store.checklist_notice)
+        log = (self.reports.parent / "review-server.log").read_text(encoding="utf-8")
+        self.assertIn("未審/LOSS 但沒有報告: 1 (Never Aligned)", log)
+
+    def test_status_edit_hides_and_restores_on_poll(self) -> None:
+        self.standard()
+        store = self.store()
+        self.assertEqual(len(store.songs), 2)
+        generation = store.generation
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade ", "Album A"), row(3, "LOSS", "03 Lost Song", "Album C"))
+        self.bump()
+        self.assertNotEqual(store.refresh_if_changed(), generation)
+        self.assertEqual([Path(s["report"]).name for s in store.songs], ["lost--c3.align-report.json"])
+        self.assertEqual(store.changes_since(generation)[0], "full")
+        self.write_checklist(row(1, "未審", "01 Mas？uerade ", "Album A"), row(3, "LOSS", "03 Lost Song", "Album C"))
+        self.bump()
+        store.refresh_if_changed()
+        self.assertEqual(len(store.songs), 2)
+        self.assertEqual(store.refresh_if_changed(), store.generation)  # nothing moved since: no reload
+
+    def test_checklist_next_to_songs_still_forces_a_full_reload(self) -> None:
+        self.music.mkdir(parents=True)
+        self.checklist = self.music / "Album A" / "DF_checklist.md"  # a checklist inside an audio folder must not be taken for a neighbour file
+        self.checklist.parent.mkdir(parents=True)
+        self.report("Album A", "01 Mas？uerade", "mas--a1")
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade", "Album A"))
+        store = self.store()
+        self.assertEqual(store.songs, [])
+        self.write_checklist(row(1, "未審", "01 Mas？uerade", "Album A"))
+        self.bump()
+        store.refresh_if_changed()
+        self.assertEqual(len(store.songs), 1)
+
+    def test_status_override(self) -> None:
+        self.standard()
+        store = self.store(checklist_statuses=["PASS"])
+        self.assertEqual([Path(s["report"]).name for s in store.songs], ["01. 雨模様--879e1cc984.align-report.json"])
+
+    def test_missing_checklist_shows_everything_with_warning(self) -> None:
+        self.standard()
+        self.checklist.unlink()
+        store = self.store()
+        self.assertEqual(len(store.songs), 5)
+        self.assertIn("已顯示全部歌曲", store.checklist_notice)
+        self.assertIn("WARN", (self.reports.parent / "review-server.log").read_text(encoding="utf-8"))
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade ", "Album A"))  # appears later: the poll applies it
+        store.refresh_if_changed()
+        self.assertEqual(len(store.songs), 0)
+        self.assertEqual(store.checklist_notice.startswith("清單檔"), False)
+
+    def test_garbage_and_mostly_unparsed_files_fall_back(self) -> None:
+        self.standard()
+        self.checklist.write_text("nothing useful here\n\x00\x01", encoding="utf-8")
+        self.assertEqual(len(self.store().songs), 5)
+        self.checklist.write_text(HEADER + row(1, "未審", "01 Mas？uerade", "Album A") + "".join(f"| x{n} | ☐ | PASS | T{n} | A |\n" for n in range(5)), encoding="utf-8")
+        store = self.store()
+        self.assertEqual(len(store.songs), 5)
+        self.assertIn("1/6", store.checklist_notice)
+        self.checklist.write_bytes(b"\xff\xfe\x00bad")
+        self.assertEqual(len(self.store().songs), 5)
+
+    def test_explicit_targets_bypass_the_filter(self) -> None:
+        self.standard()
+        hidden = self.reports / "01. 雨模様--879e1cc984.align-report.json"
+        store = review_server.ReviewStore(self.reports, [hidden], scan_report_dir=False, checklist=self.checklist)
+        self.assertEqual(len(store.songs), 1)
+        self.assertEqual(store.checklist_notice, "")
+        folder = review_server.ReviewStore(self.reports, [self.reports], scan_report_dir=False, checklist=self.checklist)
+        self.assertEqual(len(folder.songs), 5)  # a dragged folder lists everything it holds, unfiltered
+
+    def test_main_passes_the_option_and_the_environment(self) -> None:
+        with mock.patch.object(review_server, "run_server") as run:
+            with mock.patch.object(sys, "argv", ["review_server.py", "--checklist", "x.md", "--checklist-status", "未審,PASS"]):
+                review_server.main()
+            self.assertEqual(run.call_args.kwargs["checklist"], Path("x.md"))
+            self.assertEqual(run.call_args.kwargs["checklist_statuses"], ["未審", "PASS"])
+            with mock.patch.dict(os.environ, {"LRC_REVIEW_CHECKLIST": "env.md"}), mock.patch.object(sys, "argv", ["review_server.py"]):
+                review_server.main()
+            self.assertEqual(run.call_args.kwargs["checklist"], "env.md")
+            self.assertIsNone(run.call_args.kwargs["checklist_statuses"])
+
+
+class HttpLoopTests(StoreBase):
+    def get(self, path):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        connection.request("GET", path, headers={"Host": f"127.0.0.1:{self.server.server_port}", "X-Review-Token": "tok"})
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        return data
+
+    def test_list_before_and_after_a_checklist_edit(self) -> None:
+        self.standard()
+        store = self.store()
+        self.server = review_server.http.server.ThreadingHTTPServer(("127.0.0.1", 0), review_server.ReviewHandler)
+        self.server.store, self.server.token = store, "tok"
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (self.server.shutdown(), thread.join(timeout=3), self.server.server_close()))
+        before = sorted(item["song"] for item in self.get("/api/songs"))
+        version = self.get("/api/version")
+        self.assertIn("只顯示清單", version["checklist_notice"])
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade ", "Album A"), row(2, "未審", "01. 雨模様", "ツユ - 雨模様"),
+                             row(3, "LOSS", "03 Lost Song", "Album C"))
+        self.bump()
+        after_version = self.get(f"/api/version?since={version['generation']}")
+        self.assertEqual(after_version["change"]["kind"], "full")
+        after = sorted(item["song"] for item in self.get("/api/songs"))
+        print("\nHTTP before:", before, "\nHTTP after: ", after)
+        self.assertEqual(len(before), 2)
+        self.assertEqual(len(after), 2)
+        self.assertNotEqual(before, after)
+        self.assertNotIn("沒有報告", after_version["checklist_notice"])
+
+
+if __name__ == "__main__":
+    unittest.main()

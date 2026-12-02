@@ -1,0 +1,108 @@
+"""DF_checklist.md -> which songs the Review list shows.
+
+The checklist is a Markdown table ``| # | 完成 | 狀態 | 歌曲 | 專輯資料夾 | 備註 |``. A report belongs to a row by
+(audio folder name, audio file stem), both normalised (NFKC, casefold, blanks collapsed), so a full-width ``？`` or a trailing
+space on either side still matches. Nothing here writes: the caller decides what to hide.
+"""
+import pathlib
+import re
+import unicodedata
+
+SHOWN_STATUSES = ("未審", "LOSS")  # 未審 is still to review; LOSS songs are being fixed and must reach the reviewer
+MIN_PARSED_SHARE = 0.5  # fewer parsed rows than this share of the table rows: the file is not what we expect, show everything
+
+
+def normalize(text):
+    text = " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
+    return re.sub(r" ?\| ?", "|", text)  # a pipe in a title is written with or without blanks around it
+
+
+def status_key(text):
+    return normalize(text)
+
+
+def key_of(folder, title):
+    return (normalize(folder), normalize(title))
+
+
+def audio_key(audio_path):
+    """(folder name, stem) of a report's audio_path, or None when the report has no usable one."""
+    if not isinstance(audio_path, str) or not audio_path.strip():
+        return None
+    path = pathlib.PureWindowsPath(audio_path)
+    if not path.stem:
+        return None
+    return key_of(path.parent.name, path.stem)
+
+
+def _cells(line):
+    body = line.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", body)]
+
+
+def parse(text):
+    """Parse the checklist text -> {"rows": [(key, title, status)], "table_rows": n, "parsed_rows": n}. Never raises on odd lines.
+
+    A ``|`` inside a title is not escaped in the real file: a row with more than six cells is tried with every split
+    that leaves the album and the note cells at the end, so each candidate key is registered (a lookup only ever
+    finds the real one)."""
+    rows = []
+    table_rows = 0
+    parsed_rows = 0
+    for raw in text.lstrip("﻿").splitlines():
+        line = raw.strip()
+        if not line.startswith("|"):
+            continue
+        cells = _cells(line)
+        first = cells[0] if cells else ""
+        if re.fullmatch(r"[-:\s]*", "".join(cells)) or first == "#":
+            continue  # separator and header
+        table_rows += 1
+        if not first.isdigit() or len(cells) < 5:
+            continue
+        status = cells[2].replace("☑", "").replace("☐", "").strip()
+        if not status:
+            continue
+        if len(cells) <= 6:
+            splits = [4]
+        else:
+            splits = range(4, len(cells) - 1)
+        parsed_rows += 1
+        for k in splits:
+            title = "|".join(cells[3:k]).strip()
+            album = cells[k]
+            if title:
+                rows.append((key_of(album, title), title, status))
+    return {"rows": rows, "table_rows": table_rows, "parsed_rows": parsed_rows}
+
+
+def load(path, shown=SHOWN_STATUSES):
+    """Read ``path`` -> dict(ok, reason, statuses {key: set(status keys)}, shown set(keys), titles {key: title}).
+    ``ok`` is False (with a ``reason``) when the file is missing, unreadable, has no rows or fewer than half of its table rows parse."""
+    info = {"ok": False, "reason": "", "statuses": {}, "shown": set(), "titles": {}, "rows": 0}
+    try:
+        text = pathlib.Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        info["reason"] = "讀不到清單檔 (%s)" % (type(exc).__name__,)
+        return info
+    parsed = parse(text)
+    rows = parsed["rows"]
+    info["rows"] = parsed["parsed_rows"]
+    if not rows:
+        info["reason"] = "清單檔沒有可讀的資料列"
+        return info
+    if parsed["table_rows"] and info["rows"] < parsed["table_rows"] * MIN_PARSED_SHARE:
+        info["reason"] = "清單檔只讀到 %d/%d 列" % (info["rows"], parsed["table_rows"])
+        return info
+    wanted = {status_key(item) for item in shown}
+    for key, title, status in rows:
+        info["statuses"].setdefault(key, set()).add(status_key(status))
+        if status_key(status) in wanted:
+            info["shown"].add(key)
+            info["titles"].setdefault(key, title)
+    info["ok"] = True
+    return info

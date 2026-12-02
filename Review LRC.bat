@@ -11,9 +11,18 @@ if not exist "%PYTHON%" (
   exit /b 2
 )
 echo Keep this window open. Closing it stops the review server.
+set "CHECKLIST=%LRC_REVIEW_CHECKLIST%"
+if not defined CHECKLIST set "CHECKLIST=D:\Users\Administrator\Music\LRC tools checked references\DF_checklist.md"
+set "CHECKLIST_FILE="
+if exist "%CHECKLIST%" if not exist "%CHECKLIST%\" set "CHECKLIST_FILE=%CHECKLIST%"
 if "%~1"=="" (
-  echo Reviewing every aligned song. Drag a folder or FLAC onto this file to review only those.
-  "%PYTHON%" "%~dp0scripts\review_server.py" --report-dir "%~dp0outputs\reports"
+  if defined CHECKLIST_FILE (
+    echo Reviewing the songs the checklist marks as unreviewed or LOSS. Drag a folder or FLAC onto this file to review only those.
+    "%PYTHON%" "%~dp0scripts\review_server.py" --report-dir "%~dp0outputs\reports" --checklist "%CHECKLIST_FILE%"
+  ) else (
+    echo Reviewing every aligned song. Drag a folder or FLAC onto this file to review only those.
+    "%PYTHON%" "%~dp0scripts\review_server.py" --report-dir "%~dp0outputs\reports"
+  )
 ) else (
   rem A dropped name with a percent-enclosed word arrives already expanded by cmd.exe: review-lrc.ps1 puts the original back.
   set "LRC_FROM_LAUNCHER=1"

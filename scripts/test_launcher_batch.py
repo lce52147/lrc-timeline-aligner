@@ -62,6 +62,7 @@ class LauncherStubCase(unittest.TestCase):
             LRC_NO_REVIEW="1",
             LRC_VENV_PYTHON=sys.executable,
             LRC_REPORT_DIR=str(self.tmp / "reports"),
+            LRC_REVIEW_CHECKLIST=str(self.tmp / "no-such-checklist.md"),  # the launcher falls back to the owner's real checklist when this is unset
         )
 
     def run_cmdline(self, command_line: str) -> subprocess.CompletedProcess:
@@ -186,6 +187,23 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.review_calls()
         self.assertEqual(calls[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports")])
+
+    def test_an_existing_checklist_is_passed_to_the_review_server(self) -> None:
+        checklist = self.tmp / "DF_checklist.md"
+        checklist.write_text("| # | 完成 | 狀態 | 歌曲 | 專輯資料夾 | 備註 |\n", encoding="utf-8")
+        self.env["LRC_REVIEW_CHECKLIST"] = str(checklist)
+        result = self.run_bat("Review LRC.bat")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(checklist)])
+
+    def test_a_dropped_target_never_gets_the_checklist(self) -> None:
+        checklist = self.tmp / "DF_checklist.md"
+        checklist.write_text("x", encoding="utf-8")
+        self.env["LRC_REVIEW_CHECKLIST"] = str(checklist)
+        path = self.make_audio("drop.flac")
+        result = self.run_bat("Review LRC.bat", path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.review_calls()[0][1:], [path])
 
     def test_the_exit_code_of_the_server_is_the_exit_code_of_the_launcher(self) -> None:
         self.env["STUB_FAIL_MATCH"] = "failing.flac"
