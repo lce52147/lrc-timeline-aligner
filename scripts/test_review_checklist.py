@@ -291,6 +291,33 @@ class HiddenAndStubTests(StoreBase):
         self.assertTrue(listed["load_error"])
 
 
+class DuplicateKeyTests(StoreBase):
+    def test_a_key_on_a_shown_and_a_hidden_row_is_listed_and_named(self) -> None:
+        # the reviewer's probe: two albums, a Disc 1 folder each, the same track name
+        self.report("AlbumA/Disc 1", "01. Intro", "intro-a1")
+        self.report("AlbumB/Disc 1", "01. Intro", "intro-b1")
+        self.report("Album D", "plain", "plain--d")
+        self.write_checklist(row(1, "未審", "01. Intro", "Disc 1"), row(2, "PASS", "01. Intro", "Disc 1"), row(3, "PASS", "plain", "Album D"))
+        store = self.store()
+        print("\nduplicate key songs:", ascii(self.names(store)), "banner:", ascii(store.checklist_notice))
+        self.assertEqual(self.names(store), ["intro-a1", "intro-b1"])  # both Disc 1 reports are listed (safe side); the plain PASS one is hidden
+        self.assertIn("清單重複鍵：1 (01. Intro)", store.checklist_notice)
+        log = (self.reports.parent / "review-server.log")
+        if log.exists():
+            self.assertIn("清單重複鍵：1", log.read_text(encoding="utf-8"))
+
+    def test_no_clash_no_mention(self) -> None:
+        self.standard()
+        self.assertNotIn("重複鍵", self.store().checklist_notice)
+        info = review_checklist.load(self.checklist)
+        self.assertEqual(info["conflicts"], {})
+
+    def test_same_status_twice_is_not_a_clash(self) -> None:
+        self.report("Album A", "01 Song", "s1")
+        self.write_checklist(row(1, "未審", "01 Song", "Album A"), row(2, "LOSS", "01 Song", "Album A"))
+        self.assertEqual(review_checklist.load(self.checklist)["conflicts"], {})
+
+
 class HttpLoopTests(StoreBase):
     def get(self, path):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
@@ -486,7 +513,15 @@ class PageLogicTests(unittest.TestCase):
         self.assertEqual(got, ["A", "", "A；手機標記：1 首（x）", "", "A"])
         html = (Path(__file__).resolve().parent / "review_page" / "index.html").read_text(encoding="utf-8")
         self.assertIn("state.checklistClosed = state.checklistNotice; state.checklistNotice = '';", html)  # the close button remembers the text it closed
-        self.assertIn("shownChecklistNotice(version.checklist_notice || '', state.checklistClosed)", html)  # every load goes through it
+        self.assertIn("shownChecklistNotice(incoming, state.checklistClosed)", html)  # every load goes through it
+        self.assertIn("state.checklistClosed = keptChecklistClosed(incoming, state.checklistClosed)", html)  # ...and forgets a closed text once it is gone or different
+
+    def test_a_closed_warning_that_comes_back_is_shown_again(self) -> None:
+        got = self.run_node(["shownChecklistNotice", "keptChecklistClosed"], """let closed = 'W', out = [];
+          for (const incoming of ['W', 'S', 'W', 'W', '', 'W']) { out.push(shownChecklistNotice(incoming, closed)); closed = keptChecklistClosed(incoming, closed); }
+          console.log(JSON.stringify(out));""")
+        print("\nclosed W, then W S W W '' W:", ascii(got))
+        self.assertEqual(got, ["", "S", "W", "W", "", "W"])  # W is hidden while it is the closed text, shown again once S (or nothing) replaced it
 
 
 if __name__ == "__main__":

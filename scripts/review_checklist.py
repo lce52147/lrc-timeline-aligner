@@ -81,9 +81,9 @@ def parse(text):
 
 
 def load(path, shown=SHOWN_STATUSES):
-    """Read ``path`` -> dict(ok, reason, statuses {key: set(status keys)}, shown set(keys), shown_rows [(title, {keys})]).
+    """Read ``path`` -> dict(ok, reason, statuses {key: set(status keys)}, shown set(keys), shown_rows [(title, {keys})], conflicts {key: title}).
     ``ok`` is False (with a ``reason``) when the file is missing, unreadable, has no rows or fewer than half of its table rows parse."""
-    info = {"ok": False, "reason": "", "statuses": {}, "shown": set(), "shown_rows": [], "rows": 0}
+    info = {"ok": False, "reason": "", "statuses": {}, "shown": set(), "shown_rows": [], "rows": 0, "conflicts": {}}
     try:
         text = pathlib.Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
@@ -100,11 +100,14 @@ def load(path, shown=SHOWN_STATUSES):
         return info
     wanted = {status_key(item) for item in shown}
     by_row = {}
+    flavours = {}  # key -> {True: title of a shown row, False: title of a hidden row}: the checklist has no path column, so one key can be two songs
     for key, title, status, row in rows:
         info["statuses"].setdefault(key, set()).add(status_key(status))
+        flavours.setdefault(key, {}).setdefault(status_key(status) in wanted, title)
         if status_key(status) in wanted:
             info["shown"].add(key)
             by_row.setdefault(row, (title, set()))[1].add(key)  # the candidate splits of one row stay together
+    info["conflicts"] = {key: kinds[True] for key, kinds in flavours.items() if len(kinds) == 2}  # shown and hidden rows under one key: listed (safe side), named by the caller
     info["shown_rows"] = list(by_row.values())  # [(title, {candidate keys})]: a row has a report when any candidate matches
     info["ok"] = True
     return info

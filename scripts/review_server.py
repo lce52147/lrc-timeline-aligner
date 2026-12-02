@@ -3158,6 +3158,10 @@ class ReviewStore:
         if rowless:
             tail += "；沒有清單列: %d (%s)" % (len(rowless), "、".join(rowless))
             tail_banner += "；沒有清單列: %d (%s%s)" % (len(rowless), "、".join(rowless[:5]), "…" if len(rowless) > 5 else "")
+        clashes = [title for key, title in info["conflicts"].items() if key in seen]  # one folder/title key on a shown and a hidden row: every report under it stays listed
+        if clashes:
+            tail += "；清單重複鍵：%d (%s)" % (len(clashes), "、".join(clashes))
+            tail_banner += "；清單重複鍵：%d (%s%s)" % (len(clashes), "、".join(clashes[:5]), "…" if len(clashes) > 5 else "")
         self._notice_parts = (names, len(kept), len(hidden), tail, tail_banner)
         self._render_notice()
         return kept, hidden
