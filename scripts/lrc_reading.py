@@ -520,7 +520,7 @@ def romanize_words(text: str, phonetic: bool = False, use_dictionary: bool = Tru
     if furigana and _tagger() is not None:
         text, spans = ruby_spans(furigana)
         use_dictionary = False  # the source's ruby is what is sung; the tagger keeps the spacing and particles
-    text = unicodedata.normalize("NFKC", furigana_text(furigana) if furigana and spans is None else ruby_for_alignment(text or ""))
+    text = unicodedata.normalize("NFKC", furigana_text(furigana) if furigana and spans is None else (text or "") if furigana else ruby_for_alignment(text or ""))
     if use_dictionary:
         text = apply_overrides(text)[0]
         if _HOLD_OPEN in text:
@@ -559,7 +559,7 @@ def reading_kana(text: str, furigana=None, use_dictionary: bool = True) -> str:
     if furigana and _tagger() is not None:
         text, spans = ruby_spans(furigana)
         use_dictionary = False
-    text = unicodedata.normalize("NFKC", furigana_text(furigana) if furigana and spans is None else ruby_for_alignment(text or ""))
+    text = unicodedata.normalize("NFKC", furigana_text(furigana) if furigana and spans is None else (text or "") if furigana else ruby_for_alignment(text or ""))
     if use_dictionary:
         text = apply_overrides(text)[0]
         if _HOLD_OPEN in text:

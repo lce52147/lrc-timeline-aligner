@@ -46,6 +46,21 @@ class RubyForAlignmentTests(unittest.TestCase):
         line = "夢(ゆめをみているのはだれなのかしら)"
         self.assertEqual(ruby_for_alignment(line), line)
 
+    def test_base_that_is_not_a_whole_word_keeps_the_old_reading(self):
+        for line in [
+            "思い出(おもいで)",  # kana of the same word before the kanji
+            "思い出(メモリー)",
+            "口付け(キス)",  # bracket follows kana
+            "全部本当(ほんとう)",  # two words in the kanji run
+            "全世界(せかい)",
+            "宇宙船地球(ほし)",
+            "今夜星空(そら)",
+        ]:
+            self.assertEqual(ruby_for_alignment(line), line, line)
+
+    def test_particle_before_the_kanji_is_not_the_same_word(self):
+        self.assertEqual(ruby_for_alignment("君の街(まち)"), "君のまち")
+
     def test_line_without_brackets_is_unchanged(self):
         self.assertEqual(ruby_for_alignment("夜に駆ける"), "夜に駆ける")
         self.assertEqual(ruby_for_alignment(""), "")
@@ -74,6 +89,37 @@ class RubyAlignerTextTests(unittest.TestCase):
 
     def test_review_reading_reads_ruby_once(self):
         self.assertEqual(lrc_reading.romanize_line("足早(あしばや)"), lrc_reading.romanize_line("あしばや"))
+
+
+KILLKISS_SIDECAR = {
+    "ねぇ 私の世界[ほし]が知りたがっているわ さあ": [
+        ["ねぇ ", ""], ["私", "わたし"], ["の", ""], ["世界", "せかい"], ["(ほし)が", ""], ["知", "し"], ["りたがっているわ さあ", ""],
+    ],
+    "you bleed, yes, bleed その血で 天[そら]の五線譜を書き換えれば": [
+        ["you bleed, yes, bleed その", ""], ["血", "ち"], ["で ", ""], ["天", "てん"], ["(そら)の", ""], ["五線譜", "ごせんふ"],
+        ["を", ""], ["書", "か"], ["き", ""], ["換", "か"], ["えれば", ""],
+    ],
+}
+
+
+class SidecarPathTests(unittest.TestCase):
+    """With a furigana sidecar the span offsets are fixed: the ruby rule must not rewrite that text."""
+
+    # expected values are what main (92d2aa78) produces for the same sidecar lines
+    EXPECTED = [
+        ("nee watashi no sekai hoshi ga shiritagatteiru wa saa", "ネェワタシノセカイホシガシリタガッテイルワサア"),
+        ("you bleed yes bleed sono chi de ten sora no go sen fu wo kakikaereba", "ソノチデテンソラノゴセンフオカキカエレバ"),
+    ]
+
+    def test_real_killkiss_sidecar_lines_read_as_on_main(self):
+        for (line, segments), (roma, kana) in zip(KILLKISS_SIDECAR.items(), self.EXPECTED):
+            self.assertEqual(lrc_reading.romanize_line(line, furigana=segments), roma)
+            self.assertEqual(lrc_reading.reading_kana(line, furigana=segments), kana)
+
+    def test_inline_ruby_in_a_sidecar_line_is_not_collapsed(self):
+        segments = [["君(きみ)と", None], ["未来", "あした"], ["へ", None]]
+        self.assertEqual(lrc_reading.reading_kana("君(きみ)と未来へ", furigana=segments), "キミキミトアシタエ")
+        self.assertEqual(lrc_reading.romanize_line("君(きみ)と未来へ", furigana=segments), "kimi kimi to ashita e")
 
 
 if __name__ == "__main__":
