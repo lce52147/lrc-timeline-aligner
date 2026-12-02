@@ -196,6 +196,19 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(checklist)])
 
+    def test_the_checklist_cfg_next_to_the_bat_names_the_checklist(self) -> None:
+        cfg = REPO_ROOT / "review_checklist.cfg"
+        if cfg.exists():
+            self.skipTest("this install has its own review_checklist.cfg; the test never touches it")
+        checklist = self.tmp / "DF_checklist.md"
+        checklist.write_text("| # | 完成 | 狀態 | 歌曲 | 專輯資料夾 | 備註 |\n", encoding="utf-8")
+        cfg.write_text("# the checklist\n" + str(checklist) + "\n", encoding="utf-8")
+        self.addCleanup(lambda: cfg.unlink(missing_ok=True))
+        del self.env["LRC_REVIEW_CHECKLIST"]
+        result = self.run_bat("Review LRC.bat")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(checklist)])
+
     def test_a_dropped_target_never_gets_the_checklist(self) -> None:
         checklist = self.tmp / "DF_checklist.md"
         checklist.write_text("x", encoding="utf-8")

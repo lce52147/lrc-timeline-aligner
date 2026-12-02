@@ -2810,6 +2810,7 @@ def _song_files(song):
     return [str(song[key]) for key in ("report", "audio_path", "output_path", "ctc_audio_path") if song.get(key)] + _song_sidecars(song)
 
 
+INSTALL_ROOT = pathlib.Path(__file__).resolve().parent.parent  # review_checklist.cfg lives here, next to Review LRC.bat
 HIDDEN_INDEX_BASE = 1_000_000  # song numbers from here on are checklist-hidden songs (the phone lookup); a listed song is far below
 
 
@@ -2836,6 +2837,7 @@ class ReviewStore:
         self.excluded = []
         self.hidden_songs = []  # the checklist-hidden songs, loaded for the phone lookup only; indexed HIDDEN_INDEX_BASE + position
         self._pinned = set()  # checklist keys of songs added through the import panel: listed for the server's lifetime
+        self.focus_path = self.report_dir.parent / review_checklist.FOCUS_NAME  # outputs/review_focus.txt: audio paths listed whatever the checklist says
         self.export_status = {}
         self._status_lock = threading.Lock()  # guards export_status only, never the store lock: /api/status must answer during an export
         self.reload_progress = {"active": False, "done": 0, "total": 0}
@@ -2873,6 +2875,7 @@ class ReviewStore:
         listing(self.report_dir, (".align-report.json", ".review.tsv"))
         if self._checklist_active():
             stat(self.checklist_path)  # editing the checklist moves the baseline, so the next poll reloads
+            stat(self.focus_path)  # so does editing the focus list (a missing file is a stable None)
         folders = set()
         for raw in self.targets:
             path = pathlib.Path(raw).expanduser()
@@ -3136,7 +3139,8 @@ class ReviewStore:
             self.checklist_notice = text
             self._log_checklist("WARN " + text)
             return reports, []
-        kept, hidden, seen, rowless = [], [], set(), []
+        focus = review_checklist.load_focus(self.focus_path)
+        kept, hidden, seen, rowless, focused = [], [], set(), [], []
         for path in reports:
             data = parsed.get(path)
             key = review_checklist.audio_key(data.get("audio_path")) if isinstance(data, dict) else None
@@ -3144,7 +3148,9 @@ class ReviewStore:
                 kept.append(path)
                 continue
             seen.add(key)
-            if key in info["shown"] or key in self._pinned:
+            if key in focus:  # tonight's fixes: listed whatever the checklist says, and named
+                focused.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
+            if key in info["shown"] or key in self._pinned or key in focus:
                 kept.append(path)
                 continue
             hidden.append(path)
@@ -3162,6 +3168,9 @@ class ReviewStore:
         if clashes:
             tail += "；清單重複鍵：%d (%s)" % (len(clashes), "、".join(clashes))
             tail_banner += "；清單重複鍵：%d (%s%s)" % (len(clashes), "、".join(clashes[:5]), "…" if len(clashes) > 5 else "")
+        if focused:
+            tail += "；今晚修正：%d 首 (%s)" % (len(focused), "、".join(focused))
+            tail_banner += "；今晚修正：%d 首 (%s%s)" % (len(focused), "、".join(focused[:5]), "…" if len(focused) > 5 else "")
         self._notice_parts = (names, len(kept), len(hidden), tail, tail_banner)
         self._render_notice()
         return kept, hidden
@@ -4114,7 +4123,9 @@ def main():
     parser.add_argument("--checklist-status", action="append", default=[], metavar="STATUS[,STATUS]",
                         help="which checklist statuses stay listed (default: %s)" % ",".join(review_checklist.SHOWN_STATUSES))
     args = parser.parse_args()
-    checklist = args.checklist or (os.environ.get("LRC_REVIEW_CHECKLIST") or None)
+    # no option, no environment: the install's review_checklist.cfg (the same file Review LRC.bat reads). A hot update re-runs this with the
+    # old command line, so a server started without --checklist picks the filter up from the cfg without a restart.
+    checklist = args.checklist or (os.environ.get("LRC_REVIEW_CHECKLIST") or None) or review_checklist.read_config(INSTALL_ROOT)
     statuses = [part.strip() for item in args.checklist_status for part in item.split(",") if part.strip()]
     return run_server(args.targets, args.report_dir, args.port, args.no_browser, args.read_only, args.dump_summary, args.targets_file, args.remote_host,
                       checklist=checklist, checklist_statuses=statuses or None)

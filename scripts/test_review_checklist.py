@@ -291,6 +291,111 @@ class HiddenAndStubTests(StoreBase):
         self.assertTrue(listed["load_error"])
 
 
+class FocusTests(StoreBase):
+    def focus(self, *lines):
+        (self.reports.parent / "review_focus.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def bump_focus(self):
+        path = self.reports.parent / "review_focus.txt"
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+
+    def test_a_listed_song_is_shown_whatever_the_checklist_says_and_named(self) -> None:
+        self.standard()
+        self.focus("# tonight", "", str(self.music / "ツユ - 雨模様" / "01. 雨模様.flac"), str(self.music / "Album D" / "unlisted.flac"),
+                   str(self.music / "Album Z" / "no report yet.flac"))
+        store = self.store()
+        self.assertEqual(self.names(store), sorted(["01. 雨模様--879e1cc984", "unlisted--d4", "mas--a1", "lost--c3"]))
+        self.assertIn("今晚修正：2 首 (01. 雨模様、unlisted)", store.checklist_notice)  # the song without a report is not counted
+        self.assertIn("隱藏 1 首", store.checklist_notice)
+        log = (self.reports.parent / "review-server.log").read_text(encoding="utf-8")
+        self.assertIn("今晚修正：2 首 (01. 雨模様、unlisted)", log)
+
+    def test_a_missing_or_empty_focus_file_changes_nothing(self) -> None:
+        self.standard()
+        base = self.store()
+        self.assertNotIn("今晚修正", base.checklist_notice)
+        self.focus("# nothing", "")
+        again = self.store()
+        self.assertEqual(self.names(again), self.names(base))
+        self.assertNotIn("今晚修正", again.checklist_notice)
+
+    def test_editing_the_focus_file_applies_on_the_next_poll(self) -> None:
+        self.standard()
+        store = self.store()
+        self.assertEqual(len(store.songs), 2)
+        generation = store.generation
+        self.focus(str(self.music / "Album D" / "unlisted.flac"))
+        self.assertNotEqual(store.refresh_if_changed(), generation)
+        self.assertIn("unlisted--d4", self.names(store))
+        generation = store.generation
+        self.focus()
+        self.bump_focus()
+        store.refresh_if_changed()
+        self.assertEqual(len(store.songs), 2)
+        self.assertNotIn("今晚修正", store.checklist_notice)
+        self.assertEqual(store.refresh_if_changed(), store.generation)
+
+    def test_a_dragged_target_ignores_the_focus_file_like_the_checklist(self) -> None:
+        self.standard()
+        self.focus(str(self.music / "Album D" / "unlisted.flac"))
+        folder = review_server.ReviewStore(self.reports, [self.reports], scan_report_dir=False, checklist=self.checklist)
+        self.assertEqual(len(folder.songs), 5)
+        self.assertNotIn("今晚修正", folder.checklist_notice)
+
+
+class ConfigTests(StoreBase):
+    def test_read_config_takes_the_first_real_line(self) -> None:
+        cfg = self.root / "review_checklist.cfg"
+        self.assertIsNone(review_checklist.read_config(self.root))
+        cfg.write_bytes("\ufeff# the checklist\r\n\r\n  D:\\x\\DF_checklist.md  \r\nignored\r\n".encode("utf-8"))
+        self.assertEqual(review_checklist.read_config(self.root), "D:\\x\\DF_checklist.md")
+        cfg.write_text("# only a comment\n\n", encoding="utf-8")
+        self.assertIsNone(review_checklist.read_config(self.root))
+
+    def run_main(self, argv):
+        with mock.patch.object(review_server, "run_server") as run, mock.patch.object(sys, "argv", ["review_server.py", *argv]):
+            review_server.main()
+        return run.call_args.kwargs["checklist"]
+
+    def test_the_option_beats_the_environment_beats_the_cfg(self) -> None:
+        (self.root / "review_checklist.cfg").write_text(str(self.checklist) + "\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "LRC_REVIEW_CHECKLIST"}
+        with mock.patch.object(review_server, "INSTALL_ROOT", self.root), mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(self.run_main([]), str(self.checklist))
+            with mock.patch.dict(os.environ, {"LRC_REVIEW_CHECKLIST": "env.md"}):
+                self.assertEqual(self.run_main([]), "env.md")
+                self.assertEqual(self.run_main(["--checklist", "arg.md"]), Path("arg.md"))
+        with mock.patch.object(review_server, "INSTALL_ROOT", self.root / "nowhere"), mock.patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(self.run_main([]))
+
+    def test_a_running_server_without_the_option_filters_after_a_hot_update(self) -> None:
+        """The 58400 server was started without --checklist. The hot update starts the replacement with the same argument list (and the same
+        environment), and the replacement reads review_checklist.cfg itself, so the filter is active after the update with no restart."""
+        self.standard()
+        argv = ["--report-dir", str(self.reports)]  # what Review LRC.bat passed when it found no checklist
+        env = {k: v for k, v in os.environ.items() if k != "LRC_REVIEW_CHECKLIST"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            old = review_server.ReviewStore(self.reports, [], checklist=None)
+            self.assertEqual(len(old.songs), 5)  # the old process: everything listed
+            server = mock.Mock(server_port=58400, token="tok")
+            updater = review_server.review_hot_update.HotUpdater(server, argv=argv, start=False)
+            with mock.patch.object(review_server.review_hot_update.subprocess, "Popen") as popen:
+                updater._spawn(self.root)
+            command = popen.call_args.args[0]
+            self.assertNotIn("--checklist", command)  # argv is kept as it was: the update adds nothing
+            (self.root / "review_checklist.cfg").write_text(str(self.checklist) + "\n", encoding="utf-8")  # the ship step writes it
+            with mock.patch.object(review_server, "INSTALL_ROOT", self.root), mock.patch.object(review_server, "run_server") as run, \
+                    mock.patch.object(sys, "argv", ["review_server.py", *command[2:]]):
+                review_server.main()
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs["checklist"], str(self.checklist))
+            new = review_server.ReviewStore(self.reports, [], checklist=kwargs["checklist"])
+            print("\nhot update without --checklist: before", len(old.songs), "after", len(new.songs))
+            self.assertEqual(len(new.songs), 2)
+            self.assertEqual(len(new.hidden_songs), 3)
+
+
 class DuplicateKeyTests(StoreBase):
     def test_a_key_on_a_shown_and_a_hidden_row_is_listed_and_named(self) -> None:
         # the reviewer's probe: two albums, a Disc 1 folder each, the same track name

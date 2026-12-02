@@ -12,6 +12,7 @@ if not exist "%PYTHON%" (
 )
 echo Keep this window open. Closing it stops the review server.
 set "CHECKLIST=%LRC_REVIEW_CHECKLIST%"
+if not defined CHECKLIST if exist "%~dp0review_checklist.cfg" for /f "usebackq eol=# tokens=* delims=" %%L in ("%~dp0review_checklist.cfg") do if not defined CHECKLIST set "CHECKLIST=%%L"
 if not defined CHECKLIST set "CHECKLIST=D:\Users\Administrator\Music\LRC tools checked references\DF_checklist.md"
 set "CHECKLIST_FILE="
 if exist "%CHECKLIST%" if not exist "%CHECKLIST%\" set "CHECKLIST_FILE=%CHECKLIST%"

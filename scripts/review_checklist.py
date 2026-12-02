@@ -111,3 +111,39 @@ def load(path, shown=SHOWN_STATUSES):
     info["shown_rows"] = list(by_row.values())  # [(title, {candidate keys})]: a row has a report when any candidate matches
     info["ok"] = True
     return info
+
+
+CONFIG_NAME = "review_checklist.cfg"
+FOCUS_NAME = "review_focus.txt"
+
+
+def read_config(root):
+    """The checklist path written in ``<root>/review_checklist.cfg`` (first line that is not blank or a ``#`` comment), or None.
+    A start-up reads it when neither --checklist nor LRC_REVIEW_CHECKLIST is given; a missing or unreadable file means no filter."""
+    try:
+        text = (pathlib.Path(root) / CONFIG_NAME).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line
+    return None
+
+
+def load_focus(path):
+    """the keys of the songs listed in a focus file: one absolute audio path per line, ``#`` comments and blank lines ignored.
+    A missing or unreadable file is an empty list."""
+    keys = set()
+    try:
+        text = pathlib.Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return keys
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key = audio_key(line)
+        if key is not None:
+            keys.add(key)
+    return keys
