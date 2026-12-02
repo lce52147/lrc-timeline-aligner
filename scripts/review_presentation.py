@@ -130,10 +130,14 @@ def suggested_text(suggested_seconds: object) -> str:
     """The sentence of a line whose supported time a stage did not move (it only suggests one)."""
     try:
         seconds = float(suggested_seconds)
-    except (TypeError, ValueError):
+        if seconds != seconds or seconds in (float("inf"), float("-inf")):
+            raise ValueError(seconds)
+        # whole centiseconds first, so 59.996 reads 01:00.00 and never 00:60.00
+        centiseconds = int(round(max(seconds, 0.0) * 100))
+    except (TypeError, ValueError, OverflowError):
         return "原時間有模型支持，未自動修改，請聽確認。"
-    minutes, rest = divmod(max(seconds, 0.0), 60.0)
-    return "建議時間 %02d:%05.2f，原時間有模型支持，未自動修改。" % (int(minutes), rest)
+    minutes, rest = divmod(centiseconds, 6000)
+    return "建議時間 %02d:%05.2f，原時間有模型支持，未自動修改。" % (minutes, rest / 100.0)
 
 
 def reason_detail(

@@ -665,7 +665,9 @@ def _enforce_timing_order(
         # Only question an override when span rescue is on: it is what re-places
         # the followers a revert would otherwise leave behind the override's
         # correct time (with it off, the revert undid a right consensus row).
-        for index in (questioned_overrides(times, overridden, replacements) if span_on else ()):
+        # It is given every violator (applied or only suggested), exactly the mapping
+        # v1.12.2 had, so which override is questioned never depends on support.
+        for index in (questioned_overrides(times, overridden, {**replacements, **suggestions}) if span_on else ()):
             before = state.decisions[index].replaced_candidate
             if before is None:
                 continue
@@ -678,6 +680,9 @@ def _enforce_timing_order(
         if reverted:
             replacements, suggestions = place()
             for index, item in reverted.items():
+                # A reverted row is placed as in v1.12.2, never both applied and suggested.
+                if index in suggestions:
+                    replacements.setdefault(index, suggestions.pop(index))
                 replacements.setdefault(index, item)
             for item in ((consensus or {}).get("overrides") or [] if isinstance(consensus, dict) else []):
                 if isinstance(item, dict) and item.get("entry_index") in reverted:
@@ -696,6 +701,7 @@ def _enforce_timing_order(
                 "entry": index + 1,
                 "kept_seconds": round(item.old_seconds, 3),
                 "suggested_seconds": round(item.seconds, 3),
+                "suggested_centiseconds": canonicalize_lrc_time(item.seconds).centiseconds,
                 "method": item.method,
                 "reason": item.reason,
             }

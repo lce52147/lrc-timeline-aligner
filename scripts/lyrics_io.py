@@ -1131,6 +1131,23 @@ def resolve_start_lead_ms(cli_value: object = None) -> int:
     return LINE_START_LEAD_MS
 
 
+def _kept_order_rows(report: dict[str, object]) -> dict[int, int]:
+    """Entry -> centiseconds the order stage proposed for a supported row it left in place."""
+    stage = report.get("order_enforcement")
+    found: dict[int, int] = {}
+    for item in (stage.get("suggestions") or []) if isinstance(stage, dict) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("entry"), int):
+            continue
+        cs = item.get("suggested_centiseconds")
+        if not isinstance(cs, int):
+            try:
+                cs = canonicalize_lrc_time(float(item.get("suggested_seconds"))).centiseconds
+            except (TypeError, ValueError, OverflowError):
+                continue
+        found[item["entry"]] = cs
+    return found
+
+
 def apply_line_start_lead(
     report: dict[str, object],
     written_times: tuple[CanonicalWrittenTime, ...],
@@ -1143,6 +1160,10 @@ def apply_line_start_lead(
 
     The written LRC tag and the report's written time (assignments, Central rows and
     suspicious rows) move together; per-line ``start_lead_ms`` records what was applied.
+
+    A row the order stage kept before its predecessor (``order_enforcement.suggested_entries``)
+    gets its plain lead (written - lead, no predecessor floor). The row after it is floored as
+    v1.12.2 did, against the lead of the time the stage proposed for the kept row.
     """
     report["start_lead_ms_requested"] = int(lead_ms)
     assignments = report.get("assignments")
@@ -1154,13 +1175,20 @@ def apply_line_start_lead(
     shifted: list[CanonicalWrittenTime] = []
     applied: list[int] = []
     previous_new: int | None = None
+    kept = _kept_order_rows(report)
     for index, written in enumerate(written_times):
         floor_cs = 0 if previous_new is None else previous_new + 1
-        new_cs = max(written.centiseconds - lead_cs, min(floor_cs, written.centiseconds), 0)
+        if index + 1 in kept:
+            # what v1.12.2 would have used as this row's start, for the next row's floor
+            base_cs = kept[index + 1]
+            floor_next = max(base_cs - lead_cs, min(floor_cs, base_cs), 0)
+            new_cs = max(written.centiseconds - lead_cs, 0)
+        else:
+            new_cs = floor_next = max(written.centiseconds - lead_cs, min(floor_cs, written.centiseconds), 0)
         moved = written.centiseconds - new_cs
         shifted.append(canonicalize_lrc_time(new_cs / 100.0))
         applied.append(moved * 10)
-        previous_new = new_cs
+        previous_new = floor_next
     by_entry = {}
     for index, (old, new, moved_ms) in enumerate(zip(written_times, shifted, applied), 1):
         by_entry[index] = (old, new, moved_ms)

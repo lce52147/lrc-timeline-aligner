@@ -254,5 +254,168 @@ class OutputGuardKeepsSuggestedRows(unittest.TestCase):
         self.assertEqual(fixed[5].seconds, times[4].seconds)
 
 
+class RevfixOverrideInterplay(unittest.TestCase):
+    """questioned_overrides decides on every violator (applied or suggested), as v1.12.2 did."""
+
+    def stage(self, times, override_row, replaced_seconds, support, off=False):
+        decisions = []
+        for index, seconds in enumerate(times):
+            if index == override_row:
+                decisions.append(_decision(index, seconds, "multi-model-consensus", replaced=("ctc-current", replaced_seconds)))
+            else:
+                decisions.append(_decision(index, seconds, "ctc-current"))
+        report = {"multimodel_consensus": {
+            "model_outputs": {str(k): v for k, v in support.items()}, "overrides": [{"entry_index": override_row}],
+        }}
+        if off:  # v1.12.2: nothing is ever supported
+            with mock.patch.object(asr_backends, "is_supported", lambda *a, **k: False):
+                result = run_order_stage(decisions, report)
+        else:
+            result = run_order_stage(decisions, report)
+        return [d.written_time.seconds for d in result.decisions], report["order_enforcement"]
+
+    def test_pure_functions_probe_a_and_b_match_v1_12_2(self):
+        for times, row, supported_row in (([10, 20, 15, 16, 17, 18, 30], 1, 3), ([30, 25, 21, 22, 23, 40], 1, 1)):
+            found = mc.enforce_lyric_order([float(t) for t in times], [True] * len(times), None)
+            supported = [i == supported_row and i in found for i in range(len(times))]
+            applied, suggested = mc.split_supported(found, supported)
+            base = mc.questioned_overrides(times, {row}, found)
+            self.assertEqual(mc.questioned_overrides(times, {row}, {**applied, **suggested}), base)
+            self.assertIn(supported_row, suggested if supported_row in found else {supported_row: 0})
+
+    def test_probe_a_override_row_is_reverted_as_in_v1_12_2(self):
+        times = [10.0, 20.0, 15.0, 16.0, 17.0, 18.0, 30.0]
+        support = {3: {MMS: 16.02, JA: 16.05}}
+        got, stage = self.stage(times, 1, 11.0, support)
+        base, base_stage = self.stage(times, 1, 11.0, support, off=True)
+        self.assertEqual(base_stage["reverted_overrides"], [2])
+        self.assertEqual(stage["reverted_overrides"], [2])
+        self.assertEqual(got, base)
+        self.assertEqual(stage["entries"] + stage["suggested_entries"], base_stage["entries"])
+        self.assertFalse(set(stage["entries"]) & set(stage["suggested_entries"]))
+
+    def test_probe_b_supported_override_row_is_kept_not_reverted_and_not_moved(self):
+        times = [30.0, 25.0, 21.0, 22.0, 23.0, 40.0]
+        support = {1: {MMS: 25.02, JA: 25.05}}
+        got, stage = self.stage(times, 1, 12.0, support)
+        base, base_stage = self.stage(times, 1, 12.0, support, off=True)
+        self.assertEqual(base_stage["reverted_overrides"], [])
+        self.assertEqual(stage["reverted_overrides"], [])
+        self.assertEqual(got[1], 25.0)
+        self.assertEqual(stage["suggested_entries"], [2])
+        self.assertNotIn(2, stage["entries"])
+        for index in (0, 2, 3, 4, 5):
+            self.assertEqual(got[index], base[index])
+
+    def test_a_reverted_row_is_never_both_applied_and_suggested(self):
+        # the revert puts row 1 back below its predecessor; if that makes it a supported violator it is placed
+        # as v1.12.2 placed it (applied), not listed as a suggestion as well
+        times = [10.0, 20.0, 15.0, 16.0, 17.0, 18.0, 30.0]
+        support = {1: {MMS: 6.02, JA: 6.05}, 3: {MMS: 16.02, JA: 16.05}}
+        got, stage = self.stage(times, 1, 6.0, support)
+        self.assertFalse(set(stage["entries"]) & set(stage["suggested_entries"]))
+
+
+class RevfixSegmentRollback(unittest.TestCase):
+    def times(self, seconds):
+        return tuple(canonicalize_lrc_time(value) for value in seconds)
+
+    def report(self, kept=(), status="SEGMENT_CURRENT"):
+        return {"segment_skeleton_status": {"status": status}, "order_enforcement": {"suggested_entries": list(kept)}}
+
+    def test_default_skeleton_is_segment_and_the_launchers_do_not_pass_it(self):
+        self.assertEqual(auto_lrc.build_parser().parse_args(["x.flac"]).skeleton, "segment")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "align-lrc.ps1"), encoding="utf-8") as handle:
+            self.assertNotIn("--skeleton", handle.read())
+
+    def test_a_kept_row_alone_is_no_rollback(self):
+        from runtime_base import segment_postcentral_nonmonotonic
+        written = self.times([10.0, 20.0, 15.0, 21.0])
+        self.assertEqual(segment_postcentral_nonmonotonic(self.report(kept=[3]), written), ())
+
+    def test_a_backward_row_that_is_not_kept_still_rolls_back(self):
+        from runtime_base import segment_postcentral_nonmonotonic
+        written = self.times([10.0, 20.0, 15.0, 21.0, 18.0])
+        self.assertEqual(segment_postcentral_nonmonotonic(self.report(kept=[3]), written), (5,))
+        self.assertEqual(segment_postcentral_nonmonotonic(self.report(kept=[]), written), (3, 5))
+        self.assertEqual(segment_postcentral_nonmonotonic(self.report(kept=[4]), written), (3, 5))
+
+    def test_old_reports_and_other_statuses_are_unchanged(self):
+        from runtime_base import segment_postcentral_nonmonotonic
+        written = self.times([10.0, 20.0, 15.0])
+        old = {"segment_skeleton_status": {"status": "SEGMENT_CURRENT"}, "order_enforcement": {"entries": []}}
+        self.assertEqual(segment_postcentral_nonmonotonic(old, written), (3,))
+        self.assertEqual(segment_postcentral_nonmonotonic({"segment_skeleton_status": {"status": "SEGMENT_CURRENT"}}, written), (3,))
+        self.assertEqual(segment_postcentral_nonmonotonic(self.report(status="FALLBACK_CTC"), written), ())
+
+
+class RevfixStartLead(unittest.TestCase):
+    """Production lead 100 ms with a kept row: it gets its own lead, every other row what v1.12.2 gave."""
+
+    def run_lead(self, seconds, suggestions=None):
+        from lyrics_io import apply_line_start_lead
+        report = {"assignments": [{} for _ in seconds]}
+        if suggestions is not None:
+            report["order_enforcement"] = {"suggestions": suggestions}
+        out = apply_line_start_lead(report, tuple(canonicalize_lrc_time(s) for s in seconds), 100)
+        return [t.centiseconds for t in out], report
+
+    def case(self, kept_written, proposal, after, with_cs=True):
+        item = {"entry": 3, "kept_seconds": kept_written, "suggested_seconds": proposal}
+        if with_cs:
+            item["suggested_centiseconds"] = canonicalize_lrc_time(proposal).centiseconds
+        branch, report = self.run_lead([10.0, 20.0, kept_written, after, 30.0], [item])
+        base, _ = self.run_lead([10.0, 20.0, proposal, after, 30.0])
+        return branch, base, report
+
+    def test_kept_row_gets_its_plain_lead_and_the_row_after_is_what_base_gave(self):
+        for after in (20.05, 20.06, 20.10, 20.30, 21.0):
+            for with_cs in (True, False):
+                branch, base, report = self.case(15.0, 20.05, after, with_cs)
+                self.assertEqual(branch[2], 1500 - 10, after)
+                self.assertEqual(report["assignments"][2]["start_lead_ms"], 100)
+                for index in (0, 1, 3, 4):
+                    self.assertEqual(branch[index], base[index], (after, index))
+
+    def test_without_the_fix_the_floor_would_have_been_the_kept_time(self):
+        branch, base, _ = self.case(15.0, 20.05, 20.05)
+        self.assertEqual(base[3], 1996)  # v1.12.2 clamped the row against the moved row
+        self.assertEqual(branch[3], 1996)
+
+    def test_no_kept_rows_is_the_unchanged_function(self):
+        branch, _ = self.run_lead([10.0, 10.05, 10.08, 30.0], [])
+        base, _ = self.run_lead([10.0, 10.05, 10.08, 30.0])
+        self.assertEqual(branch, base)
+
+    def test_kept_row_near_zero_is_not_negative(self):
+        branch, _ = self.run_lead([0.0, 7.41, 0.05, 13.0], [{"entry": 3, "suggested_seconds": 7.74}])
+        self.assertEqual(branch[2], 0)
+
+
+class RevfixNits(unittest.TestCase):
+    def test_suggested_text_rounds_to_whole_centiseconds_first(self):
+        text = review_presentation.suggested_text
+        self.assertIn("01:00.00", text(59.996))
+        self.assertNotIn("00:60", text(59.996))
+        self.assertIn("01:37.76", text(97.76))
+        self.assertIn("00:00.00", text(-3.0))
+
+    def test_suggested_text_survives_nan_inf_and_junk(self):
+        for value in (float("nan"), float("inf"), float("-inf"), None, "x", [], {}):
+            self.assertEqual(review_presentation.suggested_text(value), "原時間有模型支持，未自動修改，請聽確認。")
+
+    def test_old_report_without_suggestions_is_safe(self):
+        for stage in ({"entries": [], "status": "ordered"}, {"suggestions": None}, None, "x"):
+            report = {"order_enforcement": stage}
+            self.assertIsNone(review_server._stage_suggestion(report, 3))
+        self.assertIsNone(review_server._stage_suggestion({}, 3))
+        detail = review_presentation.reason_detail(["F3-order-suggested"], suggested_seconds=None)
+        self.assertEqual(detail["kind"], review_presentation.KIND_DETECTED)
+        self.assertEqual(detail["text"], "原時間有模型支持，未自動修改，請聽確認。")
+        from lyrics_io import _kept_order_rows
+        self.assertEqual(_kept_order_rows({"order_enforcement": {"entries": []}}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

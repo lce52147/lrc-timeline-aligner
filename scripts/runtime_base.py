@@ -738,13 +738,21 @@ def segment_postcentral_nonmonotonic(
     """Only completed segment skeletons need a CTC retry.
 
     This does not change a single Central decision, time, or proof state.
+    A row the order stage kept on purpose (``order_enforcement.suggested_entries``:
+    supported time, sung order differs from the lyrics) is not a backtrack to retry.
     """
     status = report.get("segment_skeleton_status")
     if not isinstance(status, dict) or status.get("status") != "SEGMENT_CURRENT":
         return ()
+    stage = report.get("order_enforcement")
+    kept = {
+        entry for entry in ((stage or {}).get("suggested_entries") or ())
+        if isinstance(entry, int)
+    } if isinstance(stage, dict) else set()
     return tuple(
         index+1 for index in range(1, len(written_times))
-        if written_times[index].centiseconds < written_times[index-1].centiseconds
+        if index+1 not in kept
+        and written_times[index].centiseconds < written_times[index-1].centiseconds
     )
 
 
