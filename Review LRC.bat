@@ -12,7 +12,7 @@ if not exist "%PYTHON%" (
 )
 echo Keep this window open. Closing it stops the review server.
 set "CHECKLIST=%LRC_REVIEW_CHECKLIST%"
-if not defined CHECKLIST if exist "%~dp0review_checklist.cfg" for /f "usebackq eol=# tokens=* delims=" %%L in ("%~dp0review_checklist.cfg") do if not defined CHECKLIST set "CHECKLIST=%%L"
+if not defined CHECKLIST if exist "%~dp0review_checklist.cfg" for /f "usebackq eol=# tokens=* delims=" %%L in ("%~dp0review_checklist.cfg") do if not defined CHECKLIST call :cfgline "%%L"
 if not defined CHECKLIST set "CHECKLIST=D:\Users\Administrator\Music\LRC tools checked references\DF_checklist.md"
 set "CHECKLIST_FILE="
 if exist "%CHECKLIST%" if not exist "%CHECKLIST%\" set "CHECKLIST_FILE=%CHECKLIST%"
@@ -32,3 +32,14 @@ if "%~1"=="" (
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" if not "%LRC_NO_PAUSE%"=="1" pause
 exit /b %EXIT_CODE%
+:cfgline
+rem One line of review_checklist.cfg. A UTF-8 BOM may sit in front of the first line (one character under chcp 65001): try the line as it is, then without its first character.
+if defined CHECKLIST exit /b 0
+set "CFGL=%~1"
+set "CFGB=%CFGL:~1%"
+if exist "%CFGL%" if not exist "%CFGL%\" set "CHECKLIST=%CFGL%" & exit /b 0
+if not defined CFGB exit /b 0
+if exist "%CFGB%" if not exist "%CFGB%\" set "CHECKLIST=%CFGB%" & exit /b 0
+if "%CFGB:~0,1%"=="#" exit /b 0
+set "CHECKLIST=%CFGL%"
+exit /b 0

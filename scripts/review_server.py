@@ -3139,7 +3139,7 @@ class ReviewStore:
             self.checklist_notice = text
             self._log_checklist("WARN " + text)
             return reports, []
-        focus = review_checklist.load_focus(self.focus_path)
+        focus, focus_skipped = review_checklist.load_focus(self.focus_path)
         kept, hidden, seen, rowless, focused = [], [], set(), [], []
         for path in reports:
             data = parsed.get(path)
@@ -3171,6 +3171,9 @@ class ReviewStore:
         if focused:
             tail += "；今晚修正：%d 首 (%s)" % (len(focused), "、".join(focused))
             tail_banner += "；今晚修正：%d 首 (%s%s)" % (len(focused), "、".join(focused[:5]), "…" if len(focused) > 5 else "")
+        if focus_skipped:  # a focus line that cannot be read must not drop its song silently
+            tail += "；重點清單有 %d 行無法讀取" % focus_skipped
+            tail_banner += "；重點清單有 %d 行無法讀取" % focus_skipped
         self._notice_parts = (names, len(kept), len(hidden), tail, tail_banner)
         self._render_notice()
         return kept, hidden

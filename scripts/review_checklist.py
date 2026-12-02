@@ -132,18 +132,33 @@ def read_config(root):
 
 
 def load_focus(path):
-    """the keys of the songs listed in a focus file: one absolute audio path per line, ``#`` comments and blank lines ignored.
-    A missing or unreadable file is an empty list."""
-    keys = set()
+    """(keys, skipped): the keys of the songs listed in a focus file, one absolute audio path per line (``#`` comments and blank lines ignored),
+    and the number of lines that could not be read. A UTF-16 file (BOM, what PowerShell 5.1 writes) is decoded as such; any other file is
+    decoded line by line as UTF-8, so a line in another encoding costs only itself. A missing file is (empty, 0); an unreadable one counts as one skipped line."""
+    keys, skipped = set(), 0
     try:
-        text = pathlib.Path(path).read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return keys
-    for line in text.splitlines():
+        raw = pathlib.Path(path).read_bytes()
+    except FileNotFoundError:
+        return keys, skipped
+    except OSError:
+        return keys, 1
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            lines = raw.decode("utf-16").splitlines()
+        except UnicodeError:
+            return keys, 1
+    else:
+        lines = []
+        for chunk in raw.split(b"\n"):
+            try:
+                lines.append(chunk.decode("utf-8-sig"))
+            except UnicodeError:
+                skipped += 1
+    for line in lines:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         key = audio_key(line)
         if key is not None:
             keys.add(key)
-    return keys
+    return keys, skipped

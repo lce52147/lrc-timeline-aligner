@@ -336,6 +336,51 @@ class FocusTests(StoreBase):
         self.assertNotIn("今晚修正", store.checklist_notice)
         self.assertEqual(store.refresh_if_changed(), store.generation)
 
+    def focus_bytes(self, data: bytes):
+        (self.reports.parent / "review_focus.txt").write_bytes(data)
+
+    def test_a_utf16_focus_file_is_read_like_a_utf8_one(self) -> None:
+        self.standard()
+        line = str(self.music / "Album D" / "unlisted.flac")
+        for codec in ("utf-16", "utf-16-be"):  # PowerShell 5.1 writes a little-endian BOM; a big-endian BOM is read too
+            with self.subTest(codec=codec):
+                data = ("# tonight\r\n" + line + "\r\n").encode("utf-16" if codec == "utf-16" else "utf-16-be")
+                self.focus_bytes(data if codec == "utf-16" else b"\xfe\xff" + data)
+                store = self.store()
+                self.assertIn("unlisted--d4", self.names(store))
+                self.assertIn("今晚修正：1 首 (unlisted)", store.checklist_notice)
+                self.assertNotIn("無法讀取", store.checklist_notice)
+        self.focus_bytes(b"\xff\xfe" + b"\x00\xd8x")  # a lone surrogate: a UTF-16 file that does not decode is named, never silent
+        store = self.store()
+        self.assertEqual(len(store.songs), 2)
+        self.assertIn("重點清單有 1 行無法讀取", store.checklist_notice)
+
+    def test_a_line_in_another_encoding_costs_only_that_line_and_is_named(self) -> None:
+        self.standard()
+        good = str(self.music / "Album D" / "unlisted.flac")
+        bad = str(self.music / "Album D" / "caf") + "\xe9.flac"
+        self.focus_bytes(("# tonight\r\n" + good + "\r\n").encode("utf-8") + bad.encode("cp1252") + b"\r\n")
+        store = self.store()
+        self.assertIn("unlisted--d4", self.names(store))  # the valid line survives
+        self.assertIn("今晚修正：1 首 (unlisted)", store.checklist_notice)
+        self.assertIn("重點清單有 1 行無法讀取", store.checklist_notice)
+        log = (self.reports.parent / "review-server.log").read_text(encoding="utf-8")
+        self.assertIn("重點清單有 1 行無法讀取", log)
+
+    def test_a_focus_file_that_cannot_be_opened_is_named(self) -> None:
+        self.standard()
+        (self.reports.parent / "review_focus.txt").mkdir()  # a folder where the file should be: OSError, not a missing file
+        store = self.store()
+        self.assertEqual(len(store.songs), 2)
+        self.assertIn("重點清單有 1 行無法讀取", store.checklist_notice)
+
+    def test_load_focus_counts_what_it_could_not_read(self) -> None:
+        path = self.reports.parent / "review_focus.txt"
+        self.assertEqual(review_checklist.load_focus(path), (set(), 0))  # missing: nothing to say
+        path.write_bytes("\ufeff# c\r\nD:\\Music\\A\\x.flac\r\n".encode("utf-8") + b"D:\\M\\caf\xe9.flac\r\n")
+        keys, skipped = review_checklist.load_focus(path)
+        self.assertEqual((len(keys), skipped), (1, 1))
+
     def test_a_dragged_target_ignores_the_focus_file_like_the_checklist(self) -> None:
         self.standard()
         self.focus(str(self.music / "Album D" / "unlisted.flac"))

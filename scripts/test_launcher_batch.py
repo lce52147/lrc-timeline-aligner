@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -196,18 +197,39 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(checklist)])
 
-    def test_the_checklist_cfg_next_to_the_bat_names_the_checklist(self) -> None:
-        cfg = REPO_ROOT / "review_checklist.cfg"
-        if cfg.exists():
-            self.skipTest("this install has its own review_checklist.cfg; the test never touches it")
+    def bat_copy(self) -> Path:
+        """The launcher in a temp folder of its own: %~dp0 is then the temp folder, so a test never writes into REPO_ROOT."""
+        copy = self.tmp / "bat copy"
+        copy.mkdir()
+        shutil.copy2(REPO_ROOT / "Review LRC.bat", copy / "Review LRC.bat")
+        return copy
+
+    def run_with_cfg(self, cfg_bytes: bytes) -> tuple[subprocess.CompletedProcess, Path, Path]:
+        copy = self.bat_copy()
         checklist = self.tmp / "DF_checklist.md"
         checklist.write_text("| # | 完成 | 狀態 | 歌曲 | 專輯資料夾 | 備註 |\n", encoding="utf-8")
-        cfg.write_text("# the checklist\n" + str(checklist) + "\n", encoding="utf-8")
-        self.addCleanup(lambda: cfg.unlink(missing_ok=True))
+        (copy / "review_checklist.cfg").write_bytes(cfg_bytes.replace(b"@CHECKLIST@", str(checklist).encode("utf-8")))
         del self.env["LRC_REVIEW_CHECKLIST"]
-        result = self.run_bat("Review LRC.bat")
+        result = self.run_cmdline(f'cmd /d /c ""{copy / "Review LRC.bat"}""')
+        return result, copy, checklist
+
+    def test_the_checklist_cfg_next_to_the_bat_names_the_checklist(self) -> None:
+        result, copy, checklist = self.run_with_cfg(b"# the checklist\r\n@CHECKLIST@\r\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(checklist)])
+        self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(copy / "outputs" / "reports"), "--checklist", str(checklist)])
+        self.assertIn("Reviewing the songs the checklist marks", result.stdout)
+
+    def test_a_bom_in_the_cfg_does_not_hide_the_checklist_from_the_bat(self) -> None:
+        for name, content in (("a comment first", b"\xef\xbb\xbf# the checklist\r\n@CHECKLIST@\r\n"),
+                              ("the path first", b"\xef\xbb\xbf@CHECKLIST@\r\n")):
+            with self.subTest(case=name):
+                self.calls_file.unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / "bat copy", ignore_errors=True)
+                self.env["LRC_REVIEW_CHECKLIST"] = ""
+                result, copy, checklist = self.run_with_cfg(content)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(copy / "outputs" / "reports"), "--checklist", str(checklist)])
+                self.assertIn("Reviewing the songs the checklist marks", result.stdout)
 
     def test_a_dropped_target_never_gets_the_checklist(self) -> None:
         checklist = self.tmp / "DF_checklist.md"
