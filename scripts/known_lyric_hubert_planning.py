@@ -8,6 +8,7 @@ import math
 import statistics
 import unicodedata
 from numeral_reading import numerals_for_alignment
+from ruby_reading import ruby_for_alignment
 from local_whisper_retry import CROSSLINE_RETRY_FORWARD_OVERLAP_SECONDS, LOCAL_WHISPER_CONTEXT_MARGIN_SECONDS
 from report_trust import _RUNTIME_BACKEND_PROVENANCE_PROJECTION_SEED_KEY, _RUNTIME_POSTCENTRAL_EVIDENCE_BUNDLES_KEY, _timing_failure_requires_review
 from timing_core import EvaluatedBackendBundle, IndependentCurrentOnsetEvidence, PREFIX_ACOUSTIC_ASSOCIATION_SECONDS, TimingCandidate, analyze_candidate_regions, derive_reliable_tail
@@ -96,7 +97,7 @@ def _known_lyric_hiragana_reading(text: str) -> str | None:
     if converter is None:
         return None
     try:
-        converted = converter.convert(numerals_for_alignment(unicodedata.normalize("NFKC", text)))  # type: ignore[attr-defined]
+        converted = converter.convert(numerals_for_alignment(unicodedata.normalize("NFKC", ruby_for_alignment(text))))  # type: ignore[attr-defined]
     except Exception:
         return None
     pieces: list[str] = []

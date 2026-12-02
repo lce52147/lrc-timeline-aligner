@@ -24,6 +24,7 @@ from audio_features import AudioFeatures
 from runtime_base import CanonicalWrittenTime, LrcError, _timing_content_digest, canonicalize_lrc_time, run_command
 from runtime_base import _timing_spans_from_value
 import lrc_stage_timings
+from ruby_reading import ruby_for_alignment
 from text_encoding import LyricEncodingError, read_lyric_text
 
 
@@ -752,7 +753,7 @@ def japanese_romaji(text: str) -> str | None:
     if converter is None:
         return None
     try:
-        converted = converter.convert(text)  # type: ignore[attr-defined]
+        converted = converter.convert(ruby_for_alignment(text))  # type: ignore[attr-defined]
     except Exception:
         return None
     romaji = "".join(str(item.get("hepburn", "")) for item in converted if isinstance(item, dict))

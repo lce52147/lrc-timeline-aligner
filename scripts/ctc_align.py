@@ -22,6 +22,7 @@ import torchaudio
 
 import runtime_paths
 from numeral_reading import numerals_for_alignment
+from ruby_reading import ruby_for_alignment
 
 
 SAMPLE_RATE = 16_000
@@ -98,7 +99,7 @@ def build_unidic_tagger() -> object | None:
 
 
 def transcript_romanize(converter: object, tagger: object | None, text: str) -> tuple[str, str]:
-    text = numerals_for_alignment(text)
+    text = numerals_for_alignment(ruby_for_alignment(text))
     if tagger is not None:
         try:
             reading = "".join(
