@@ -9,8 +9,10 @@ ROOT = Path(__file__).resolve().parents[2]
 REVIEW = ROOT / "_review"
 MODEL = ROOT / "models" / "hubert-phoneme-ctc"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from common import select_songs  # noqa: E402
+from ruby_reading import ruby_for_alignment  # noqa: E402
 
 
 def parser() -> argparse.ArgumentParser:
@@ -40,7 +42,7 @@ def main() -> int:
         else:
             for row in song["rows"]:
                 try:
-                    raw = pyopenjtalk.g2p(str(row["text"]), kana=False)
+                    raw = pyopenjtalk.g2p(ruby_for_alignment(str(row["text"])), kana=False)
                     tokens = [item for item in raw.split() if item and item not in {"pau", "sil"}]
                     unknown = sorted({item for item in tokens if item not in vocab})
                     if not tokens:

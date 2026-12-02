@@ -58,12 +58,43 @@ class RubyForAlignmentTests(unittest.TestCase):
         ]:
             self.assertEqual(ruby_for_alignment(line), line, line)
 
+    def test_gikun_of_one_word_swaps_whatever_the_reading_length(self):
+        for source, expected in {
+            "瞬間(とき)": "とき", "瞬間(いま)": "いま", "一瞬(いま)": "いま", "表情(かお)": "かお", "永久(とわ)": "とわ",
+            "性格違うのに惹(ひ)き合う": "性格違うのにひき合う", "市販薬(くすり)": "くすり",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_compound_split_by_the_analyzer_swaps_when_the_bracket_covers_it(self):
+        for source, expected in {
+            "既視感(デジャヴ)": "デジャヴ", "輪舞曲(ロンド)": "ロンド",
+            "流星群(りゅうせいぐん)": "りゅうせいぐん", "世界中(せかいじゅう)": "せかいじゅう",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_square_brackets_are_ruby_when_kana_only(self):
+        for source, expected in {
+            "世界[ほし]": "ほし", "刻[とき]": "とき", "芸術[アート]": "アート", "世界［ほし］": "ほし",
+            "私の世界[ほし]が": "私のほしが",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+        for line in ["[Chorus]", "歌[x2]", "[ほし]", "夢[Yume]", "夢[ゆめ見る]"]:
+            self.assertEqual(ruby_for_alignment(line), line, line)
+
     def test_particle_before_the_kanji_is_not_the_same_word(self):
         self.assertEqual(ruby_for_alignment("君の街(まち)"), "君のまち")
 
     def test_line_without_brackets_is_unchanged(self):
         self.assertEqual(ruby_for_alignment("夜に駆ける"), "夜に駆ける")
         self.assertEqual(ruby_for_alignment(""), "")
+
+
+class ReviewerReadingTests(unittest.TestCase):
+    def test_reviewers_read_the_ruby_swap(self):
+        import pathlib
+        for name in ("build_hubp_plan.py", "run_xlsr.py"):
+            text = (pathlib.Path(__file__).parent / "reviewers" / name).read_text(encoding="utf-8")
+            self.assertIn("ruby_for_alignment(", text, name)
 
 
 class RubyAlignerTextTests(unittest.TestCase):

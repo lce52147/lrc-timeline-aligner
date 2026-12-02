@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import japanese_ctc_align as jactc  # noqa: E402
 from common import select_songs  # noqa: E402
+from ruby_reading import ruby_for_alignment  # noqa: E402
 
 import torch  # noqa: E402
 import torchaudio  # noqa: E402
@@ -61,7 +62,7 @@ def align_song(processor, model, device: str, audio: Path, lines: list[str]) -> 
         logits = model(waveform.to(device)).logits
     log_probs = torch.log_softmax(logits, dim=-1).cpu()
     separator = processor.tokenizer("|").input_ids
-    line_tokens = [processor.tokenizer(line).input_ids for line in lines]
+    line_tokens = [processor.tokenizer(ruby_for_alignment(line)).input_ids for line in lines]
     if any(not tokens for tokens in line_tokens):
         raise RuntimeError("empty XLSR tokenization")
     flattened: list[int] = []
