@@ -138,6 +138,8 @@ def _flac_layout(path: Path) -> "tuple[int, int] | None":
             if len(rest) < 6:
                 return None
             skip = 10 + ((rest[2] & 0x7F) << 21 | (rest[3] & 0x7F) << 14 | (rest[4] & 0x7F) << 7 | (rest[5] & 0x7F))
+            if rest[1] & 0x10:  # ID3v2.4 footer flag: a 10-byte footer follows the tag
+                skip += 10
             handle.seek(skip)
             head = handle.read(4)
         else:
@@ -229,8 +231,10 @@ def tolerant_decode_source(path: "Path | str", work_dir: "Path | str | None" = N
             _TOLERANT_CACHE[key] = None
             return source
         layout = _flac_layout(source)
-        wav = _sndfile_to_wav(source, Path(work_dir) if work_dir is not None else _tolerant_work_dir(),
-                              layout[1] if layout else 0)
+        # Without a known STREAMINFO total the decoded length cannot be verified: keep the original path.
+        wav = None
+        if layout is not None and layout[1] > 0:
+            wav = _sndfile_to_wav(source, Path(work_dir) if work_dir is not None else _tolerant_work_dir(), layout[1])
     except Exception:  # noqa: BLE001 - any failure keeps the old (ffmpeg) behaviour
         wav = None
     _TOLERANT_CACHE[key] = wav
@@ -259,7 +263,7 @@ def _sndfile_to_wav(source: Path, folder: Path, expected_frames: int) -> "Path |
                     break
                 writer.write(block)
                 frames += len(block)
-    if frames <= 0 or (expected_frames and frames != expected_frames):
+    if frames <= 0 or frames != expected_frames:
         target.unlink(missing_ok=True)
         return None
     return target

@@ -15,6 +15,7 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 import torch
 import torchaudio
 from transformers import AutoModelForCTC, AutoProcessor
+import runtime_paths
 from multimodel_consensus import hf_model_load_options
 from numeral_reading import numerals_for_alignment
 
@@ -27,7 +28,7 @@ def decode_audio(audio_path: Path, start: float | None = None, end: float | None
     command = ["ffmpeg", "-v", "error"]
     if start is not None:
         command.extend(["-ss", f"{start:.3f}"])
-    command.extend(["-i", str(audio_path)])
+    command.extend(["-i", str(runtime_paths.tolerant_decode_source(audio_path))])
     if end is not None:
         command.extend(["-t", f"{max(0.01, end - start):.3f}"] if start is not None else ["-to", f"{end:.3f}"])
     command.extend(["-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"])
