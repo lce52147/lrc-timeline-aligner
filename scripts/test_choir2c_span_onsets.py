@@ -115,8 +115,8 @@ class CloudChoice(unittest.TestCase):
         return run_case(self.written, self.statuses, per_model, **kw)
 
     def test_larger_cloud_beats_cluster_that_agrees_with_ctc(self):
-        # FB/JG/TA/M1J at 24.2 (4 models), MMS/M1E at 25.2 (beside the written time, outside the 0.10 s support tolerance).
-        got = self.one({FB: 24.2, JG: 24.2, TA: 24.25, M1J: 24.3, MMS: 25.2, M1E: 25.22, JA: 40.0})
+        # FB/JG/TA/M1J at 24.2 (4 models), MMS/M1E at 25.0 (the written time).
+        got = self.one({FB: 24.2, JG: 24.2, TA: 24.25, M1J: 24.3, MMS: 25.0, M1E: 25.02, JA: 40.0})
         self.assertAlmostEqual(got[1].seconds, 24.24, delta=0.1)
 
     def test_split_cloud_with_ctc_side_needs_a_clear_lead(self):
@@ -126,7 +126,7 @@ class CloudChoice(unittest.TestCase):
 
     def test_split_cloud_is_decided_by_the_onset_even_for_one_model(self):
         got = self.one(
-            {JG: 31.0, MMS: 31.05, M1E: 31.1, FB: 25.2, M1J: 25.3, TA: 40.2, JA: 50.0},
+            {JG: 31.0, MMS: 31.05, M1E: 31.1, FB: 25.0, M1J: 25.1, TA: 40.2, JA: 50.0},
             onsets=((40.4, "dip"),),
         )
         self.assertAlmostEqual(got[1].seconds, 40.4, places=2)

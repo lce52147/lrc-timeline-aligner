@@ -503,8 +503,8 @@ def choose_consensus_overrides(
 # A written time is SUPPORTED when at least two independent sources sit within
 # the consensus tolerance (TAU_SECONDS) of it: model families, plus the row's
 # own CTC time (ctc-current and audio-validated-current are one source).
-# A supported time is never rewritten by the span or order stage; the stage's
-# proposal is kept as a suggestion for the reviewer.
+# The order stage never moves a supported time; its proposal is kept as a
+# suggestion for the reviewer.
 CTC_SUPPORT_SOURCES = frozenset({"ctc-current", "audio-validated-current"})
 CTC_SUPPORT_SOURCE = "ctc-current"
 SUPPORT_MIN_SOURCES = 2
@@ -1182,35 +1182,14 @@ def choose_span_replacements(
     windows: Sequence[Mapping[str, object]],
     span_outputs: Mapping[int | str, Mapping[str, object]],
     suspects: Mapping[int, str],
-    **kwargs: object,
-) -> dict[int, SpanReplacement]:
-    """The replacements of ``choose_span_decisions`` (see there)."""
-    return choose_span_decisions(
-        written_times, statuses, windows, span_outputs, suspects, **kwargs
-    )[0]
-
-
-def choose_span_decisions(
-    written_times: Sequence[float],
-    statuses: Sequence[str],
-    windows: Sequence[Mapping[str, object]],
-    span_outputs: Mapping[int | str, Mapping[str, object]],
-    suspects: Mapping[int, str],
     *,
     onsets: Sequence[tuple[float, str]] = (),
     tau: float = SPAN_TAU_SECONDS,
     min_families: int = SPAN_MIN_FAMILIES,
     min_models: int = SPAN_MIN_MODELS,
     min_shift: float = SPAN_MIN_SHIFT_SECONDS,
-    ctc_times: Mapping[int, Sequence[float]] | None = None,
-) -> tuple[dict[int, SpanReplacement], dict[int, SpanReplacement]]:
+) -> dict[int, SpanReplacement]:
     """Replace suspect CTC rows by span evidence; touch nothing else.
-
-    Returns ``(replacements, suggestions)``. A row whose written time is
-    supported (``written_time_support``: two sources within the consensus
-    tolerance, counting the span models of this row and its own CTC times in
-    ``ctc_times``) is never replaced: the replacement the rules above would
-    have made is returned in ``suggestions`` and the caller flags the row.
 
     Per suspect row the model times form disjoint clusters. A cluster that
     sits at a vocal onset (re-entry after a silence gap or breath dip) counts
@@ -1231,12 +1210,7 @@ def choose_span_decisions(
     has had time to be sung (with a model within ``ONSET_MODEL_HINT_SECONDS``).
     """
     result: dict[int, SpanReplacement] = {}
-    suggestions: dict[int, SpanReplacement] = {}
     gap_onsets = tuple(sorted(t for t, tier in onsets if tier == "gap"))
-
-    def supported(k: int, row_times: Mapping[str, object], written: float) -> bool:
-        return is_supported(written, row_times, (ctc_times or {}).get(k, ()))
-
     for window in windows:
         try:
             key = int(window["entry_index"])
@@ -1349,7 +1323,7 @@ def choose_span_decisions(
                     center = chosen.onset
                 if abs(center - written) <= min_shift or not feasible(center):
                     continue
-                proposal = SpanReplacement(
+                result[k] = SpanReplacement(
                     entry_index=k,
                     seconds=float(center),
                     old_seconds=written,
@@ -1359,10 +1333,6 @@ def choose_span_decisions(
                     model_times=tuple(sorted(chosen.members)),
                     reason=f"suspect-{suspects[k]}" + ("+onset" if chosen.onset is not None else ""),
                 )
-                if supported(k, row_times, written):
-                    suggestions[k] = proposal
-                    continue
-                result[k] = proposal
                 previous = center
                 continue
             if any(len(c.members) >= 2 for c in clusters):
@@ -1384,7 +1354,7 @@ def choose_span_decisions(
                     break
                 if not feasible(onset_time):
                     break
-                proposal = SpanReplacement(
+                result[k] = SpanReplacement(
                     entry_index=k,
                     seconds=float(onset_time),
                     old_seconds=written,
@@ -1394,10 +1364,6 @@ def choose_span_decisions(
                     )),
                     reason=f"suspect-{suspects[k]}+onset-only",
                 )
-                if supported(k, row_times, written):
-                    suggestions[k] = proposal
-                    break
-                result[k] = proposal
                 previous = onset_time
                 break
-    return result, suggestions
+    return result

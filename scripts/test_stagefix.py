@@ -1,10 +1,10 @@
-"""STAGEFIX-RULE: a written time that two sources support is never rewritten by span rescue or order enforcement.
+"""STAGEFIX-ORDERONLY: a written time that two sources support is never moved by order enforcement (span rescue is v1.11).
 
 Supported = at least two distinct sources (model families, plus the row's own CTC time: ctc-current and
 audio-validated-current are one source) within the consensus tolerance TAU_SECONDS of the written time.
-A supported row keeps its time; the stage's proposal is stored as a suggestion and the row is flagged for review.
+A supported row keeps its time; the order stage's proposal is stored as a suggestion and the row is flagged for review.
 
-The numbers are the stored model times of the CC2 reports (DF 22, 40, 70, 247, 248) and of the Choir 'S' Choir bench.
+The numbers are the stored model times of the CC2 reports (DF 22, 40, 70).
 """
 import argparse
 import copy
@@ -21,8 +21,6 @@ import multimodel_consensus as mc
 import review_presentation
 import review_server
 from multimodel_consensus import (
-    choose_span_decisions,
-    choose_span_replacements,
     is_supported,
     written_time_support,
 )
@@ -40,77 +38,6 @@ MMS1B_JPN = "mms1b:jpn:native"
 _REPORT_FIXTURE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "test_fixtures", "choir_guard_report_trimmed.json"
 )
-
-
-def span_case(written, target, models):
-    """One span window: trusted row before, the suspect row ``target`` (index in ``written``), trusted row after."""
-    prev_time, next_time = written[target - 1], written[target + 1]
-    window = {
-        "entry_index": target, "span": True, "start": prev_time - 0.3, "end": next_time + 4.0,
-        "text_start_index": target - 1, "target_offset": 0,
-        "line_indices": [target - 1, target, target + 1], "run": [target],
-        "texts": ["x" * 10] * 3,
-    }
-    outputs = {target: {name: [prev_time, value, next_time] for name, value in models.items()}}
-    statuses = ["provisional_unresolved"] * len(written)
-    return statuses, [window], outputs, {target: "cloud-outlier"}
-
-
-def decide(written, target, models, onsets=(), ctc=None):
-    """(replacements, suggestions); ``ctc`` = times of the row's own ctc-current / audio-validated-current candidates."""
-    statuses, windows, outputs, suspects = span_case(written, target, models)
-    return choose_span_decisions(
-        written, statuses, windows, outputs, suspects, onsets=list(onsets),
-        ctc_times={target: ctc if ctc is not None else [written[target]]},
-    )
-
-
-def replacements_only(written, target, models, onsets=()):
-    statuses, windows, outputs, suspects = span_case(written, target, models)
-    return choose_span_replacements(written, statuses, windows, outputs, suspects, onsets=list(onsets))
-
-
-# DF 248 line 7 (index 6): written 89.59 is the CTC time (ctc-current + audio-validated-current) and the reviewed time.
-DF248_WRITTEN = [60.0, 65.0, 68.0, 70.0, 71.0, 71.91, 89.59, 108.9]
-DF248_MODELS = {
-    EN_LV60: 97.763, EN_XLSR: 88.638, EN_TORCH: 88.678, JA: 98.143,
-    MMS: 89.339, MMS1B_ENG: 89.559, MMS1B_JPN: 97.743,
-}
-DF248_ONSETS = [(97.7, "gap")]
-
-# DF 247 line 9 (index 8): written 143.26 (a ctc-local-window-wide time, no model near it), every model says 138.75.
-DF247_WRITTEN = [100.0, 105.0, 110.0, 115.0, 120.0, 125.0, 130.0, 134.0, 143.26, 150.0]
-DF247_MODELS = {
-    EN_LV60: 138.799, EN_XLSR: 137.97, EN_TORCH: 138.819, JA: 138.779,
-    MMS: 138.759, MMS1B_ENG: 138.759, MMS1B_JPN: 138.759,
-}
-
-# Choir 'S' Choir, repaired lines whose written time has no support (still rewritten).
-S13_25_WRITTEN = [120.0, 126.0, 132.44, 138.71, 144.0, 150.0]
-S13_25_MODELS = {MMS1B_JPN: 134.22, MMS: 134.90, MMS1B_ENG: 134.90, EN_LV60: 135.24, EN_TORCH: 135.26, JA: 137.09}
-S13_25_ONSETS = [(139.55, "step")]
-S13_30_WRITTEN = [150.0, 156.0, 161.81, 165.19, 174.59, 180.0]
-S13_30_MODELS = {EN_LV60: 168.25, MMS: 168.23, MMS1B_ENG: 168.23, MMS1B_JPN: 168.23, EN_TORCH: 168.25, JA: 168.31}
-
-# CONFLICT lines: repaired on the dev set, but the written CTC time is supported by this definition
-# (a model family within 0.10 s plus the row's own CTC time), so the rule stops repairing them.
-S13_6_WRITTEN = [30.0, 36.0, 40.0, 41.0, 42.0, 45.4, 50.0]
-S13_6_MODELS = {
-    JA: 34.09, EN_LV60: 44.55, EN_XLSR: 44.55, EN_TORCH: 44.61,
-    MMS1B_ENG: 44.67, MMS: 45.41, MMS1B_JPN: 45.43,
-}
-S13_26_WRITTEN = [120.0, 125.0, 130.0, 135.0, 138.0, 140.0, 144.0, 150.0]
-S13_26_MODELS = {
-    EN_LV60: 139.39, EN_XLSR: 139.41, EN_TORCH: 142.89, MMS1B_ENG: 142.79,
-    JA: 143.27, MMS: 144.03, MMS1B_JPN: 144.47,
-}
-S13_26_ONSETS = [(142.35, "gap")]
-S13_40_WRITTEN = [220.0, 224.0, 228.0, 232.0, 235.0, 237.93, 250.0]
-S13_40_MODELS = {
-    EN_LV60: 236.39, MMS: 236.51, MMS1B_ENG: 236.63, EN_XLSR: 238.01,
-    MMS1B_JPN: 238.01, EN_TORCH: 241.19, JA: 242.57,
-}
-S13_40_ONSETS = [(241.15, "step"), (241.5, "dip")]
 
 
 class SupportDefinition(unittest.TestCase):
@@ -141,62 +68,9 @@ class SupportDefinition(unittest.TestCase):
             self.assertNotIn(key, table)
         self.assertEqual(table["span_tau_seconds"], 0.60)
 
-
-class SpanKeepsSupportedWrittenTime(unittest.TestCase):
-    def test_df248_line7_is_kept_and_the_proposal_becomes_a_suggestion(self):
-        replaced, suggested = decide(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS, ctc=[89.59, 89.59])
-        self.assertEqual(replaced, {})
-        self.assertAlmostEqual(suggested[6].seconds, 97.76, delta=0.03)
-        self.assertEqual(suggested[6].old_seconds, 89.59)
-
-    def test_df248_line7_without_support_it_is_rewritten_as_in_v1_10(self):
-        replaced, suggested = decide(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS, ctc=[])
-        self.assertAlmostEqual(replaced[6].seconds, 97.76, delta=0.03)
-        self.assertEqual(suggested, {})
-        old = replacements_only(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS)
-        self.assertEqual(old[6].seconds, replaced[6].seconds)
-
-    def test_df247_line9_is_unsupported_and_still_rescued_for_review(self):
-        replaced, suggested = decide(DF247_WRITTEN, 8, DF247_MODELS, [(138.75, "gap")], ctc=[])
-        self.assertAlmostEqual(replaced[8].seconds, 138.77, delta=0.05)
-        self.assertEqual(replaced[8].old_seconds, 143.26)
-        self.assertEqual(suggested, {})
-        self.assertEqual(FINAL_LINE_TRUST_CLASSIFICATION["F3-span-rescued"], "REVIEW")
-
-    def test_the_old_entry_point_returns_only_replacements(self):
-        self.assertEqual(sorted(replacements_only(DF248_WRITTEN, 6, DF248_MODELS, DF248_ONSETS)), [6])
-
-
-class UnsupportedChoirLinesAreStillRepaired(unittest.TestCase):
-    def check(self, written, target, models, onsets, expected):
-        replaced, suggested = decide(written, target, models, onsets)
-        self.assertIn(target, replaced)
-        self.assertAlmostEqual(replaced[target].seconds, expected, delta=0.03)
-        self.assertEqual(suggested, {})
-
-    def test_s13_line25_cloud_against_a_ctc_time_no_model_supports(self):
-        self.check(S13_25_WRITTEN, 3, S13_25_MODELS, S13_25_ONSETS, 134.9)
-
-    def test_s13_line30_six_models_agree_against_the_ctc_time(self):
-        self.check(S13_30_WRITTEN, 3, S13_30_MODELS, [], 168.24)
-
-
-class ConflictChoirLinesAreSupportedSoKept(unittest.TestCase):
-    """The rule, applied as defined, stops repairing these dev-set lines (reported as a conflict, not bent)."""
-
-    def check(self, written, target, models, onsets):
-        replaced, suggested = decide(written, target, models, onsets)
-        self.assertEqual(replaced, {})
-        self.assertIn(target, suggested)
-
-    def test_s13_line6(self):
-        self.check(S13_6_WRITTEN, 5, S13_6_MODELS, [(43.45, "dip")])
-
-    def test_s13_line26(self):
-        self.check(S13_26_WRITTEN, 6, S13_26_MODELS, S13_26_ONSETS)
-
-    def test_s13_line40(self):
-        self.check(S13_40_WRITTEN, 5, S13_40_MODELS, S13_40_ONSETS)
+    def test_span_rescue_is_the_v1_11_function(self):
+        self.assertFalse(hasattr(mc, "choose_span_decisions"))
+        self.assertFalse(hasattr(asr_backends, "choose_span_decisions"))
 
 
 def _candidate(source, seconds, cid):
@@ -302,9 +176,10 @@ class OrderKeepsSupportedRows(unittest.TestCase):
 
 class FlagsAndReviewPage(unittest.TestCase):
     def test_new_flags_need_review(self):
-        for flag in ("F3-span-suggested", "F3-order-suggested"):
-            self.assertEqual(FINAL_LINE_TRUST_CLASSIFICATION[flag], "REVIEW")
-            self.assertTrue(self_check_flags_require_review([flag]))
+        flag = "F3-order-suggested"
+        self.assertEqual(FINAL_LINE_TRUST_CLASSIFICATION[flag], "REVIEW")
+        self.assertTrue(self_check_flags_require_review([flag]))
+        self.assertNotIn("F3-span-suggested", FINAL_LINE_TRUST_CLASSIFICATION)
 
     def test_self_check_flags_suggested_rows(self):
         n = 4
@@ -317,16 +192,14 @@ class FlagsAndReviewPage(unittest.TestCase):
         report = {
             "assignments": [{"entry": i + 1} for i in range(n)],
             "order_enforcement": {"entries": [], "suggested_entries": [3]},
-            "span_rescue": {"entries": [], "suggested_entries": [2]},
         }
         check = central_commit.compute_final_timing_self_check(report, state, entries)
-        self.assertIn("F3-span-suggested", check["flags_by_entry"]["2"])
         self.assertIn("F3-order-suggested", check["flags_by_entry"]["3"])
         self.assertNotIn("1", check["flags_by_entry"])
 
     def test_suggestion_text_names_the_time_and_says_nothing_was_changed(self):
         detail = review_presentation.reason_detail(
-            ["F3-span-suggested"], suggested_seconds=97.76,
+            ["F3-order-suggested"], suggested_seconds=97.76,
         )
         self.assertEqual(detail["kind"], review_presentation.KIND_DETECTED)
         self.assertEqual(detail["text"], "建議時間 01:37.76，原時間有模型支持，未自動修改。")
@@ -337,18 +210,13 @@ class FlagsAndReviewPage(unittest.TestCase):
         }
         self.assertEqual(review_presentation.classify_risk(assignment, ["review-required"], 8959)[0], "low")
         self.assertEqual(
-            review_presentation.classify_risk(assignment, ["F3-span-suggested"], 8959), ("normal", "stage-suggestion")
-        )
-        self.assertEqual(
             review_presentation.classify_risk(assignment, ["F3-order-suggested"], 8959), ("normal", "stage-suggestion")
         )
 
     def test_server_reads_the_suggested_time_from_the_stage_report(self):
         report = {
-            "span_rescue": {"suggestions": [{"entry": 7, "suggested_seconds": 97.763}]},
             "order_enforcement": {"suggestions": [{"entry": 15, "suggested_seconds": 117.67}]},
         }
-        self.assertEqual(review_server._stage_suggestion(report, 7), 97.763)
         self.assertEqual(review_server._stage_suggestion(report, 15), 117.67)
         self.assertIsNone(review_server._stage_suggestion(report, 3))
 
@@ -356,9 +224,10 @@ class FlagsAndReviewPage(unittest.TestCase):
         page_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_page", "index.html")
         with open(page_path, encoding="utf-8") as handle:
             page = handle.read()
-        for code in ("F3-span-suggested", "F3-order-suggested"):
+        for code in ("F3-order-suggested",):
             self.assertIn("'%s':'" % code, page)
             self.assertIn("'%s'" % code, page.split("const MOVED_CODES", 1)[1].split("\n", 1)[0])
+        self.assertNotIn("F3-span-suggested", page)
         self.assertIn("未自動修改", page)
 
 

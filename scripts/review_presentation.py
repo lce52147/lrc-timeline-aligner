@@ -123,7 +123,7 @@ def evidence_summary(assignment: object, current_cs: object) -> dict[str, int]:
     return {"sources": len(sources), "supporting": len(near)}
 
 
-SUGGESTED_CODES = ("F3-span-suggested", "F3-order-suggested")
+SUGGESTED_CODES = ("F3-order-suggested",)
 
 
 def suggested_text(suggested_seconds: object) -> str:

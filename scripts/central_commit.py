@@ -1804,9 +1804,6 @@ def compute_final_timing_self_check(
         for entry_number in rescue.get("entries") or ():
             if isinstance(entry_number, int) and 1 <= entry_number <= len(times):
                 flagged[entry_number].append("F3-span-rescued")
-        for entry_number in rescue.get("suggested_entries") or ():
-            if isinstance(entry_number, int) and 1 <= entry_number <= len(times):
-                flagged[entry_number].append("F3-span-suggested")
     positive=[d for d in gaps if d>0]
     median_gap=float(statistics.median(positive)) if positive else 0.0
     if median_gap:

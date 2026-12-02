@@ -801,12 +801,11 @@ def _seconds_cs(value):
 
 
 def _stage_suggestion(report: dict, entry: int) -> float | None:
-    """The time a stage proposed for a supported line it left in place (span rescue or order stage)."""
-    for key in ("span_rescue", "order_enforcement"):
-        stage = report.get(key)
-        for item in (stage.get("suggestions") or []) if isinstance(stage, dict) else []:
-            if isinstance(item, dict) and item.get("entry") == entry and isinstance(item.get("suggested_seconds"), (int, float)):
-                return float(item["suggested_seconds"])
+    """The time the order stage proposed for a supported line it left in place."""
+    stage = report.get("order_enforcement")
+    for item in (stage.get("suggestions") or []) if isinstance(stage, dict) else []:
+        if isinstance(item, dict) and item.get("entry") == entry and isinstance(item.get("suggested_seconds"), (int, float)):
+            return float(item["suggested_seconds"])
     return None
 
 

@@ -20,7 +20,7 @@ import runtime_paths
 import file_digest
 import model_cache
 from model_cache import ModelCacheMiss
-from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_decisions, consensus_report, CTC_SUPPORT_SOURCES, enforce_lyric_order, is_supported, OrderReplacement, questioned_overrides, split_supported, model_disagreement_review, model_identity, span_thresholds, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
+from multimodel_consensus import PROTOCOL_REVISION as MULTIMODEL_PROTOCOL_REVISION, active_model_specs, SPAN_PROTOCOL_REVISION, build_span_windows, build_windows, choose_consensus_overrides, choose_span_replacements, consensus_report, CTC_SUPPORT_SOURCES, enforce_lyric_order, is_supported, OrderReplacement, questioned_overrides, split_supported, model_disagreement_review, model_identity, span_thresholds, suspect_rows, vocal_active_end, vocal_onsets, vocal_silences
 from acoustic_hypotheses import apply_whisperx_lyric_refinement, blend_tail_repair_with_forced, has_repeated_asr_tail, repair_intro_hallucination, repair_long_segment_hallucinations, repair_tail_hallucination, sync_scratch_assignment_timestamps
 from ctc_refinement import _BOUNDED_RETRY_MODEL_IDENTITY, annotate_ctc_boundary_evidence, apply_ctc_acoustic_backtrack
 from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_participation, add_alignment_diagnostics, candidate_selection_quality, candidate_summary, report_quality, update_report_confidence_metrics
@@ -519,26 +519,12 @@ def _apply_span_rescue_runtime(
         return state
     diagnostic["model_outputs"] = span_outputs
     diagnostic["errors"] = payload.get("errors", {})
-    replacements, suggestions = choose_span_decisions(
-        written_times, statuses, windows, span_outputs, suspects, onsets=onsets,
-        ctc_times={index: _decision_ctc_times(state.decisions[index]) for index in suspects},
+    replacements = choose_span_replacements(
+        written_times, statuses, windows, span_outputs, suspects, onsets=onsets
     )
     diagnostic["status"] = "replaced" if replacements else "no-replacement"
     timings["total"] = round(time.monotonic() - started, 3)
     diagnostic["entries"] = [index + 1 for index in sorted(replacements)]
-    # Supported written times are kept; the proposal is only a suggestion
-    # (flagged F3-span-suggested by the final self-check).
-    diagnostic["suggested_entries"] = [index + 1 for index in sorted(suggestions)]
-    diagnostic["suggestions"] = [
-        {
-            "entry": index + 1,
-            "kept_seconds": round(item.old_seconds, 3),
-            "suggested_seconds": round(item.seconds, 3),
-            "support_families": list(item.support_families),
-            "reason": item.reason,
-        }
-        for index, item in sorted(suggestions.items())
-    ]
     diagnostic["rows"] = [
         {
             "entry": index + 1,
