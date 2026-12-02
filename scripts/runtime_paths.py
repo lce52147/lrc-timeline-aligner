@@ -125,6 +125,146 @@ def ffmpeg() -> str:
     return "ffmpeg"
 
 
+_TOLERANT_CACHE: "dict[tuple[str, int, int], Path | None]" = {}
+_TOLERANT_DIR: "list[Path]" = []
+
+
+def _flac_layout(path: Path) -> "tuple[int, int] | None":
+    """(offset of the first byte after the metadata chain, STREAMINFO total samples)."""
+    with path.open("rb") as handle:
+        head = handle.read(4)
+        if head[:3] == b"ID3":
+            rest = handle.read(6)
+            if len(rest) < 6:
+                return None
+            skip = 10 + ((rest[2] & 0x7F) << 21 | (rest[3] & 0x7F) << 14 | (rest[4] & 0x7F) << 7 | (rest[5] & 0x7F))
+            handle.seek(skip)
+            head = handle.read(4)
+        else:
+            skip = 0
+        if head != b"fLaC":
+            return None
+        pos = skip + 4
+        total = 0
+        while True:
+            header = handle.read(4)
+            if len(header) < 4:
+                return None
+            kind, length = header[0] & 0x7F, int.from_bytes(header[1:4], "big")
+            if kind == 0 and length >= 18:
+                body = handle.read(length)
+                total = int.from_bytes(body[10:18], "big") & 0xFFFFFFFFF
+            else:
+                handle.seek(length, 1)
+            pos += 4 + length
+            if header[0] & 0x80:
+                return pos, total
+
+
+def _flac_chain_clean(path: Path) -> bool:
+    """True when a frame sync follows the metadata chain (the normal, ffmpeg-readable layout)."""
+    layout = _flac_layout(path)
+    if layout is None:
+        return False
+    with path.open("rb") as handle:
+        handle.seek(layout[0])
+        sync = handle.read(2)
+    return len(sync) == 2 and sync[0] == 0xFF and sync[1] in (0xF8, 0xF9)
+
+
+def _ffmpeg_decodes(path: Path) -> bool:
+    import subprocess
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [ffmpeg(), "-v", "error", "-t", "1", "-i", str(path), "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            timeout=60, creationflags=flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and bool(proc.stdout)
+
+
+def _tolerant_work_dir() -> Path:
+    if not _TOLERANT_DIR:
+        import atexit
+        import shutil
+        import tempfile
+
+        folder = Path(tempfile.mkdtemp(prefix="lrc-tolerant-decode-"))
+        atexit.register(shutil.rmtree, str(folder), True)
+        _TOLERANT_DIR.append(folder)
+    return _TOLERANT_DIR[0]
+
+
+def tolerant_decode_source(path: "Path | str", work_dir: "Path | str | None" = None) -> Path:
+    """Path to decode instead of ``path`` when ffmpeg cannot read a FLAC that libFLAC can.
+
+    A FLAC with stray bytes between its metadata chain and the first frame
+    (old cover residue) decodes to zero samples in ffmpeg but completely in
+    libsndfile.  For such a file this returns a temporary PCM WAV under
+    ``work_dir`` (default: a folder removed at exit), after checking that its
+    frame count equals STREAMINFO.  Every other input, and any failure, returns
+    ``path`` unchanged.  The source file is only read.  The verdict is cached
+    per path + mtime + size.
+    """
+    source = Path(path)
+    if source.suffix.casefold() != ".flac":
+        return source
+    try:
+        stat = source.stat()
+        key = (str(source), int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        return source
+    if key in _TOLERANT_CACHE:
+        cached = _TOLERANT_CACHE[key]
+        if cached is None:
+            return source
+        if cached.is_file():
+            return cached
+    try:
+        if _flac_chain_clean(source) or _ffmpeg_decodes(source):
+            _TOLERANT_CACHE[key] = None
+            return source
+        layout = _flac_layout(source)
+        wav = _sndfile_to_wav(source, Path(work_dir) if work_dir is not None else _tolerant_work_dir(),
+                              layout[1] if layout else 0)
+    except Exception:  # noqa: BLE001 - any failure keeps the old (ffmpeg) behaviour
+        wav = None
+    _TOLERANT_CACHE[key] = wav
+    return wav if wav is not None else source
+
+
+def _sndfile_to_wav(source: Path, folder: Path, expected_frames: int) -> "Path | None":
+    import hashlib
+
+    import soundfile as sf
+
+    folder.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(str(source).encode("utf-8", "replace")).hexdigest()[:12]
+    target = folder / f"tolerant_{name}.wav"
+    with sf.SoundFile(str(source)) as reader:
+        subtype = "PCM_24" if reader.subtype == "PCM_24" else "PCM_16"
+        # A plain sequential read stops at the stray bytes (libsndfile error 158);
+        # seeking to the start re-synchronizes on the first real frame.
+        reader.seek(0)
+        frames = 0
+        with sf.SoundFile(str(target), "w", samplerate=reader.samplerate, channels=reader.channels,
+                          subtype=subtype, format="WAV") as writer:
+            while True:
+                block = reader.read(1 << 20, dtype="int32")
+                if not len(block):
+                    break
+                writer.write(block)
+                frames += len(block)
+    if frames <= 0 or (expected_frames and frames != expected_frames):
+        target.unlink(missing_ok=True)
+        return None
+    return target
+
+
 def hf_hub_cache(
     environ: "os._Environ[str] | dict[str, str] | None" = None,
     *,

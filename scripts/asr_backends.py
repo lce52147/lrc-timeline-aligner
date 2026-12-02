@@ -1257,7 +1257,7 @@ def decode_temp_wav(audio_path: Path) -> Path:
             "-v",
             "error",
             "-i",
-            str(audio_path),
+            str(runtime_paths.tolerant_decode_source(audio_path)),
             "-ac",
             "1",
             "-ar",
@@ -1533,7 +1533,7 @@ def decode_temp_wav_window(audio_path: Path, start: float, end: float) -> Path:
     proc = subprocess.run(
         [
             runtime_paths.ffmpeg(), "-y", "-v", "error",
-            "-i", str(audio_path),
+            "-i", str(runtime_paths.tolerant_decode_source(audio_path)),
             "-ss", f"{start:.6f}",
             "-t", f"{end - start:.6f}",
             "-ac", "1", "-ar", "16000",

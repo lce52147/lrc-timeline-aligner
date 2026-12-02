@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,9 @@ from transformers import AutoModelForCTC, AutoProcessor
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import runtime_paths  # noqa: E402
+
 MODEL = ROOT / "models" / "hubert-phoneme-ctc"
 SAMPLE_RATE = 16_000
 CHUNK_SECONDS = 30.0
@@ -30,7 +34,7 @@ def sha256_file(path: Path) -> str:
 
 def decode_audio(path: Path) -> np.ndarray:
     proc = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
+        ["ffmpeg", "-v", "error", "-i", str(runtime_paths.tolerant_decode_source(path)), "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
         check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if proc.returncode != 0 or not proc.stdout:

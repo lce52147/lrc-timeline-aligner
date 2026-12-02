@@ -20,6 +20,8 @@ HFA_SOURCE = ROOT / "tools" / "HubertFA"
 MODEL = ROOT / "models" / "hfa" / "v0.0.7" / "1218_hfa_model_new_dict"
 
 sys.path.insert(0, str(HFA_SOURCE))
+sys.path.insert(0, str(ROOT / "scripts"))
+import runtime_paths  # noqa: E402
 from onnx_infer import InferenceOnnx  # noqa: E402
 from tools.g2p import DictionaryG2P  # noqa: E402
 
@@ -51,7 +53,7 @@ def sha256_file(path: Path) -> str:
 def decode_audio(path: Path, sample_rate: int = 44_100) -> np.ndarray:
     proc = subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(sample_rate),
+            "ffmpeg", "-v", "error", "-i", str(runtime_paths.tolerant_decode_source(path)), "-ac", "1", "-ar", str(sample_rate),
             "-f", "s16le", "-",
         ],
         check=False,

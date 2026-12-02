@@ -16,6 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import auto_lrc  # noqa: E402
+import runtime_paths  # noqa: E402
 from common import select_songs  # noqa: E402
 
 import torch  # noqa: E402
@@ -61,7 +62,7 @@ def clean_reading(text: str, vocab: dict[str, int]) -> str:
 def decode_audio(path: Path) -> torch.Tensor:
     proc = subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SAMPLE_RATE),
+            "ffmpeg", "-v", "error", "-i", str(runtime_paths.tolerant_decode_source(path)), "-ac", "1", "-ar", str(SAMPLE_RATE),
             "-f", "s16le", "-",
         ],
         stdout=subprocess.PIPE,

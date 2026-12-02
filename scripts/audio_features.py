@@ -126,7 +126,7 @@ def decode_audio(audio_path: Path) -> np.ndarray:
             "-v",
             "error",
             "-i",
-            str(audio_path),
+            str(runtime_paths.tolerant_decode_source(audio_path)),
             "-ac",
             "1",
             "-ar",
@@ -482,6 +482,12 @@ def _stage_demucs_input(audio_path: Path, staging_dir: Path, tag: str) -> Path:
     if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
         raise OSError(f"Unsupported Demucs input extension: {suffix!r}")
     safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", tag)[:40] or "source"
+    decodable = runtime_paths.tolerant_decode_source(audio_path, staging_dir)
+    if decodable != audio_path:
+        # ffmpeg (Demucs) cannot read this FLAC: stage the libsndfile PCM copy instead.
+        staged = staging_dir / f"audio_{safe_tag}.wav"
+        shutil.copyfile(decodable, staged)
+        return staged
     staged = staging_dir / f"audio_{safe_tag}{suffix}"
     shutil.copyfile(audio_path, staged)
     return staged
