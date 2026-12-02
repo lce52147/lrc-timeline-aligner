@@ -2826,6 +2826,8 @@ class ReviewStore:
         self.checklist_notice = ""  # the page banner: what the checklist hid, or why it was ignored
         self._checklist_logged = None
         self._checklist_text = ""
+        self._notice_parts = None  # what the last checklist load counted, so the banner and log can be rendered again after a promotion
+        self._flagged_titles = []  # the checklist-hidden songs listed for their open phone flags
         self.targets = list(targets)
         self.scan_report_dir = bool(scan_report_dir)
         self.read_only = bool(read_only)
@@ -3123,6 +3125,7 @@ class ReviewStore:
     def _apply_checklist(self, reports, parsed):
         """Keep the reports whose song the checklist lists as 未審/LOSS; ``(kept, hidden)``. Reads the checklist anew each load
         (a poll that saw it change), and shows everything when it cannot be trusted. Nothing on disk changes."""
+        self._notice_parts, self._flagged_titles = None, []
         if not self._checklist_active():
             self.checklist_notice = ""
             return reports, []
@@ -3148,18 +3151,33 @@ class ReviewStore:
             if key not in info["statuses"]:  # no row at all (aligned after the checklist was made): hidden, but named
                 rowless.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
         missing = [title for title, keys in info["shown_rows"] if not keys & seen]  # a row is missing only when none of its candidate keys matched
-        text = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, len(kept), len(hidden))
-        banner = text
+        tail, tail_banner = "", ""
         if missing:
-            text += "；%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))
-            banner += "；%s 但沒有報告: %d (%s%s)" % (names, len(missing), "、".join(missing[:5]), "…" if len(missing) > 5 else "")
+            tail += "；%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))
+            tail_banner += "；%s 但沒有報告: %d (%s%s)" % (names, len(missing), "、".join(missing[:5]), "…" if len(missing) > 5 else "")
         if rowless:
-            text += "；沒有清單列: %d (%s)" % (len(rowless), "、".join(rowless))
-            banner += "；沒有清單列: %d (%s%s)" % (len(rowless), "、".join(rowless[:5]), "…" if len(rowless) > 5 else "")
+            tail += "；沒有清單列: %d (%s)" % (len(rowless), "、".join(rowless))
+            tail_banner += "；沒有清單列: %d (%s%s)" % (len(rowless), "、".join(rowless[:5]), "…" if len(rowless) > 5 else "")
+        self._notice_parts = (names, len(kept), len(hidden), tail, tail_banner)
+        self._render_notice()
+        return kept, hidden
+
+    def _render_notice(self):
+        """Banner and log text from the last checklist load plus the hidden songs listed for their phone flags: the counts say what is listed."""
+        if self._notice_parts is None:
+            return
+        names, kept, hidden, tail, tail_banner = self._notice_parts
+        flagged = len(self._flagged_titles)
+        text = banner = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, kept + flagged, hidden - flagged)
+        text += tail
+        banner += tail_banner
+        if flagged:
+            titles = self._flagged_titles
+            text += "；手機標記：%d 首（%s）" % (flagged, "、".join(titles))
+            banner += "；手機標記：%d 首（%s%s）" % (flagged, "、".join(titles[:5]), "…" if flagged > 5 else "")
         self.checklist_notice = banner
         self._checklist_text = text
         self._log_checklist(text)
-        return kept, hidden
 
     def _step_aside(self):
         """Between two reports of a rescan: an export in flight goes first (the rescan resumes when it is done), and a short nap
@@ -3215,23 +3233,33 @@ class ReviewStore:
         if flagged:  # a phone flag is a line waiting for the reviewer: that song is listed until the flags are resolved
             hidden_songs = [song for song in hidden_songs if song not in flagged]
             songs = sorted(songs + flagged, key=lambda song: pathlib.Path(song["report"]).name.casefold())
-            self._note_flagged(flagged)
+            self._flagged_titles = [self._title(song) for song in flagged]
+            self._render_notice()
         excluded = _Excluded(excluded)
         excluded.hidden_songs = hidden_songs  # swapped in with the list, so the two never disagree
         return songs, excluded
 
-    def _note_flagged(self, flagged):
-        """Name the checklist-hidden songs shown for their phone flags in the banner and the log."""
-        titles = [pathlib.PureWindowsPath(song.get("audio_path") or song["report"]).stem for song in flagged]
-        self.checklist_notice += "；手機標記：%d 首（%s%s）" % (len(titles), "、".join(titles[:5]), "…" if len(titles) > 5 else "")
-        self._log_checklist(self._checklist_text + "；手機標記：%d 首（%s）" % (len(titles), "、".join(titles)))
+    @staticmethod
+    def _title(song):
+        return pathlib.PureWindowsPath(song.get("audio_path") or song["report"]).stem
 
     def _promote_flagged(self, index):
-        """A phone just flagged a song the checklist hides: move it into the list now (caller holds the lock) and bump, so open pages reload."""
-        song = self.hidden_songs.pop(index - HIDDEN_INDEX_BASE)
-        self.songs = sorted(self.songs + [song], key=lambda item: pathlib.Path(item["report"]).name.casefold())  # replaced, never edited in place
-        self._note_flagged([song])
-        self.file_stats.update(self._stats([song], folders=False))
+        """A phone just flagged a song the checklist hides: move it into the list now (caller holds the lock) and bump, so open pages reload.
+        Its slot in ``hidden_songs`` becomes a tombstone (None), so the numbers other hidden songs were looked up under stay valid until the next rebuild."""
+        slot = index - HIDDEN_INDEX_BASE
+        song = self.hidden_songs[slot]
+        hidden = list(self.hidden_songs)  # replaced, never edited in place
+        hidden[slot] = None
+        self.hidden_songs = hidden
+        self.songs = sorted(self.songs + [song], key=lambda item: pathlib.Path(item["report"]).name.casefold())
+        self._flagged_titles = self._flagged_titles + [self._title(song)]
+        self._render_notice()
+        for key in _song_files(song):  # only this song's own files join the baseline: a checklist edit or a new report that arrived before the flag is still seen by the next poll
+            try:
+                info = pathlib.Path(key).stat()
+                self.file_stats[key] = (info.st_size, info.st_mtime_ns)
+            except (OSError, ValueError):
+                self.file_stats[key] = None
         self.version = self._digest(self.file_stats)
         self.epoch += 1
         return self._bump("full", changed=[song["report"]], source="flag")
@@ -3243,7 +3271,7 @@ class ReviewStore:
             index, pool = index - HIDDEN_INDEX_BASE, self.hidden_songs
         else:
             pool = self.songs
-        return (pool, index) if 0 <= index < len(pool) else (None, 0)
+        return (pool, index) if 0 <= index < len(pool) and pool[index] is not None else (None, 0)  # None: out of range, or a tombstone (listed for its flag since)
 
     def song(self, index):
         with self.lock:
@@ -3270,8 +3298,11 @@ class ReviewStore:
     def lookup_pool(self):
         """(songs, numbers) the phone lookup searches: the listed songs, then the checklist-hidden ones; caller holds the lock.
         ``numbers[i]`` is the song number (what song()/cached_song() and /api/song/N take) of ``songs[i]``."""
-        songs = list(self.songs) + list(self.hidden_songs)
-        return songs, list(range(len(self.songs))) + [HIDDEN_INDEX_BASE + i for i in range(len(self.hidden_songs))]
+        live = [(HIDDEN_INDEX_BASE + i, song) for i, song in enumerate(self.hidden_songs) if song is not None]  # a promoted song is listed under its own number
+        return list(self.songs) + [song for _, song in live], list(range(len(self.songs))) + [number for number, _ in live]
+
+    def hidden_count(self):
+        return sum(song is not None for song in self.hidden_songs)
 
 
 def _public_song(song, server_read_only=False):
@@ -3505,8 +3536,8 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                 return
             with self.server.store.lock:
                 payload = {"excluded_files": [path.name for path in self.server.store.excluded]}
-                if self.server.store.hidden_songs:  # only with a checklist that hid something: the answer is otherwise what it always was
-                    payload["checklist_hidden"] = len(self.server.store.hidden_songs)
+                if self.server.store.hidden_count():  # only with a checklist that hid something: the answer is otherwise what it always was
+                    payload["checklist_hidden"] = self.server.store.hidden_count()
             self._json(200, payload)
             return
         match = re.fullmatch(r"/api/song/(\d+)", parsed.path)
@@ -3683,6 +3714,9 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             lock_wait = round((time.perf_counter() - waited) * 1000)
             # A decision only appends to its log: it needs the rows already in memory, not a re-read of the report.
             song = (self.server.store.cached_song if match.group(2) in ("decision", "romaji", "flag", "flag-resolve") else self.server.store.song)(int(match.group(1)))
+            if song is None and int(match.group(1)) >= HIDDEN_INDEX_BASE and not self.server.store.read_only:  # a number the lookup handed out, since rebuilt or listed
+                self._json(409, {"error": "the song list changed; look the song up again", "code": "song_changed"})
+                return
             if song is None or self.server.store.read_only:
                 self._json(403, {"error": "read-only"})
                 return

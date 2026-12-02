@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import http.client
+import subprocess
+import re
 import json
 import os
 import sys
@@ -366,7 +368,7 @@ class HttpLoopTests(StoreBase):
         self.assertEqual(self.get(f"/api/version?since={generation - 1}")["change"]["kind"], "full")
         self.assertIn("手機標記：1 首（01. 雨模様）", self.get("/api/version")["checklist_notice"])
         self.assertIn("手機標記：1 首（01. 雨模様）", (self.reports.parent / "review-server.log").read_text(encoding="utf-8"))
-        self.assertEqual(len(store.hidden_songs), 2)
+        self.assertEqual(store.hidden_count(), 2)
         # a rebuild keeps it while the flag is open, and the checklist rules again once it is resolved
         store.reload()
         self.assertEqual(len(store.songs), 3)
@@ -378,6 +380,113 @@ class HttpLoopTests(StoreBase):
         self.assertEqual(len(store.songs), 2)
         self.assertEqual(len(store.hidden_songs), 3)
         self.assertNotIn("手機標記", store.checklist_notice)
+
+
+
+    def flag_hidden(self, shown, flag_id, number=None):
+        row_ = shown["_row"]
+        return self.call("POST", f"/api/song/{shown['index'] if number is None else number}/flag", {
+            "song_id": shown["song_id"], "flag_id": flag_id, "line_key": row_["line_key"], "entry": row_["entry"],
+            "position_s": 1.0, "lrc_sha256": shown["lrc_sha256"], "device": "test"})
+
+    def lookup(self, name):
+        status, shown = self.call("GET", "/api/remote/lookup?file=" + urllib.parse.quote(name))
+        self.assertEqual(status, 200)
+        shown["_row"] = self.server.store.cached_song(shown["index"])["rows"][0]  # kept: the song may be listed under another number by the time it is flagged
+        return shown
+
+    def test_hidden_numbers_stay_valid_after_another_hidden_song_is_flagged(self) -> None:
+        self.standard()
+        store = self.store()
+        self.serve(store)
+        first, second = self.lookup("01. 雨模様.flac"), self.lookup("unlisted.flac")
+        self.assertGreaterEqual(min(first["index"], second["index"]), review_server.HIDDEN_INDEX_BASE)
+        status, answer = self.flag_hidden(first, "flag-first-0001")
+        self.assertEqual((status, answer.get("duplicate")), (200, False))
+        # the second phone still holds the number its lookup handed out: its flag is recorded, not refused as read-only
+        status, answer = self.flag_hidden(second, "flag-second-0001")
+        print("\nsecond flag with its old number:", status, ascii(answer))
+        self.assertEqual((status, answer.get("duplicate")), (200, False))
+        self.assertEqual(sorted(item["song"] for item in self.get("/api/songs")), ["01. 雨模様--879e1cc984", "lost--c3", "mas--a1", "unlisted--d4"])
+        # a number that no longer names a hidden song (the promoted one, or out of range) is song_changed, never read-only
+        for number in (first["index"], review_server.HIDDEN_INDEX_BASE + 99):
+            status, answer = self.flag_hidden(first, "flag-first-0002", number)
+            self.assertEqual((status, answer.get("code")), (409, "song_changed"), number)
+        # the lookup no longer offers the promoted songs under the hidden numbers
+        pool, numbers = store.lookup_pool()
+        self.assertEqual(sorted(n for n in numbers if n >= review_server.HIDDEN_INDEX_BASE), [review_server.HIDDEN_INDEX_BASE + 1])  # DEAREST DROP: the one hidden song left, still under its old number
+        self.assertEqual(self.lookup("unlisted.flac")["index"], next(item["index"] for item in self.get("/api/songs") if item["song"].startswith("unlisted")))
+
+    def test_banner_and_log_count_every_promoted_song_once(self) -> None:
+        self.standard()
+        store = self.store()
+        self.serve(store)
+        self.assertIn("只顯示清單 未審/LOSS 的歌：2 首（隱藏 3 首）", store.checklist_notice)
+        self.assertEqual(self.flag_hidden(self.lookup("01. 雨模様.flac"), "flag-a-0001")[0], 200)
+        self.assertEqual(self.flag_hidden(self.lookup("unlisted.flac"), "flag-b-0001")[0], 200)
+        notice = self.get("/api/version")["checklist_notice"]
+        print("\nnotice:", ascii(notice))
+        self.assertIn("只顯示清單 未審/LOSS 的歌：4 首（隱藏 1 首）", notice)
+        self.assertEqual(notice.count("手機標記"), 1)
+        self.assertIn("手機標記：2 首（01. 雨模様、unlisted）", notice)
+        last = (self.reports.parent / "review-server.log").read_text(encoding="utf-8").strip().splitlines()[-1]
+        self.assertIn("4 首（隱藏 1 首）", last)
+        self.assertIn("手機標記：2 首（01. 雨模様、unlisted）", last)
+        store.reload()  # a full rebuild says the same
+        self.assertEqual(len(store.songs), 4)
+        self.assertEqual(store.hidden_count(), 1)
+        self.assertIn("4 首（隱藏 1 首）", store.checklist_notice)
+        self.assertEqual(store.checklist_notice.count("手機標記"), 1)
+
+    def test_a_flag_does_not_swallow_a_checklist_edit_or_new_report_that_came_before_it(self) -> None:
+        self.standard()
+        store = self.store()
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade ", "Album A"), row(2, "PASS", "01. 雨模様", "ツユ - 雨模様"),
+                             row(3, "LOSS", "03 Lost Song", "Album C"), row(5, "未審", "New One", "Album N"))
+        self.bump()
+        self.report("Album N", "New One", "new--z9")
+        with store.lock:
+            promoted = store._promote_flagged(review_server.HIDDEN_INDEX_BASE)  # what a phone flag does through absorb_change
+        self.assertEqual(promoted, store.generation)
+        self.assertGreater(store.refresh_if_changed(), promoted)  # the poll still sees the checklist edit and the new report
+        names = self.names(store)
+        print("\nafter the flag and one poll:", ascii(names))
+        self.assertNotIn("mas--a1", names)  # the checklist edit was applied by the poll
+        self.assertIn("new--z9", names)  # so was the new report
+
+
+class PageLogicTests(unittest.TestCase):
+    """The page's small pure functions, taken from index.html itself and run through node."""
+    @staticmethod
+    def run_node(functions, script):
+        html = (Path(__file__).resolve().parent / "review_page" / "index.html").read_text(encoding="utf-8").replace("\r\n", "\n")
+        source = ""
+        for name in functions:
+            match = re.search(r"^  function %s\(.*?(?:^  }$|\}$)" % name, html, re.M | re.S)
+            source += match.group(0) + "\n"
+        flags = 0x08000000 if os.name == "nt" else 0
+        result = subprocess.run(["node", "-"], input=source + script, capture_output=True, text=True, encoding="utf-8", creationflags=flags)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        return json.loads(result.stdout)
+
+    def test_empty_text_in_every_case(self) -> None:
+        got = self.run_node(["emptyTextFor"], "console.log(JSON.stringify([emptyTextFor([], 0), emptyTextFor([], 7), emptyTextFor(['a.json'], 0), emptyTextFor(['a.json', 'b.json'], 220)]));")
+        print("\nempty texts:", ascii(got))
+        self.assertEqual(got[0], "沒有歌曲：這次沒有找到對齊報告。")
+        self.assertEqual(got[1], "清單裡沒有未審/LOSS 的歌（隱藏 7 首）")
+        self.assertNotIn("隱藏", got[2])
+        self.assertIn("2 份報告被略過", got[3])  # the mixed case names both: the bk/damaged reports and what the checklist hid
+        self.assertIn("a.json、b.json", got[3])
+        self.assertIn("220 首被清單隱藏", got[3])
+
+    def test_a_closed_banner_stays_closed_until_its_text_changes(self) -> None:
+        got = self.run_node(["shownChecklistNotice"], """console.log(JSON.stringify([
+          shownChecklistNotice('A', undefined), shownChecklistNotice('A', 'A'), shownChecklistNotice('A；手機標記：1 首（x）', 'A'), shownChecklistNotice('', 'A'), shownChecklistNotice('A', '')]));""")
+        self.assertEqual(got, ["A", "", "A；手機標記：1 首（x）", "", "A"])
+        html = (Path(__file__).resolve().parent / "review_page" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("state.checklistClosed = state.checklistNotice; state.checklistNotice = '';", html)  # the close button remembers the text it closed
+        self.assertIn("shownChecklistNotice(version.checklist_notice || '', state.checklistClosed)", html)  # every load goes through it
 
 
 if __name__ == "__main__":
