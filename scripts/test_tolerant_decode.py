@@ -1,5 +1,7 @@
+import os
 import random
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -118,6 +120,104 @@ class TolerantDecodeTest(unittest.TestCase):
         clean = audio_features._stage_demucs_input(self.good, self.dir, "clean")
         self.assertEqual(clean.suffix, ".flac")
         self.assertEqual(clean.read_bytes(), self.good.read_bytes())
+
+    def test_vocal_cache_key_comes_from_the_original_bytes_and_is_stable(self):
+        import hashlib
+        import json
+        import types
+
+        import audio_features
+
+        revision = "rev-test"
+        original_sha = hashlib.sha256(self.bad.read_bytes()).hexdigest()
+        expected = hashlib.sha256(json.dumps(
+            {"source_audio_sha256": original_sha, "separator_revision": revision},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+        cache_root = self.dir / "vcache"
+        seen = []
+
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            if "demucs" not in cmd:  # the ffmpeg probe runs for real
+                return real_run(cmd, **kwargs)
+            staged = Path(cmd[-1])
+            seen.append((staged.suffix, sf.info(str(staged)).frames, staged.parent.parent.name))
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="stop")
+
+        args = types.SimpleNamespace(vocal_ctc=True)
+        keys = []
+        for _ in range(2):
+            runtime_paths._TOLERANT_CACHE.clear()
+            with mock.patch.object(audio_features, "DEFAULT_VOCAL_CACHE_DIR", cache_root), \
+                    mock.patch.object(audio_features, "default_ctc_python", return_value=Path(__file__)), \
+                    mock.patch.object(audio_features, "_demucs_separator_identity", return_value=("v", revision)), \
+                    mock.patch.object(audio_features, "gpu_compute_phase", mock.MagicMock()), \
+                    mock.patch.object(audio_features, "demucs_cache_key_lock", mock.MagicMock()), \
+                    mock.patch.object(audio_features.subprocess, "run", side_effect=fake_run):
+                audio_features.prepare_vocal_ctc_audio(self.bad, args)
+            keys.append(seen[-1][2])
+        self.assertEqual(seen[0][0], ".wav")  # demucs really got the fallback WAV
+        self.assertEqual(seen[0][1], len(self.samples))
+        self.assertEqual(keys, [expected, expected])  # key = original file bytes, not the staged WAV
+
+    def test_default_fallback_folder_sits_under_one_parent_named_by_pid(self):
+        with mock.patch.object(runtime_paths, "_TOLERANT_DIR", []), \
+                mock.patch("tempfile.gettempdir", return_value=str(self.dir)), \
+                mock.patch("atexit.register"):
+            wav = runtime_paths.tolerant_decode_source(self.bad)
+        parent = self.dir / "lrc-tolerant-decode"
+        self.assertEqual(wav.parent.parent, parent)
+        self.assertRegex(wav.parent.name, rf"^{os.getpid()}-[0-9a-f]{{8}}$")
+
+    def test_sweep_removes_dead_pid_and_old_folders_only(self):
+        import os
+        import time
+
+        parent = self.dir / "lrc-tolerant-decode"
+        dead = parent / "999999-aaaa"
+        live = parent / f"{os.getpid() + 0}-bbbb"
+        other_live = parent / f"{os.getppid()}-cccc"
+        old = parent / f"{os.getppid()}-dddd"
+        stray = parent / "not-a-work-folder"
+        for folder in (dead, live, other_live, old, stray):
+            folder.mkdir(parents=True)
+            (folder / "tolerant_x.wav").write_bytes(b"x")
+        outside = self.dir / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("k")
+        stamp = time.time() - 25 * 3600
+        os.utime(old, (stamp, stamp))
+        with mock.patch.object(runtime_paths, "_pid_alive", side_effect=lambda pid: pid != 999999):
+            removed = runtime_paths.sweep_tolerant_folders(parent)
+        self.assertEqual({p.name for p in removed}, {dead.name, old.name})
+        self.assertFalse(dead.exists())
+        self.assertFalse(old.exists())
+        self.assertTrue(live.exists())  # own pid is never swept
+        self.assertTrue(other_live.exists())  # live pid, young
+        self.assertTrue(stray.exists())  # name does not match <pid>-<rand>
+        self.assertTrue((outside / "keep.txt").exists())
+
+    def test_pid_alive_sees_this_process_and_a_finished_one(self):
+        import os
+
+        self.assertTrue(runtime_paths._pid_alive(os.getpid()))
+        proc = subprocess.Popen([sys.executable, "-c", "pass"],
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        proc.wait()
+        self.assertFalse(runtime_paths._pid_alive(proc.pid))
+
+    def test_work_dir_creation_sweeps_a_dead_sibling(self):
+        parent = self.dir / "lrc-tolerant-decode"
+        dead = parent / "999999-aaaa"
+        dead.mkdir(parents=True)
+        with mock.patch.object(runtime_paths, "_TOLERANT_DIR", []), \
+                mock.patch("tempfile.gettempdir", return_value=str(self.dir)), \
+                mock.patch("atexit.register"), \
+                mock.patch.object(runtime_paths, "_pid_alive", side_effect=lambda pid: pid != 999999):
+            folder = runtime_paths._tolerant_work_dir()
+        self.assertFalse(dead.exists())
+        self.assertTrue(folder.is_dir())
 
 
 if __name__ == "__main__":

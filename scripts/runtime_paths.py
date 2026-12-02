@@ -189,13 +189,86 @@ def _ffmpeg_decodes(path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout)
 
 
+_TOLERANT_PARENT_NAME = "lrc-tolerant-decode"
+_TOLERANT_MAX_AGE_S = 24 * 3600
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether a process with this pid exists (never signals it)."""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return kernel32.GetLastError() == 5  # access denied: the process exists
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def sweep_tolerant_folders(parent: "Path | str", now: "float | None" = None) -> "list[Path]":
+    """Remove stale ``<pid>-<rand>`` folders directly under ``parent``.
+
+    A folder is stale when its owning pid is gone or it is older than 24 h.
+    Only real directories named ``<digits>-<alnum>`` that are direct children of
+    ``parent`` are touched; the caller's own pid is never swept.
+    """
+    import re
+    import shutil
+    import time
+
+    parent = Path(parent)
+    removed: "list[Path]" = []
+    if now is None:
+        now = time.time()
+    try:
+        children = list(parent.iterdir())
+    except OSError:
+        return removed
+    for child in children:
+        match = re.fullmatch(r"(\d+)-[0-9a-z_]+", child.name)
+        try:
+            if not match or child.is_symlink() or not child.is_dir():
+                continue
+            pid = int(match.group(1))
+            if pid == os.getpid():
+                continue
+            old = now - child.stat().st_mtime > _TOLERANT_MAX_AGE_S
+            if old or not _pid_alive(pid):
+                shutil.rmtree(child, ignore_errors=True)
+                removed.append(child)
+        except (OSError, ValueError):
+            continue
+    return removed
+
+
 def _tolerant_work_dir() -> Path:
     if not _TOLERANT_DIR:
         import atexit
+        import secrets
         import shutil
         import tempfile
 
-        folder = Path(tempfile.mkdtemp(prefix="lrc-tolerant-decode-"))
+        parent = Path(tempfile.gettempdir()) / _TOLERANT_PARENT_NAME
+        parent.mkdir(parents=True, exist_ok=True)
+        sweep_tolerant_folders(parent)
+        folder = parent / f"{os.getpid()}-{secrets.token_hex(4)}"
+        folder.mkdir(parents=True, exist_ok=True)
         atexit.register(shutil.rmtree, str(folder), True)
         _TOLERANT_DIR.append(folder)
     return _TOLERANT_DIR[0]
