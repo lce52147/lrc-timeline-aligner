@@ -745,6 +745,11 @@ def _enforce_timing_order(
     for index, item in replacements.items():
         decision = decisions[index]
         old_candidate = decision.candidate
+        if item.method == "override-reverted" and decision.replaced_candidate is not None:
+            # The override is undone: the row displaces the consensus candidate and
+            # goes back to the one the override had displaced (its ctc-current), so
+            # the report keeps exactly one ctc-current for R2 instead of a third row.
+            old_candidate = decision.replaced_candidate
         written_time = canonicalize_lrc_time(item.seconds)
         candidate_id = _timing_content_digest({
             "source": "order-enforcement",

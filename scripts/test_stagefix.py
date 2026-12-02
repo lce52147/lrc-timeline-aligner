@@ -284,6 +284,10 @@ class OrderRuntime(unittest.TestCase):
         self.assertEqual([d.written_time.seconds for d in result.decisions], [2.0, 4.9, 5.82, 9.5])
         self.assertEqual(report["order_enforcement"]["reverted_overrides"], [2])
         self.assertEqual(report["order_enforcement"]["declined_entries"], [])
+        # the reverted row displaces the consensus candidate back to its ctc-current: one ctc-current stays
+        # in the row (a third candidate stacked on the consensus row made R2 skip the song, exit 3)
+        self.assertEqual(result.decisions[1].replaced_candidate.source, "ctc-current")
+        self.assertEqual(result.decisions[1].candidate.source, "order-enforcement")
 
     def test_a_row_without_model_support_is_pushed_as_before(self):
         decisions = [_decision(i, t, "ctc-current") for i, t in enumerate([10, 20, 5, 30])]
