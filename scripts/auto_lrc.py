@@ -2551,7 +2551,16 @@ def _final_output_order_guard(
         return written_times
     fixed = list(written_times)
     forced: list[int] = []
+    # Rows the order stage left in place on purpose (supported by their own CTC
+    # and models; sung order differs from lyric order) stay where they are.
+    stage = report.get("order_enforcement")
+    kept = {
+        entry for entry in ((stage or {}).get("declined_entries") or ())
+        if isinstance(entry, int)
+    } if isinstance(stage, dict) else set()
     for index in range(1, len(fixed)):
+        if index + 1 in kept:
+            continue
         if fixed[index].seconds < fixed[index - 1].seconds:
             fixed[index] = fixed[index - 1]
             forced.append(index + 1)

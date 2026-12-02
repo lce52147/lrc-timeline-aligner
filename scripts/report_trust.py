@@ -846,6 +846,7 @@ FINAL_LINE_TRUST_CLASSIFICATION: dict[str, str] = {
           "F1-vocal-check-unavailable",
           "F3-compressed-or-nonmonotonic", "F3-nonmonotonic",
           "F3-order-replaced", "F3-span-rescued", "model-disagreement",
+          "F3-order-declined", "F3-span-declined",
           SILENT_RISK_REVIEW_FLAG}},
 }
 

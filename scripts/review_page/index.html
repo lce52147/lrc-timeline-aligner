@@ -375,7 +375,9 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const reasonLabels = {
     'F1-vocal-absent':'人聲缺失', 'F3-compressed-or-nonmonotonic':'歌詞時間壓縮或非單調',
     'F3-nonmonotonic':'歌詞時間非單調', 'F3-span-rescued':'由整段模型重新定位（請聽確認）',
-    'F3-order-replaced':'為維持歌詞順序而重新放置（請聽確認）', 'output-order-forced':'輸出順序保護已調整此句時間（請聽確認）', 'F4-ctc-final-disagreement':'CTC 最終時間不一致',
+    'F3-order-replaced':'為維持歌詞順序而重新放置（請聽確認）',
+    'F3-order-declined':'此句比前一句早但自身 CTC 與多個模型一致，已保留原時間（請聽確認歌唱順序）',
+    'F3-span-declined':'整段模型指向另一時間，但此句原時間有 CTC 與模型支持，已保留（請聽確認）', 'output-order-forced':'輸出順序保護已調整此句時間（請聽確認）', 'F4-ctc-final-disagreement':'CTC 最終時間不一致',
     'candidate_disagreement':'候選時間不一致', 'ctc_confidence_collapse':'CTC 信心塌陷',
     'ctc_zero_gap_compressed_prefix':'CTC 零間隔壓縮前綴', 'duplicate_occurrence_offset_mismatch':'重複段落偏移不一致',
     'group_placement_unsupported':'分組定位無法支援', 'insufficient-minimum-proof':'最低證據不足',
