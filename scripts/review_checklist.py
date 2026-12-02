@@ -45,7 +45,7 @@ def _cells(line):
 
 
 def parse(text):
-    """Parse the checklist text -> {"rows": [(key, title, status)], "table_rows": n, "parsed_rows": n}. Never raises on odd lines.
+    """Parse the checklist text -> {"rows": [(key, title, status, row)], "table_rows": n, "parsed_rows": n}. Never raises on odd lines.
 
     A ``|`` inside a title is not escaped in the real file: a row with more than six cells is tried with every split
     that leaves the album and the note cells at the end, so each candidate key is registered (a lookup only ever
@@ -76,14 +76,14 @@ def parse(text):
             title = "|".join(cells[3:k]).strip()
             album = cells[k]
             if title:
-                rows.append((key_of(album, title), title, status))
+                rows.append((key_of(album, title), title, status, parsed_rows))
     return {"rows": rows, "table_rows": table_rows, "parsed_rows": parsed_rows}
 
 
 def load(path, shown=SHOWN_STATUSES):
-    """Read ``path`` -> dict(ok, reason, statuses {key: set(status keys)}, shown set(keys), titles {key: title}).
+    """Read ``path`` -> dict(ok, reason, statuses {key: set(status keys)}, shown set(keys), shown_rows [(title, {keys})]).
     ``ok`` is False (with a ``reason``) when the file is missing, unreadable, has no rows or fewer than half of its table rows parse."""
-    info = {"ok": False, "reason": "", "statuses": {}, "shown": set(), "titles": {}, "rows": 0}
+    info = {"ok": False, "reason": "", "statuses": {}, "shown": set(), "shown_rows": [], "rows": 0}
     try:
         text = pathlib.Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
@@ -99,10 +99,12 @@ def load(path, shown=SHOWN_STATUSES):
         info["reason"] = "清單檔只讀到 %d/%d 列" % (info["rows"], parsed["table_rows"])
         return info
     wanted = {status_key(item) for item in shown}
-    for key, title, status in rows:
+    by_row = {}
+    for key, title, status, row in rows:
         info["statuses"].setdefault(key, set()).add(status_key(status))
         if status_key(status) in wanted:
             info["shown"].add(key)
-            info["titles"].setdefault(key, title)
+            by_row.setdefault(row, (title, set()))[1].add(key)  # the candidate splits of one row stay together
+    info["shown_rows"] = list(by_row.values())  # [(title, {candidate keys})]: a row has a report when any candidate matches
     info["ok"] = True
     return info

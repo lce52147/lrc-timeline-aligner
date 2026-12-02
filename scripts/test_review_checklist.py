@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import urllib.parse
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,14 +30,14 @@ class ParserTests(unittest.TestCase):
         parsed = review_checklist.parse(text)
         self.assertEqual(parsed["table_rows"], 2)
         self.assertEqual(parsed["parsed_rows"], 2)
-        keys = {key: status for key, _title, status in parsed["rows"]}
+        keys = {key: status for key, _title, status, _row in parsed["rows"]}
         self.assertEqual(keys[review_checklist.key_of("album a", "Mas?uerade")], "未審")
         self.assertEqual(keys[review_checklist.audio_key(r"D:\Music\Album A\Mas?uerade.flac")], "未審")
         self.assertEqual(review_checklist.audio_key(r"D:\Music\Album A\Mas？uerade.flac"), review_checklist.key_of("Album A", "Mas?uerade"))
 
     def test_pipe_in_title_and_in_note(self) -> None:
         text = HEADER + row(1, "未審", "A | B", "Album", "x") + "| 2 | ☐ | LOSS | Plain | Album 2 | note | with pipe |\n"
-        keys = {key for key, _title, _status in review_checklist.parse(text)["rows"]}
+        keys = {key for key, _title, _status, _row in review_checklist.parse(text)["rows"]}
         self.assertIn(review_checklist.key_of("Album", "A | B"), keys)
         self.assertIn(review_checklist.key_of("Album 2", "Plain"), keys)
 
@@ -195,6 +196,57 @@ class FilterTests(StoreBase):
             self.assertIsNone(run.call_args.kwargs["checklist_statuses"])
 
 
+    def test_pipe_row_is_missing_only_when_no_candidate_matched(self) -> None:
+        self.report("Album", "A", "a--1")
+        self.write_checklist("| 1 | ☐ | 未審 | A | B | Album | x |\n")  # candidates: A in folder "B", A|B in folder "Album"
+        store = self.store()
+        self.assertEqual(len(store.songs), 0)  # the real split is title "A|B" in "Album"; the report is "A": no candidate matches...
+        self.assertIn("未審/LOSS 但沒有報告: 1 (A)", store.checklist_notice)
+        self.report("B", "A", "a--2")  # ...until a report matches one candidate (title A in folder B)
+        store = self.store()
+        self.assertEqual(len(store.songs), 1)
+        self.assertNotIn("沒有報告", store.checklist_notice)
+
+    def test_report_without_a_row_stays_hidden_but_is_named(self) -> None:
+        self.standard()
+        store = self.store()
+        self.assertIn("沒有清單列: 2 (DEAREST DROP、unlisted)", store.checklist_notice)
+        log = (self.reports.parent / "review-server.log").read_text(encoding="utf-8")
+        self.assertIn("沒有清單列: 2 (DEAREST DROP、unlisted)", log)
+        self.assertNotIn("Lost Song", store.checklist_notice.split("沒有清單列")[1])  # a listed song and a PASS song are not "without a row"
+        self.assertNotIn("雨模様", store.checklist_notice.split("沒有清單列")[1])
+
+    def test_imported_song_stays_listed_even_without_a_row_or_as_pass(self) -> None:
+        self.standard()
+        store = self.store()
+        self.assertEqual(len(store.songs), 2)
+        self.report("Album New", "01 Fresh", "fresh--f5")
+        store.add_target(self.music / "Album New" / "01 Fresh.flac")
+        self.assertIn("fresh--f5.align-report.json", {Path(song["report"]).name for song in store.songs})
+        store.add_target(self.music / "ツユ - 雨模様" / "01. 雨模様.flac")  # a PASS song re-aligned from the import panel
+        listed = {Path(song["report"]).name for song in store.songs}
+        self.assertEqual(listed, {"mas--a1.align-report.json", "lost--c3.align-report.json", "fresh--f5.align-report.json", "01. 雨模様--879e1cc984.align-report.json"})
+        self.write_checklist(row(1, "未審", "01 Mas？uerade ", "Album A"))  # a later checklist edit keeps them
+        self.bump()
+        store.refresh_if_changed()
+        self.assertEqual(len(store.songs), 3)  # mas (listed) + the two imported; lost, unlisted and DEAREST DROP are hidden
+        self.assertEqual(len(store.hidden_songs), 3)
+
+    def test_hidden_songs_get_numbers_no_page_list_can_reach(self) -> None:
+        self.standard()
+        store = self.store()
+        pool, numbers = store.lookup_pool()
+        self.assertEqual(len(pool), 5)
+        listed = [n for n in numbers if n < review_server.HIDDEN_INDEX_BASE]
+        hidden = [n for n in numbers if n >= review_server.HIDDEN_INDEX_BASE]
+        self.assertEqual((listed, len(hidden)), ([0, 1], 3))
+        for number, song in zip(numbers, pool):
+            self.assertEqual(store.cached_song(number)["report"], song["report"])
+        self.assertIsNone(store.cached_song(review_server.HIDDEN_INDEX_BASE + 3))
+        self.assertIsNone(store.song(2))  # not a hidden song under a listed number
+        self.assertEqual(store.absorb_change(hidden[0]), store.generation)
+
+
 class HttpLoopTests(StoreBase):
     def get(self, path):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
@@ -221,11 +273,49 @@ class HttpLoopTests(StoreBase):
         after_version = self.get(f"/api/version?since={version['generation']}")
         self.assertEqual(after_version["change"]["kind"], "full")
         after = sorted(item["song"] for item in self.get("/api/songs"))
-        print("\nHTTP before:", before, "\nHTTP after: ", after)
+        print("\nHTTP before:", ascii(before), "\nHTTP after: ", ascii(after))
         self.assertEqual(len(before), 2)
         self.assertEqual(len(after), 2)
         self.assertNotEqual(before, after)
         self.assertNotIn("沒有報告", after_version["checklist_notice"])
+
+    def serve(self, store):
+        self.server = review_server.http.server.ThreadingHTTPServer(("127.0.0.1", 0), review_server.ReviewHandler)
+        self.server.store, self.server.token = store, "tok"
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (self.server.shutdown(), thread.join(timeout=3), self.server.server_close()))
+
+    def call(self, method, path, body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        headers = {"Host": f"127.0.0.1:{self.server.server_port}", "X-Review-Token": "tok"}
+        if body is not None:
+            headers.update({"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.server.server_port}"})
+        connection.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        return response.status, data
+
+    def test_phone_lookup_finds_hidden_songs_and_can_flag_them(self) -> None:
+        self.standard()
+        store = self.store()
+        self.serve(store)
+        listed = {item["index"]: item["song"] for item in self.get("/api/songs")}
+        self.assertEqual(sorted(listed), [0, 1])
+        status, shown = self.call("GET", "/api/remote/lookup?file=" + urllib.parse.quote("01 Mas？uerade.flac"))
+        self.assertEqual((status, shown["index"]), (200, 1))  # lost--c3 is 0, mas--a1 is 1
+        status, hidden = self.call("GET", "/api/remote/lookup?file=" + urllib.parse.quote("01. 雨模様.flac"))  # PASS: hidden from the list, still found
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(hidden["index"], review_server.HIDDEN_INDEX_BASE)
+        self.assertNotIn(hidden["index"], listed)
+        self.assertEqual(self.call("GET", "/api/remote/lookup?file=nothing.flac")[0], 404)
+        row_ = store.cached_song(hidden["index"])["rows"][0]
+        status, flagged = self.call("POST", f"/api/song/{hidden['index']}/flag", {
+            "song_id": hidden["song_id"], "flag_id": "flag-hidden-0001", "line_key": row_["line_key"], "entry": row_["entry"],
+            "position_s": 1.0, "lrc_sha256": hidden["lrc_sha256"], "device": "test"})
+        self.assertEqual((status, flagged.get("duplicate")), (200, False))
+        self.assertEqual(sorted(item["index"] for item in self.get("/api/songs")), [0, 1])  # the list did not grow
 
 
 if __name__ == "__main__":

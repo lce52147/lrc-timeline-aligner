@@ -2810,6 +2810,14 @@ def _song_files(song):
     return [str(song[key]) for key in ("report", "audio_path", "output_path", "ctc_audio_path") if song.get(key)] + _song_sidecars(song)
 
 
+HIDDEN_INDEX_BASE = 1_000_000  # song numbers from here on are checklist-hidden songs (the phone lookup); a listed song is far below
+
+
+class _Excluded(list):
+    """The report files a rescan left out; ``hidden_songs`` carries the loaded checklist-hidden ones (the phone lookup)."""
+    hidden_songs = ()
+
+
 class ReviewStore:
     def __init__(self, report_dir, targets, read_only=False, scan_report_dir=True, checklist=None, checklist_statuses=None):
         self.report_dir = pathlib.Path(report_dir).expanduser().resolve()
@@ -2823,6 +2831,8 @@ class ReviewStore:
         self.lock = threading.RLock()
         self.songs = []
         self.excluded = []
+        self.hidden_songs = []  # the checklist-hidden songs, loaded for the phone lookup only; indexed HIDDEN_INDEX_BASE + position
+        self._pinned = set()  # checklist keys of songs added through the import panel: listed for the server's lifetime
         self.export_status = {}
         self._status_lock = threading.Lock()  # guards export_status only, never the store lock: /api/status must answer during an export
         self.reload_progress = {"active": False, "done": 0, "total": 0}
@@ -2901,6 +2911,9 @@ class ReviewStore:
             value = str(path)
             if not self.scan_report_dir and value.casefold() not in {str(t).casefold() for t in self.targets}:
                 self.targets.append(value)
+            key = review_checklist.audio_key(value)
+            if key is not None:
+                self._pinned.add(key)  # the checklist must not hide the song that was just aligned or re-aligned
             self.reload()
             self._remember()
             self._bump("full", changed=[value], source="import")
@@ -2998,7 +3011,7 @@ class ReviewStore:
                 with self.lock:
                     if self.epoch != epoch:
                         return self.generation
-                    self.songs, self.excluded = built, excluded
+                    self.songs, self.excluded, self.hidden_songs = built, excluded, getattr(excluded, "hidden_songs", [])
                     self.file_stats = fresh
                     self.version = self._digest(fresh)
                     self.epoch += 1
@@ -3050,6 +3063,8 @@ class ReviewStore:
         stat-ing only those files; the generation moves so other tabs refresh, and the saving page (which gets the number back) does not."""
         with self.lock:
             self.song(index)
+            if index >= HIDDEN_INDEX_BASE:
+                return self.generation  # a hidden song is in no page list and its files are not in the poll baseline
             own = set(self._own_files(index))
             owners = self._owners()
             for other in sorted(set().union(*(owners.get(key, set()) for key in own)) - {index}):
@@ -3084,7 +3099,7 @@ class ReviewStore:
 
     def reload(self):
         songs, excluded = self._build()
-        self.songs, self.excluded = songs, excluded
+        self.songs, self.excluded, self.hidden_songs = songs, excluded, getattr(excluded, "hidden_songs", [])
         self.epoch += 1
 
     def _checklist_active(self):
@@ -3115,20 +3130,27 @@ class ReviewStore:
             self.checklist_notice = text
             self._log_checklist("WARN " + text)
             return reports, []
-        kept, hidden, seen = [], [], set()
+        kept, hidden, seen, rowless = [], [], set(), []
         for path in reports:
             data = parsed.get(path)
             key = review_checklist.audio_key(data.get("audio_path")) if isinstance(data, dict) else None
             if key is not None:
                 seen.add(key)
-            (kept if key in info["shown"] else hidden).append(path)
-        missing = [info["titles"][key] for key in sorted(info["shown"]) if key not in seen]
+            if key in info["shown"] or key in self._pinned:
+                kept.append(path)
+                continue
+            hidden.append(path)
+            if key is None or key not in info["statuses"]:  # no row at all (aligned after the checklist was made): hidden, but named
+                rowless.append(pathlib.PureWindowsPath(data["audio_path"]).stem if key is not None else path.name)
+        missing = [title for title, keys in info["shown_rows"] if not keys & seen]  # a row is missing only when none of its candidate keys matched
         text = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, len(kept), len(hidden))
         banner = text
         if missing:
-            line = "%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))
-            text += "；" + line
-            banner += "；" + "%s 但沒有報告: %d (%s%s)" % (names, len(missing), "、".join(missing[:5]), "…" if len(missing) > 5 else "")
+            text += "；%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))
+            banner += "；%s 但沒有報告: %d (%s%s)" % (names, len(missing), "、".join(missing[:5]), "…" if len(missing) > 5 else "")
+        if rowless:
+            text += "；沒有清單列: %d (%s)" % (len(rowless), "、".join(rowless))
+            banner += "；沒有清單列: %d (%s%s)" % (len(rowless), "、".join(rowless[:5]), "…" if len(rowless) > 5 else "")
         self.checklist_notice = banner
         self._log_checklist(text)
         return kept, hidden
@@ -3164,44 +3186,67 @@ class ReviewStore:
         reports, hidden = self._apply_checklist(reports, parsed)
         if hidden:
             excluded = sorted(excluded + hidden, key=lambda item: item.name.casefold())
-        self.reload_progress["total"] = len(reports)
-        for path in reports:
-            self._step_aside()
-            try:
-                # Discovery already parsed this report; only re-read it if that parse failed.
-                report = parsed.get(path)
-                if not isinstance(report, dict):
-                    report = json.loads(path.read_text(encoding="utf-8-sig"))
-                if isinstance(report, dict):
-                    songs.append(_song_payload(path, report, anchors.get(path)))
-                else:
-                    raise ValueError("report must be a JSON object")
-            except Exception as exc:
-                songs.append(_song_stub(path, exc))
-            self.reload_progress["done"] = len(songs)
+        self.reload_progress["total"] = len(reports) + len(hidden)
+
+        def load(paths, into):
+            for path in paths:
+                self._step_aside()
+                try:
+                    # Discovery already parsed this report; only re-read it if that parse failed.
+                    report = parsed.get(path)
+                    if not isinstance(report, dict):
+                        report = json.loads(path.read_text(encoding="utf-8-sig"))
+                    if isinstance(report, dict):
+                        into.append(_song_payload(path, report, anchors.get(path)))
+                    else:
+                        raise ValueError("report must be a JSON object")
+                except Exception as exc:
+                    into.append(_song_stub(path, exc))
+                self.reload_progress["done"] = len(songs) + len(hidden_songs)
+
+        hidden_songs = []
+        load(reports, songs)
+        load(hidden, hidden_songs)  # kept out of the listed songs; the phone lookup still finds them
+        excluded = _Excluded(excluded)
+        excluded.hidden_songs = hidden_songs  # swapped in with the list, so the two never disagree
         return songs, excluded
+
+    def _pool(self, index):
+        """(list, position) of a song number: a listed song is its own position; a checklist-hidden song is HIDDEN_INDEX_BASE + position,
+        a number no page list can reach, so a phone that looked a hidden song up can still flag or nudge it. (None, 0) when out of range."""
+        if index >= HIDDEN_INDEX_BASE:
+            index, pool = index - HIDDEN_INDEX_BASE, self.hidden_songs
+        else:
+            pool = self.songs
+        return (pool, index) if 0 <= index < len(pool) else (None, 0)
 
     def song(self, index):
         with self.lock:
-            if index < 0 or index >= len(self.songs):
+            pool, position = self._pool(index)
+            if pool is None:
                 return None
-            current = self.songs[index]
+            current = pool[position]
             report_path = pathlib.Path(current["report"])
             try:
                 report = json.loads(report_path.read_text(encoding="utf-8-sig"))
                 if isinstance(report, dict):
                     current = _song_payload(report_path, report, current.get("anchor"))
-                    self.songs[index] = current
+                    pool[position] = current
             except Exception as exc:
                 current = _song_stub(report_path, exc)
-                self.songs[index] = current
+                pool[position] = current
             return current
 
     def cached_song(self, index):
         with self.lock:
-            if index < 0 or index >= len(self.songs):
-                return None
-            return self.songs[index]
+            pool, position = self._pool(index)
+            return pool[position] if pool is not None else None
+
+    def lookup_pool(self):
+        """(songs, numbers) the phone lookup searches: the listed songs, then the checklist-hidden ones; caller holds the lock.
+        ``numbers[i]`` is the song number (what song()/cached_song() and /api/song/N take) of ``songs[i]``."""
+        songs = list(self.songs) + list(self.hidden_songs)
+        return songs, list(range(len(self.songs))) + [HIDDEN_INDEX_BASE + i for i in range(len(self.hidden_songs))]
 
 
 def _public_song(song, server_read_only=False):
@@ -3492,10 +3537,18 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             return values.get(name, [""])[0]
         store = self.server.store
         def identity(i):
-            return (str(store.songs[i].get("report")), str(store.songs[i].get("audio_path"))) if 0 <= i < len(store.songs) else None
+            pool, position = store._pool(i)
+            return (str(pool[position].get("report")), str(pool[position].get("audio_path"))) if pool is not None else None
         with store.lock:
-            index, candidates = review_remote.stem_match(store.songs, field("file"))
-            snapshot = review_remote.tag_snapshot(store.songs, field("duration_ms") or None) if index is None and not candidates else None
+            songs, numbers = store.lookup_pool()  # every song, the ones the checklist hides included: a phone wants the finished lyrics too
+            index, candidates = review_remote.stem_match(songs, field("file"))
+            snapshot = review_remote.tag_snapshot(songs, field("duration_ms") or None) if index is None and not candidates else None
+            if index is not None:
+                index = numbers[index]
+            if candidates:
+                candidates = [{**item, "index": numbers[item["index"]]} for item in candidates]
+            if snapshot is not None:
+                snapshot = [(numbers[item[0]], item[1], item[2], {**item[3], "index": numbers[item[0]]}) for item in snapshot]
             chosen = identity(index) if index is not None else None
         if snapshot is not None:
             # The title + artist fallback opens audio files: read the tags with the store lock free, then check the list did not change.
