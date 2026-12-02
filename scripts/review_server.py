@@ -2814,6 +2814,28 @@ INSTALL_ROOT = pathlib.Path(__file__).resolve().parent.parent  # review_checklis
 HIDDEN_INDEX_BASE = 1_000_000  # song numbers from here on are checklist-hidden songs (the phone lookup); a listed song is far below
 
 
+class _Notice:
+    """What the checklist banner and log say about one built list: ``parts`` (counts of the load, or None), the phone-flagged titles listed,
+    and the rendered ``banner`` / log ``text`` (text None: nothing to log). Built with the list and swapped in with it."""
+
+    def __init__(self, parts, flagged, banner, text):
+        self.parts, self.flagged, self.banner, self.text = parts, list(flagged), banner, text
+
+    def rendered(self):
+        """The same notice with banner and text computed from the counts and the flagged titles: the counts say what is listed."""
+        if self.parts is None:
+            return self
+        names, kept, hidden, tail, tail_banner = self.parts
+        flagged = len(self.flagged)
+        text = banner = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, kept + flagged, hidden - flagged)
+        text += tail
+        banner += tail_banner
+        if flagged:
+            text += "；手機標記：%d 首（%s）" % (flagged, "、".join(self.flagged))
+            banner += "；手機標記：%d 首（%s%s）" % (flagged, "、".join(self.flagged[:5]), "…" if flagged > 5 else "")
+        return _Notice(self.parts, self.flagged, banner, text)
+
+
 class _Excluded(list):
     """The report files a rescan left out; ``hidden_songs`` carries the loaded checklist-hidden ones (the phone lookup)."""
     hidden_songs = ()
@@ -3018,6 +3040,7 @@ class ReviewStore:
                     if self.epoch != epoch:
                         return self.generation
                     self.songs, self.excluded, self.hidden_songs = built, excluded, getattr(excluded, "hidden_songs", [])
+                    self._adopt_notice(excluded)
                     self.file_stats = fresh
                     self.version = self._digest(fresh)
                     self.epoch += 1
@@ -3108,6 +3131,7 @@ class ReviewStore:
     def reload(self):
         songs, excluded = self._build()
         self.songs, self.excluded, self.hidden_songs = songs, excluded, getattr(excluded, "hidden_songs", [])
+        self._adopt_notice(excluded)
         self.epoch += 1
 
     def _checklist_active(self):
@@ -3127,18 +3151,15 @@ class ReviewStore:
 
     def _apply_checklist(self, reports, parsed):
         """Keep the reports whose song the checklist lists as 未審/LOSS; ``(kept, hidden)``. Reads the checklist anew each load
-        (a poll that saw it change), and shows everything when it cannot be trusted. Nothing on disk changes."""
-        self._notice_parts, self._flagged_titles = None, []
+        (a poll that saw it change), and shows everything when it cannot be trusted. Nothing on disk changes.
+        ``(kept, hidden, notice)``: the banner state is returned with the list it describes, never stored here (a scan that is dropped must not touch the banner)."""
         if not self._checklist_active():
-            self.checklist_notice = ""
-            return reports, []
+            return reports, [], _Notice(None, [], "", None)
         names = "/".join(self.checklist_statuses)
         info = review_checklist.load(self.checklist_path, self.checklist_statuses)
         if not info["ok"]:
             text = "清單檔 %s 無法使用：%s，已顯示全部歌曲" % (self.checklist_path.name, info["reason"])
-            self.checklist_notice = text
-            self._log_checklist("WARN " + text)
-            return reports, []
+            return reports, [], _Notice(None, [], text, "WARN " + text)
         focus, focus_skipped = review_checklist.load_focus(self.focus_path)
         kept, hidden, seen, rowless, focused = [], [], set(), [], []
         for path in reports:
@@ -3174,26 +3195,22 @@ class ReviewStore:
         if focus_skipped:  # a focus line that cannot be read must not drop its song silently
             tail += "；重點清單有 %d 行無法讀取" % focus_skipped
             tail_banner += "；重點清單有 %d 行無法讀取" % focus_skipped
-        self._notice_parts = (names, len(kept), len(hidden), tail, tail_banner)
-        self._render_notice()
-        return kept, hidden
+        return kept, hidden, _Notice((names, len(kept), len(hidden), tail, tail_banner), [], None, None).rendered()
+
+    def _adopt_notice(self, excluded):
+        """Banner, log and flagged titles of a finished build, taken over together with the list it describes (caller holds the lock or is the only user)."""
+        self._take_notice(getattr(excluded, "notice", None) or _Notice(None, [], "", None))
+
+    def _take_notice(self, notice):
+        self._notice_parts, self._flagged_titles, self.checklist_notice = notice.parts, list(notice.flagged), notice.banner
+        if notice.text is not None:
+            self._checklist_text = notice.text
+            self._log_checklist(notice.text)
 
     def _render_notice(self):
-        """Banner and log text from the last checklist load plus the hidden songs listed for their phone flags: the counts say what is listed."""
-        if self._notice_parts is None:
-            return
-        names, kept, hidden, tail, tail_banner = self._notice_parts
-        flagged = len(self._flagged_titles)
-        text = banner = "只顯示清單 %s 的歌：%d 首（隱藏 %d 首）" % (names, kept + flagged, hidden - flagged)
-        text += tail
-        banner += tail_banner
-        if flagged:
-            titles = self._flagged_titles
-            text += "；手機標記：%d 首（%s）" % (flagged, "、".join(titles))
-            banner += "；手機標記：%d 首（%s%s）" % (flagged, "、".join(titles[:5]), "…" if flagged > 5 else "")
-        self.checklist_notice = banner
-        self._checklist_text = text
-        self._log_checklist(text)
+        """Banner and log text after a phone flag moved a hidden song into the list: the counts say what is listed."""
+        if self._notice_parts is not None:
+            self._take_notice(_Notice(self._notice_parts, self._flagged_titles, None, None).rendered())
 
     def _step_aside(self):
         """Between two reports of a rescan: an export in flight goes first (the rescan resumes when it is done), and a short nap
@@ -3223,7 +3240,7 @@ class ReviewStore:
         reports, excluded = _report_files(
             self.targets, self.report_dir, scan_report_dir=self.scan_report_dir, anchors=anchors, cache=parsed
         )
-        reports, hidden = self._apply_checklist(reports, parsed)
+        reports, hidden, notice = self._apply_checklist(reports, parsed)
         self.reload_progress["total"] = len(reports) + len(hidden)
 
         def load(paths, into):
@@ -3249,10 +3266,10 @@ class ReviewStore:
         if flagged:  # a phone flag is a line waiting for the reviewer: that song is listed until the flags are resolved
             hidden_songs = [song for song in hidden_songs if song not in flagged]
             songs = sorted(songs + flagged, key=lambda song: pathlib.Path(song["report"]).name.casefold())
-            self._flagged_titles = [self._title(song) for song in flagged]
-            self._render_notice()
+            notice = _Notice(notice.parts, [self._title(song) for song in flagged], notice.banner, notice.text).rendered()
         excluded = _Excluded(excluded)
         excluded.hidden_songs = hidden_songs  # swapped in with the list, so the two never disagree
+        excluded.notice = notice  # the banner and log text of this very list: adopted with it, dropped with it
         return songs, excluded
 
     @staticmethod

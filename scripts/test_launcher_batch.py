@@ -204,9 +204,10 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         shutil.copy2(REPO_ROOT / "Review LRC.bat", copy / "Review LRC.bat")
         return copy
 
-    def run_with_cfg(self, cfg_bytes: bytes) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    def run_with_cfg(self, cfg_bytes: bytes, folder: str = "") -> tuple[subprocess.CompletedProcess, Path, Path]:
         copy = self.bat_copy()
-        checklist = self.tmp / "DF_checklist.md"
+        (self.tmp / folder).mkdir(exist_ok=True)
+        checklist = self.tmp / folder / "DF_checklist.md"
         checklist.write_text("| # | 完成 | 狀態 | 歌曲 | 專輯資料夾 | 備註 |\n", encoding="utf-8")
         (copy / "review_checklist.cfg").write_bytes(cfg_bytes.replace(b"@CHECKLIST@", str(checklist).encode("utf-8")))
         del self.env["LRC_REVIEW_CHECKLIST"]
@@ -218,6 +219,17 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(copy / "outputs" / "reports"), "--checklist", str(checklist)])
         self.assertIn("Reviewing the songs the checklist marks", result.stdout)
+
+    def test_a_percent_sign_in_the_cfg_path_reaches_the_server_unchanged(self) -> None:
+        for name, content in (("plain", b"# the checklist\r\n@CHECKLIST@\r\n"), ("bom", b"\xef\xbb\xbf@CHECKLIST@\r\n")):
+            with self.subTest(case=name):
+                self.calls_file.unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / "bat copy", ignore_errors=True)
+                self.env["LRC_REVIEW_CHECKLIST"] = ""
+                result, copy, checklist = self.run_with_cfg(content, folder="pct 100%x %TEMP% ^caret")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(copy / "outputs" / "reports"), "--checklist", str(checklist)])
+                self.assertIn("Reviewing the songs the checklist marks", result.stdout)
 
     def test_a_bom_in_the_cfg_does_not_hide_the_checklist_from_the_bat(self) -> None:
         for name, content in (("a comment first", b"\xef\xbb\xbf# the checklist\r\n@CHECKLIST@\r\n"),

@@ -284,9 +284,9 @@ class HiddenAndStubTests(StoreBase):
         self.assertEqual([Path(song["report"]).name for song in store.hidden_songs], ["mas--a1.align-report.json"])
         self.assertNotIn("沒有清單列", store.checklist_notice)
         # a report that discovery parsed but that cannot be matched to a row (no audio_path / not an object when applied) stays listed as the stub
-        kept, hidden = store._apply_checklist([broken, noaudio], {broken: None, noaudio: {"timing_entries": 1}})
+        kept, hidden, notice = store._apply_checklist([broken, noaudio], {broken: None, noaudio: {"timing_entries": 1}})
         self.assertEqual((kept, hidden), ([broken, noaudio], []))
-        self.assertNotIn("沒有清單列", store.checklist_notice)
+        self.assertNotIn("沒有清單列", notice.banner)
         listed = review_server._song_stub(broken, ValueError("x"))
         self.assertTrue(listed["load_error"])
 
@@ -381,6 +381,31 @@ class FocusTests(StoreBase):
         keys, skipped = review_checklist.load_focus(path)
         self.assertEqual((len(keys), skipped), (1, 1))
 
+    def test_a_focus_line_from_another_writer_is_recovered_or_named(self) -> None:
+        path = self.reports.parent / "review_focus.txt"
+        a, b = r"D:\Music\Album A\Rain.flac", r"D:\Music\Album B\Snow.flac"
+        want = {review_checklist.audio_key(a), review_checklist.audio_key(b)}
+        # UTF-8 file, then a PowerShell 5.1 `>>` append: UTF-16LE with no BOM. The NUL-heavy line is decoded, not dropped.
+        path.write_bytes((a + "\r\n").encode("utf-8") + (b + "\r\n").encode("utf-16-le"))
+        self.assertEqual(review_checklist.load_focus(path), (want, 0))
+        # UTF-16 file (BOM), then a UTF-8 line appended: the line decodes to mojibake and is counted, never turned into a key
+        path.write_bytes(b"\xff\xfe" + (a + "\r\n").encode("utf-16-le") + (b + "\r\n").encode("utf-8"))
+        keys, skipped = review_checklist.load_focus(path)
+        self.assertGreaterEqual(skipped, 1)
+        self.assertTrue(keys <= want, keys)
+        # a line with a NUL in it, and a line that is not an absolute path, are counted too; a UNC path is a path
+        path.write_bytes((a + "\r\n").encode("utf-8") + b"D:\\M\\x\x00\x01.flac\r\n" + b"relative\\path.flac\r\n" + b"\\\\server\\share\\Album B\\Snow.flac\r\n")
+        keys, skipped = review_checklist.load_focus(path)
+        self.assertEqual((keys, skipped), (want, 2))
+
+    def test_a_mixed_writer_focus_file_names_its_lost_line_in_the_banner(self) -> None:
+        self.standard()
+        path = self.reports.parent / "review_focus.txt"
+        path.write_bytes((str(self.music / "Album D" / "unlisted.flac") + "\r\n").encode("utf-8") + b"not a path\r\n")
+        store = self.store()
+        self.assertIn("unlisted--d4", self.names(store))
+        self.assertIn("重點清單有 1 行無法讀取", store.checklist_notice)
+
     def test_a_dragged_target_ignores_the_focus_file_like_the_checklist(self) -> None:
         self.standard()
         self.focus(str(self.music / "Album D" / "unlisted.flac"))
@@ -466,6 +491,75 @@ class DuplicateKeyTests(StoreBase):
         self.report("Album A", "01 Song", "s1")
         self.write_checklist(row(1, "未審", "01 Song", "Album A"), row(2, "LOSS", "01 Song", "Album A"))
         self.assertEqual(review_checklist.load(self.checklist)["conflicts"], {})
+
+
+class NoticeSwapTests(StoreBase):
+    """The banner and log describe the list they were built with: they are swapped in with it, and a dropped scan leaves them alone."""
+
+    def log_lines(self):
+        text = (self.reports.parent / "review-server.log").read_text(encoding="utf-8")
+        return [line for line in text.splitlines() if " checklist " in line]
+
+    def test_a_scan_that_is_dropped_never_touches_the_banner_or_the_log(self) -> None:
+        self.standard()
+        store = self.store()
+        first = store.checklist_notice
+        self.assertIn("2 首（隱藏 3 首）", first)
+        # the poll sees a new checklist (A: 1 listed); while A is still building, an import reload (B) sees yet another one (3 listed)
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade ", "Album A"), row(3, "LOSS", "03 Lost Song", "Album C"))
+        self.bump()
+        original, seen = store._apply_checklist, []
+
+        def interleaved(reports, parsed):
+            result = original(reports, parsed)
+            if not seen:
+                seen.append(store.checklist_notice)  # A has computed its notice: the shared banner must still be the old list's
+                self.write_checklist(row(1, "未審", "01 Mas？uerade ", "Album A"), row(2, "未審", "01. 雨模様", "ツユ - 雨模様"), row(3, "未審", "03 Lost Song", "Album C"))
+                self.bump()
+                store.reload()  # B: runs to its end and swaps its list in
+            return result
+
+        with mock.patch.object(store, "_apply_checklist", side_effect=interleaved):
+            generation = store.generation
+            self.assertEqual(store.refresh_if_changed(), generation)  # A's swap is dropped (the epoch moved)
+        self.assertEqual(seen, [first])
+        self.assertEqual(len(store.songs), 3)
+        self.assertIn("3 首（隱藏 2 首）", store.checklist_notice)
+        lines = self.log_lines()
+        print("\nlog:", ascii([line.split(" checklist ", 1)[1] for line in lines]))
+        self.assertEqual(len(lines), 2)  # the first load and B; the dropped scan A logged nothing
+        self.assertFalse(any("1 首（隱藏 4 首）" in line for line in lines))
+        self.assertIn("3 首（隱藏 2 首）", lines[-1])
+
+    def test_a_scan_that_is_adopted_swaps_the_banner_in_with_its_list(self) -> None:
+        self.standard()
+        store = self.store()
+        self.write_checklist(row(1, "PASS", "01 Mas？uerade ", "Album A"), row(3, "LOSS", "03 Lost Song", "Album C"))
+        self.bump()
+        before = store.checklist_notice
+        original, seen = store._apply_checklist, []
+
+        def watch(reports, parsed):
+            result = original(reports, parsed)
+            seen.append((store.checklist_notice, len(store.songs)))
+            return result
+
+        with mock.patch.object(store, "_apply_checklist", side_effect=watch):
+            store.refresh_if_changed()
+        self.assertEqual(seen, [(before, 2)])  # still the old list and its banner while the new one was being built
+        self.assertEqual(len(store.songs), 1)
+        self.assertIn("1 首（隱藏 4 首）", store.checklist_notice)
+
+    def test_a_flagged_title_belongs_to_the_list_it_was_found_in(self) -> None:
+        self.standard()
+        store = self.store()
+        with store.lock:
+            store._promote_flagged(review_server.HIDDEN_INDEX_BASE)
+        self.assertEqual(len(store._flagged_titles), 1)
+        self.assertIn("手機標記：1 首", store.checklist_notice)
+        store.reload()  # a rebuild without the flag on disk: the old title is gone with the old list
+        self.assertEqual(store._flagged_titles, [])
+        self.assertNotIn("手機標記", store.checklist_notice)
 
 
 class HttpLoopTests(StoreBase):

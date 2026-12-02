@@ -131,10 +131,28 @@ def read_config(root):
     return None
 
 
+_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")  # a drive letter or a UNC prefix
+
+
+def _utf16_chunk(chunk):
+    """A NUL-heavy line (UTF-16LE text that a PowerShell 5.1 ``>>`` appended without a BOM) decoded, or None. The split on b"\n" left the
+    high byte of the previous line's newline in front of it."""
+    if chunk.startswith(b"\x00"):
+        chunk = chunk[1:]
+    if len(chunk) % 2:
+        chunk += b"\x00"
+    try:
+        return chunk.decode("utf-16-le").lstrip("﻿")
+    except UnicodeError:
+        return None
+
+
 def load_focus(path):
     """(keys, skipped): the keys of the songs listed in a focus file, one absolute audio path per line (``#`` comments and blank lines ignored),
     and the number of lines that could not be read. A UTF-16 file (BOM, what PowerShell 5.1 writes) is decoded as such; any other file is
-    decoded line by line as UTF-8, so a line in another encoding costs only itself. A missing file is (empty, 0); an unreadable one counts as one skipped line."""
+    decoded line by line as UTF-8, a NUL-heavy line as UTF-16LE (an append by another writer), so a line in another encoding costs only itself.
+    A line that holds a NUL or does not start with a drive letter or UNC prefix is skipped and counted, never turned into a wrong key.
+    A missing file is (empty, 0); an unreadable one counts as one skipped line."""
     keys, skipped = set(), 0
     try:
         raw = pathlib.Path(path).read_bytes()
@@ -150,15 +168,25 @@ def load_focus(path):
     else:
         lines = []
         for chunk in raw.split(b"\n"):
-            try:
-                lines.append(chunk.decode("utf-8-sig"))
-            except UnicodeError:
+            text = None
+            if chunk and chunk.count(b"\x00") * 4 >= len(chunk):  # NUL-heavy: UTF-16LE
+                text = _utf16_chunk(chunk)
+            else:
+                try:
+                    text = chunk.decode("utf-8-sig")
+                except UnicodeError:
+                    pass
+            if text is None:
                 skipped += 1
+            else:
+                lines.append(text)
     for line in lines:
-        line = line.strip()
+        line = line.strip().lstrip("﻿")
         if not line or line.startswith("#"):
             continue
-        key = audio_key(line)
-        if key is not None:
+        key = audio_key(line) if "\x00" not in line and _ABSOLUTE.match(line) else None
+        if key is None:
+            skipped += 1
+        else:
             keys.add(key)
     return keys, skipped
