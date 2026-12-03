@@ -3202,6 +3202,7 @@ class ReviewStore:
         failed.update(focus_errors)
         self._settle_read_failures(failed)
         kept, hidden, seen, rowless, focused = [], [], set(), [], []
+        reports_per_key = {}  # key -> how many listed reports carry it: two shown rows under one key need two reports
         for path in reports:
             data = parsed.get(path)
             key = review_checklist.audio_key(data.get("audio_path")) if isinstance(data, dict) else None
@@ -3209,6 +3210,7 @@ class ReviewStore:
                 kept.append(path)
                 continue
             seen.add(key)
+            reports_per_key[key] = reports_per_key.get(key, 0) + 1
             if key in focus:  # tonight's fixes: listed whatever the checklist says, and named
                 focused.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
             if key in info["shown"] or key in self._pinned or key in focus:
@@ -3217,7 +3219,13 @@ class ReviewStore:
             hidden.append(path)
             if key not in info["statuses"]:  # no row at all (aligned after the checklist was made): hidden, but named
                 rowless.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
-        missing = [title for title, keys in info["shown_rows"] if not keys & seen]  # a row is missing only when none of its candidate keys matched
+        missing = []  # a row is missing when none of its candidate keys has a report left (each report covers one row)
+        for title, keys in info["shown_rows"]:
+            free = [key for key in sorted(keys) if reports_per_key.get(key, 0) > 0]
+            if free:
+                reports_per_key[free[0]] -= 1
+            else:
+                missing.append(title)
         tail, tail_banner = "", ""
         if missing:
             tail += "；%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))

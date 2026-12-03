@@ -100,6 +100,7 @@ def locked(focus_file):
             os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
             break
         except FileExistsError:
+            open_error = None  # the last attempt saw a live lock: the timeout message describes that, not an earlier transient error
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     raise StaleLockError("focus file lock %s is older than %d s (a crashed writer?): remove it by hand after checking no writer runs" % (lock, LOCK_STALE_S))

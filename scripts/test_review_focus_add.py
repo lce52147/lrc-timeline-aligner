@@ -185,6 +185,21 @@ class FocusAddTests(unittest.TestCase):
         self.assertTrue(sleeps)
         self.assertFalse(self.file.exists())
 
+    def test_the_timeout_message_describes_the_last_attempt(self) -> None:
+        # one transient open error, then a live lock until the deadline: "held by another writer", not the early PermissionError
+        self.file.parent.mkdir(parents=True)
+        calls = []
+        def flaky_open(*a, **k):
+            calls.append(1)
+            raise PermissionError(5, "denied") if len(calls) == 1 else FileExistsError(17, "exists")
+        real_sleep = time.sleep
+        with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.3), mock.patch.object(review_focus_add.os, "open", side_effect=flaky_open),                 mock.patch.object(review_focus_add.time, "sleep", side_effect=lambda s: real_sleep(0.01)):
+            with self.assertRaises(TimeoutError) as caught:
+                review_focus_add.add([A], self.file)
+        self.assertGreater(len(calls), 2)
+        self.assertIn("held by another writer", str(caught.exception))
+        self.assertNotIn("could not create lock", str(caught.exception))
+
     def test_main_prints_a_summary_and_returns_2_for_a_rejected_path(self) -> None:
         self.assertEqual(review_focus_add.main([A, "--file", str(self.file)]), 0)
         self.assertEqual(review_focus_add.main(["nope.flac", "--file", str(self.file)]), 2)

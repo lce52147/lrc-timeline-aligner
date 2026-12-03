@@ -691,6 +691,14 @@ class DuplicateKeyTests(StoreBase):
         if log.exists():
             self.assertIn("清單重複鍵：1", log.read_text(encoding="utf-8"))
 
+    def test_two_shown_rows_under_one_key_need_two_reports(self) -> None:
+        self.report("AlbumA/Disc 1", "01. Intro", "intro-a1")
+        self.write_checklist(row(1, "未審", "01. Intro", "Disc 1"), row(2, "未審", "01. Intro", "Disc 1"))
+        store = self.store()
+        self.assertIn("未審/LOSS 但沒有報告: 1 (01. Intro)", store.checklist_notice)
+        self.report("AlbumB/Disc 1", "01. Intro", "intro-b1")
+        self.assertNotIn("沒有報告", self.store().checklist_notice)
+
     def test_no_clash_no_mention(self) -> None:
         self.standard()
         self.assertNotIn("重複鍵", self.store().checklist_notice)
