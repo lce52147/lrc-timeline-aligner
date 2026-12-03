@@ -81,6 +81,30 @@ class RubyForAlignmentTests(unittest.TestCase):
         for line in ["[Chorus]", "歌[x2]", "[ほし]", "夢[Yume]", "夢[ゆめ見る]"]:
             self.assertEqual(ruby_for_alignment(line), line, line)
 
+    def test_backing_shout_or_echo_bracket_after_one_word_is_kept(self):
+        for line in [
+            "愛(ラララ)", "声(アー)", "君(ねぇ)", "手を伸ばして 空(ハイ)", "叫べ 世界(ヘイ)", "僕らは今(ほら)",
+            "夢(ウォーオー)", "海(イェー)", "星(ワオ)", "愛(ああ)", "空(おー)", "歌(ララ)",
+            "地球(ほし) ほし",  # the line also sings the same text outside the brackets
+        ]:
+            self.assertEqual(ruby_for_alignment(line), line, line)
+        for source, expected in {
+            "地球(ほし)": "ほし", "音楽[ここ]": "ここ", "瞬間(とき)": "とき", "永久(とわ)": "とわ", "表情(かお)": "かお", "理想(エデン)": "エデン",
+            "愛(あい)": "あい", "空(そら)": "そら",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_digit_counter_ruby_takes_the_digits_into_the_base(self):
+        for source, expected in {
+            "2人(ふたり)で": "ふたりで", "1人(ひとり)": "ひとり", "２人（ふたり）": "ふたり", "3人(さんにん)で": "さんにんで",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_head_word_rule_needs_more_than_the_head_kanjis_own_reading(self):
+        for line in ["東京港(みなと)", "未来翼(つばさ)", "東京光(ひかり)", "天国扉(とびら)"]:
+            self.assertEqual(ruby_for_alignment(line), line, line)
+        self.assertEqual(ruby_for_alignment("市販薬(くすり)"), "くすり")
+
     def test_particle_before_the_kanji_is_not_the_same_word(self):
         self.assertEqual(ruby_for_alignment("君の街(まち)"), "君のまち")
 
@@ -90,11 +114,45 @@ class RubyForAlignmentTests(unittest.TestCase):
 
 
 class ReviewerReadingTests(unittest.TestCase):
-    def test_reviewers_read_the_ruby_swap(self):
-        import pathlib
-        for name in ("build_hubp_plan.py", "run_xlsr.py"):
-            text = (pathlib.Path(__file__).parent / "reviewers" / name).read_text(encoding="utf-8")
-            self.assertIn("ruby_for_alignment(", text, name)
+    """The R2 reviewers' own line builders (no model loaded: the g2p / tokenizer is a recording stub)."""
+
+    @staticmethod
+    def hubp_input(text):
+        import sys, pathlib
+        sys.path.insert(0, str(pathlib.Path(__file__).parent / "reviewers"))
+        import build_hubp_plan
+        seen = []
+
+        def g2p(value, kana=False):
+            seen.append(value)
+            return "a pau b"
+        tokens = build_hubp_plan.phoneme_tokens(text, g2p)
+        return seen[0], tokens
+
+    def test_hubp_g2p_input_reads_the_ruby_swap(self):
+        self.assertEqual(self.hubp_input("私の世界[ほし]が")[0], "私のほしが")
+        self.assertEqual(self.hubp_input("足早(あしばや)に")[0], "あしばやに")
+
+    def test_hubp_g2p_input_is_unchanged_without_ruby(self):
+        for line in ["夜に駆ける", "[Chorus]", "ララ(ラ)", "愛してる(愛してる)", "君(ねぇ)"]:
+            self.assertEqual(self.hubp_input(line)[0], line)
+        self.assertEqual(self.hubp_input("夜に駆ける")[1], ["a", "b"])
+
+    def test_xlsr_tokenizer_input_reads_the_ruby_swap(self):
+        import sys, pathlib, types
+        sys.path.insert(0, str(pathlib.Path(__file__).parent / "reviewers"))
+        try:
+            import run_xlsr
+        except ImportError as exc:  # torch / transformers missing
+            self.skipTest(str(exc))
+        seen = []
+
+        def tokenizer(value):
+            seen.append(value)
+            return types.SimpleNamespace(input_ids=[len(value)])
+        ids = run_xlsr.line_token_ids(tokenizer, ["地球(ほし)", "夜に駆ける", "君(ねぇ)"])
+        self.assertEqual(seen, ["ほし", "夜に駆ける", "君(ねぇ)"])
+        self.assertEqual(ids, [[2], [5], [5]])
 
 
 class RubyAlignerTextTests(unittest.TestCase):
@@ -117,6 +175,10 @@ class RubyAlignerTextTests(unittest.TestCase):
         self.assertIn("dooyatte", self.roma("(どうやって)見つけるんだろう"))
         self.assertEqual(self.roma("ララ(ラ)"), self.roma("ラララ"))
         self.assertEqual(self.roma("夢(Yume)"), self.roma("夢Yume"))
+
+    def test_digit_counter_aligner_text(self):
+        self.assertEqual(self.roma("2人(ふたり)で"), "futaride")
+        self.assertEqual(self.roma("1人(ひとり)"), "hitori")
 
     def test_review_reading_reads_ruby_once(self):
         self.assertEqual(lrc_reading.romanize_line("足早(あしばや)"), lrc_reading.romanize_line("あしばや"))

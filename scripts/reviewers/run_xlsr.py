@@ -56,13 +56,18 @@ def local_model_identity() -> tuple[str, str, str | None]:
     return revision, sha256_file(Path(config)), weight_sha
 
 
+def line_token_ids(tokenizer, lines: list[str]) -> list[list[int]]:
+    """Tokenizer ids of each lyric line, reading the bracketed ruby once (tokenizer is a callable)."""
+    return [tokenizer(ruby_for_alignment(line)).input_ids for line in lines]
+
+
 def align_song(processor, model, device: str, audio: Path, lines: list[str]) -> tuple[list[dict[str, object]], list[int], int]:
     waveform = jactc.decode_audio(audio)
     with torch.inference_mode():
         logits = model(waveform.to(device)).logits
     log_probs = torch.log_softmax(logits, dim=-1).cpu()
     separator = processor.tokenizer("|").input_ids
-    line_tokens = [processor.tokenizer(ruby_for_alignment(line)).input_ids for line in lines]
+    line_tokens = line_token_ids(processor.tokenizer, lines)
     if any(not tokens for tokens in line_tokens):
         raise RuntimeError("empty XLSR tokenization")
     flattened: list[int] = []

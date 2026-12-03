@@ -23,6 +23,12 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def phoneme_tokens(text: str, g2p) -> list[str]:
+    """g2p phonemes of one lyric line, reading the bracketed ruby once (no model needed: g2p is a callable)."""
+    raw = g2p(ruby_for_alignment(str(text)), kana=False)
+    return [item for item in raw.split() if item and item not in {"pau", "sil"}]
+
+
 def main() -> int:
     args = parser().parse_args()
     import pyopenjtalk
@@ -42,8 +48,7 @@ def main() -> int:
         else:
             for row in song["rows"]:
                 try:
-                    raw = pyopenjtalk.g2p(ruby_for_alignment(str(row["text"])), kana=False)
-                    tokens = [item for item in raw.split() if item and item not in {"pau", "sil"}]
+                    tokens = phoneme_tokens(row["text"], pyopenjtalk.g2p)
                     unknown = sorted({item for item in tokens if item not in vocab})
                     if not tokens:
                         raise ValueError("empty-phoneme-sequence")
