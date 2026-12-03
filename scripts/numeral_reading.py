@@ -35,7 +35,7 @@ def number_to_kanji(digits: str) -> str:
     if len(digits) > 4 or (len(digits) > 1 and digits[0] == "0"):
         return "".join(_KANJI_DIGITS[int(char)] for char in digits)
     value = int(digits)
-    return _group_reading(value) if value else _KANJI_DIGITS[0]
+    return _group_reading(value) if value else "ゼロ"  # a lone 0 is sung ゼロ (ゼロじゃない); 007 / 0120 stay digit by digit
 
 
 def numerals_for_alignment(text: str) -> str:

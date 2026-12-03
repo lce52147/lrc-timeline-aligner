@@ -16,7 +16,7 @@ import re
 import unicodedata
 from functools import lru_cache
 
-from ruby_reading import ruby_for_alignment
+from ruby_reading import ruby_for_alignment, ruby_segments
 
 READING_SYSTEM_MORPH = "unidic-hepburn-v1"
 READING_SYSTEM_FALLBACK = "pykakasi-hepburn-postfix-v1"
@@ -378,13 +378,22 @@ def _feat(token, name):
     return value if isinstance(value, str) and value != "*" else ""
 
 
-def ruby_spans(segments):
-    """(line text, [(start, end, katakana reading)]) of the ruby words of one line, in the analyzed (NFKC) text."""
+_SKIP = "<skip>"  # a token inside an inline ruby span after its first token: the first token carries the reading
+
+
+class _Inline(str):
+    """A reading that came from inline kana ruby (折り込み), not from the source's furigana words."""
+
+
+def ruby_spans(segments, inline=False):
+    """(line text, [(start, end, katakana reading, inline)]) of the ruby words of one line, in the analyzed (NFKC) text.
+    ``inline`` marks a span whose reading is an inline bracket swap: it is read whole even when the analyzer splits its base."""
     text, spans = "", []
     for surface, reading in segments:
         surface = unicodedata.normalize("NFKC", surface)
         if reading:
-            spans.append((len(text), len(text) + len(surface), _to_katakana(unicodedata.normalize("NFKC", reading))))
+            spans.append((len(text), len(text) + len(surface), _to_katakana(unicodedata.normalize("NFKC", reading)),
+                          inline or isinstance(reading, _Inline)))
         text += surface
     return text, spans
 
@@ -396,9 +405,11 @@ def _ruby_token_kana(text, spans, start, end):
     out = []
     position = start
     covered = False
-    for a, b, reading in spans:
+    for a, b, reading, inline in spans:
         if b <= start or a >= end:
             continue
+        if inline and a <= start and end <= b and (a < start or end < b):
+            return reading if a == start else _SKIP  # 境界線[さかいめ]: the analyzer's 境界 + 線 are read as one word
         if a < start or b > end:
             return None
         out.append(_to_katakana(text[position:a]))
@@ -426,6 +437,8 @@ def _morph_words(text: str, spans=None):
         kana = _feat(token, "kana")
         if spans:
             ruby_kana = _ruby_token_kana(text, spans, token_start, offset)
+            if ruby_kana == _SKIP:
+                continue
             if ruby_kana:
                 kana = ruby_kana
         pos1 = _feat(token, "pos1")
@@ -509,7 +522,7 @@ def _fallback_words(text: str):
     return words
 
 
-_SIDECAR_BRACKET = re.compile(r"^(?:[(（][ぁ-ゖァ-ヺーｦ-ﾟ]+[)）])")
+_SIDECAR_BRACKET = re.compile(r"^(?:[(（][ぁ-ゖァ-ヺーｦ-ﾟ]+[)）]|[\[［][ぁ-ゖァ-ヺーｦ-ﾟ]+[\]］])")
 
 
 def sidecar_ruby(segments):
@@ -517,7 +530,7 @@ def sidecar_ruby(segments):
     ruby_for_alignment on its own text ("君(きみ)と" -> "きみと"), and a bracket that opens a segment ("世界" + "(ほし)が", the
     sidecar form of 世界[ほし]が) becomes the reading of the segment before it.  Segment boundaries and every other
     segment stay as they are; the joined text is never rewritten."""
-    if not segments or not any("(" in (surface or "") or "（" in (surface or "") for surface, _ in segments):
+    if not segments or not any(ch in (surface or "") for surface, _ in segments for ch in "(（[［"):
         return segments
     out = [[surface, reading] for surface, reading in segments]
     for index, (surface, reading) in enumerate(out):
@@ -530,11 +543,27 @@ def sidecar_ruby(segments):
             rest = surface[bracket.end():]
             head = swapped[: len(swapped) - len(rest)]
             if swapped != joined and swapped.endswith(rest) and head:
-                out[index - 1][1] = head
+                out[index - 1][1] = _Inline(head)
                 out[index][0] = rest
                 continue
         out[index][0] = ruby_for_alignment(surface)
     return [(surface, reading) for surface, reading in out]
+
+
+def _line_text(furigana, spans, text, use_dictionary):
+    """(analyzed text, ruby spans) of a line: the source furigana as is, or the line with its inline kana ruby swapped.  On the
+    text path the swap goes in as a ruby span (base surface + reading) so the analyzer keeps the word (足早(あしばや) is one
+    word, not あ/しば/や); the reading dictionary needs the plain swapped text, so it keeps the old path."""
+    if furigana:
+        return unicodedata.normalize("NFKC", furigana_text(furigana) if spans is None else (text or "")), spans
+    text = text or ""
+    if _tagger() is not None:
+        segments = ruby_segments(text)
+        if segments:
+            joined, ruby = ruby_spans(segments, inline=True)
+            if not use_dictionary or apply_overrides(joined)[0] == joined:
+                return joined, ruby
+    return unicodedata.normalize("NFKC", ruby_for_alignment(text)), spans
 
 
 def romanize_words(text: str, phonetic: bool = False, use_dictionary: bool = True, furigana=None) -> list[str]:
@@ -549,7 +578,7 @@ def romanize_words(text: str, phonetic: bool = False, use_dictionary: bool = Tru
     if furigana and _tagger() is not None:
         text, spans = ruby_spans(furigana)
         use_dictionary = False  # the source's ruby is what is sung; the tagger keeps the spacing and particles
-    text = unicodedata.normalize("NFKC", furigana_text(furigana) if furigana and spans is None else (text or "") if furigana else ruby_for_alignment(text or ""))
+    text, spans = _line_text(furigana, spans, text, use_dictionary)
     if use_dictionary:
         text = apply_overrides(text)[0]
         if _HOLD_OPEN in text:
@@ -589,7 +618,7 @@ def reading_kana(text: str, furigana=None, use_dictionary: bool = True) -> str:
     if furigana and _tagger() is not None:
         text, spans = ruby_spans(furigana)
         use_dictionary = False
-    text = unicodedata.normalize("NFKC", furigana_text(furigana) if furigana and spans is None else (text or "") if furigana else ruby_for_alignment(text or ""))
+    text, spans = _line_text(furigana, spans, text, use_dictionary)
     if use_dictionary:
         text = apply_overrides(text)[0]
         if _HOLD_OPEN in text:

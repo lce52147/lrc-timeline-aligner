@@ -7,6 +7,7 @@ spaces or latin, 〈〉) is lyric text and stays as written.
 """
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from functools import lru_cache
@@ -43,7 +44,10 @@ def _tagger():
         from fugashi import Tagger
 
         return Tagger()
-    except Exception:
+    except Exception as exc:
+        # cached, so this is one warning per process: without the analyzer no ruby is swapped (the old double reading returns)
+        message = f"ruby_reading: fugashi/unidic not available ({exc.__class__.__name__}: {exc}); ruby swapping is disabled"
+        logging.getLogger(__name__).warning(message)  # no handler configured: logging's last resort writes it to stderr
         return None
 
 
@@ -164,19 +168,20 @@ def _counter_covers_digits(digits: str, base: str, reading: str) -> bool:
     return hira not in counter and _undo_sound_change(hira) not in counter
 
 
-def _swap(match: re.Match, text: str, tokens: frozenset[str]) -> str:
+def _swap_parts(match: re.Match, text: str, tokens: frozenset[str]) -> tuple[str, str] | None:
+    """(kept digits, reading) when the bracket replaces its base; None when the match stays as written."""
     digits, base = match.group(1), match.group(2)
     reading = unicodedata.normalize("NFKC", match.group(3) or match.group(4))
     if len(reading) < len(base) or len(reading) > _MAX_KANA_PER_KANJI * len(base):
-        return match.group(0)
+        return None
     # a shout spelled like one stays, okurigana or not; kana right after the bracket (大(おお)きな, 多(おお)く) only
     # lifts rule (c), the same text sung again outside the brackets (瞬間(とき)ときめく; 夜(よる)よる swaps the same way,
     # the two shapes cannot be told apart)
     if _is_shout(reading):
-        return match.group(0)
+        return None
     okurigana = match.end() < len(text) and _KANA_CHAR.match(text[match.end()]) is not None
     if not okurigana and _is_echo(reading, tokens):
-        return match.group(0)
+        return None
     prefix = ""
     if digits:
         if not _counter_covers_digits(unicodedata.normalize("NFKC", digits), base, reading):
@@ -184,21 +189,26 @@ def _swap(match: re.Match, text: str, tokens: frozenset[str]) -> str:
     start = match.start(2)
     words = _run_words(text.translate(_ASCII_DIGITS), start, match.end(2))  # full-width digits read like 2人 (same length)
     if len(words) == 1:
-        return prefix + reading  # one analyzer word: gikun (瞬間(とき)) and the stem of an okurigana word (惹(ひ)き合う), 2人(ふたり)
+        return prefix, reading  # one analyzer word: gikun (瞬間(とき)) and the stem of an okurigana word (惹(ひ)き合う), 2人(ふたり)
     if len(words) > 1:  # a compound the analyzer splits; trust the bracket only when it clearly covers the whole run
         katakana = all("ァ" <= ch <= "ヺ" or ch == "ー" for ch in reading)
         if katakana:
-            return prefix + reading
+            return prefix, reading
         if len(reading) >= 0.5 * len(base) and abs(_moras(_to_hira(reading)) - _moras(_reading_text(base))) <= 1:
-            return prefix + reading
+            return prefix, reading
         # 市販薬(くすり): a one-kanji head word after a longer modifier, and the bracket is not just the modifier's own
         # reading.  A bracket that is the head kanji's own reading (東京港(みなと), 光, 翼, 扉) is ruby on the head only,
         # unless the analyzer reads the head as a bound suffix (薬 -> ヤク) after a common-noun modifier
         head, modifier = words[-1], words[-2]
         if len(head[0]) == 1 and len(modifier[0]) >= 2 and _to_hira(reading) != _reading_text("".join(w[0] for w in words[:-1])):
             if _to_hira(reading) != _reading_text(head[0]) or (head[1] == "接尾辞" and modifier[2] != "固有名詞"):
-                return prefix + reading
-    return match.group(0)
+                return prefix, reading
+    return None
+
+
+def _swap(match: re.Match, text: str, tokens: frozenset[str]) -> str:
+    parts = _swap_parts(match, text, tokens)
+    return match.group(0) if parts is None else parts[0] + parts[1]
 
 
 def ruby_for_alignment(text: str) -> str:
@@ -208,3 +218,26 @@ def ruby_for_alignment(text: str) -> str:
         return text
     tokens = _outside_tokens(unicodedata.normalize("NFKC", text))
     return _RUBY_RE.sub(lambda match: _swap(match, text, tokens), text)
+
+
+def ruby_segments(text: str) -> list[tuple[str, str]]:
+    """The line as [(surface, reading)] with every swapped ruby as (base kanji, reading) and everything else as (text, "");
+    joined, the surfaces are the line without its swapped brackets.  Empty when nothing is swapped."""
+    if not text or not any(ch in text for ch in "(（[［"):
+        return []
+    tokens = _outside_tokens(unicodedata.normalize("NFKC", text))
+    out: list[tuple[str, str]] = []
+    at = 0
+    swapped = False
+    for match in _RUBY_RE.finditer(text):
+        parts = _swap_parts(match, text, tokens)
+        if parts is None:
+            continue
+        swapped = True
+        out.append((text[at:match.start(1)] + parts[0], ""))
+        out.append((match.group(2), parts[1]))
+        at = match.end()
+    if not swapped:
+        return []
+    out.append((text[at:], ""))
+    return [(surface, reading) for surface, reading in out if surface or reading]

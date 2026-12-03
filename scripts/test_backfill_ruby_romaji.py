@@ -34,7 +34,7 @@ class BackfillRubyRomajiTests(unittest.TestCase):
             self.assertEqual(result, "would-write:2")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(len(lines), 2)
-            self.assertIn("ashibaya ashibaya ni aruku -> a shiba ya ni aruku", lines[0])
+            self.assertIn("ashibaya ashibaya ni aruku -> ashibaya ni aruku", lines[0])
             self.assertIn("kimi kimi to mirai e -> kimi to mirai e", lines[1])
 
     def test_apply_changes_only_ruby_rows_and_backs_up(self):
@@ -45,7 +45,7 @@ class BackfillRubyRomajiTests(unittest.TestCase):
             self.assertEqual(B.backfill_report(path, True, backup, out=lambda _: None), "wrote:2")
             self.assertEqual((backup / path.name).read_bytes(), original)
             rows = {r["entry"]: r for r in json.loads(path.read_text(encoding="utf-8"))["assignments"]}
-            self.assertEqual(rows[1]["romaji_display"], "a shiba ya ni aruku")
+            self.assertEqual(rows[1]["romaji_display"], "ashibaya ni aruku")
             self.assertEqual(rows[2]["romaji_display"], "kimi to mirai e")
             self.assertEqual(rows[3]["romaji_display"], "yume no naka de")  # no bracket: untouched
             self.assertEqual(rows[4]["romaji_display"], "ai rarara ga")  # echo bracket: reading unchanged

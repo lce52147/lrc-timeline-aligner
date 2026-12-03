@@ -249,7 +249,7 @@ class RubyAlignerTextTests(unittest.TestCase):
         self.assertEqual(self.roma("1人(ひとり)"), "hitori")
 
     def test_review_reading_reads_ruby_once(self):
-        self.assertEqual(lrc_reading.romanize_line("足早(あしばや)"), lrc_reading.romanize_line("あしばや"))
+        self.assertEqual(lrc_reading.romanize_line("足早(あしばや)"), "ashibaya")
 
 
 KILLKISS_SIDECAR = {
@@ -293,6 +293,57 @@ class SidecarPathTests(unittest.TestCase):
         segments = [["世界", "せかい"], ["(ほし)が", ""]]
         lrc_reading.sidecar_ruby(segments)
         self.assertEqual(segments, [["世界", "せかい"], ["(ほし)が", ""]])
+
+    # (line, sidecar segments, review romaji, review kana): the eight real square-bracket sidecar lines of the r7 review
+    BRACKET_LINES = [
+        ("ひとりごちた煩[わずら]いも", [["ひとりごちた", ""], ["煩", "はん"], ["[わずら]いも", ""]], "hitorigochita wazurai mo", "ヒトリゴチタワズライモ"),
+        ("歪んだ刻[とき]の中で", [["歪", "ゆが"], ["んだ", ""], ["刻", "こく"], ["[とき]の", ""], ["中", "なか"], ["で", ""]], "yuganda toki no naka de", "ユガンダトキノナカデ"),
+        ("この瞬間[とき]のため", [["この", ""], ["瞬間", "しゅんかん"], ["[とき]の", ""], ["ため", ""]], "kono toki no tame", "コノトキノタメ"),
+        ("新たなる物語[ストーリー]", [["新", "あら"], ["たなる", ""], ["物語", "ものがたり"], ["[ストーリー]", ""]], "arata naru sutoorii", "アラタナルストーリー"),
+        ("境界線[さかいめ]を ああ", [["境界線", "きょうかいせん"], ["[さかいめ]を ああ", ""]], "sakaime wo aa", "サカイメオアア"),
+        ("全部僕の幻影[ゆめ]だったね", [["全部", "ぜんぶ"], ["僕", "ぼく"], ["の", ""], ["幻影", "げんえい"], ["[ゆめ]だったね", ""]], "zenbu boku no yume datta ne", "ゼンブボクノユメダッタネ"),
+        ("膨らみすぎた泡[あぶく]は", [["膨", "ふく"], ["らみすぎた", ""], ["泡", "あわ"], ["[あぶく]は", ""]], "fukurami sugita abuku wa", "フクラミスギタアブクワ"),
+        ("輝ける時代[とき]の波よ", [["輝", "かがや"], ["ける", ""], ["時代", "じだい"], ["[とき]の", ""], ["波", "なみ"], ["よ", ""]], "kagayakeru toki no nami yo", "カガヤケルトキノナミヨ"),
+    ]
+
+    def test_square_bracket_segment_is_read_once_like_a_round_one(self):
+        for line, segments, roma, kana in self.BRACKET_LINES:
+            self.assertEqual(lrc_reading.romanize_line(line, furigana=segments), roma, line)
+            self.assertEqual(lrc_reading.reading_kana(line, furigana=segments), kana, line)
+            round_line = line.replace("[", "(").replace("]", ")")
+            round_segments = [[surface.replace("[", "(").replace("]", ")"), reading] for surface, reading in segments]
+            self.assertEqual(lrc_reading.romanize_line(round_line, furigana=round_segments), roma, round_line)
+
+    def test_fullwidth_square_bracket_segment(self):
+        segments = [["世界", "せかい"], ["［ほし］が", ""]]
+        self.assertEqual(lrc_reading.romanize_line("世界［ほし］が", furigana=segments), "hoshi ga")
+        self.assertEqual(lrc_reading.romanize_line("世界[ほし]が", furigana=[["世界", "せかい"], ["[ほし]が", ""]]), "hoshi ga")
+
+    def test_text_path_keeps_the_word_of_a_hiragana_reading(self):
+        self.assertEqual(lrc_reading.romanize_line("足早(あしばや)に歩く"), "ashibaya ni aruku")
+        self.assertEqual(lrc_reading.reading_kana("足早(あしばや)に歩く"), "アシバヤニアルク")
+        self.assertEqual(lrc_reading.romanize_line("君(きみ)と未来へ"), "kimi to mirai e")
+        self.assertEqual(lrc_reading.romanize_line("夜に駆ける (hey)"), lrc_reading.romanize_line("夜に駆ける (hey)", furigana=None))
+
+
+
+class NoAnalyzerWarningTests(unittest.TestCase):
+    def test_missing_fugashi_logs_one_warning_and_leaves_ruby(self):
+        import sys
+        from unittest import mock
+
+        import ruby_reading
+
+        ruby_reading._tagger.cache_clear()
+        try:
+            with mock.patch.dict(sys.modules, {"fugashi": None}), self.assertLogs("ruby_reading", level="WARNING") as logs:
+                first = ruby_reading.ruby_for_alignment("足早(あしばや)に歩く")
+                second = ruby_reading.ruby_for_alignment("君(きみ)と")
+            self.assertEqual((first, second), ("足早(あしばや)に歩く", "君(きみ)と"))
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("ruby swapping is disabled", logs.output[0])
+        finally:
+            ruby_reading._tagger.cache_clear()
 
 
 if __name__ == "__main__":

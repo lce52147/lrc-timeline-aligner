@@ -11,7 +11,10 @@ class NumeralReadingTests(unittest.TestCase):
         self.assertEqual(numerals_for_alignment("２人で10回"), "二人で十回")
         self.assertEqual(number_to_kanji("105"), "百五")
         self.assertEqual(number_to_kanji("2026"), "二千二十六")
-        self.assertEqual(number_to_kanji("0"), "〇")
+        self.assertEqual(number_to_kanji("0"), "ゼロ")
+        self.assertEqual(numerals_for_alignment("0じゃない1つを主張するため"), "ゼロじゃない一つを主張するため")
+        self.assertEqual(numerals_for_alignment("１０の０"), "十のゼロ")
+        self.assertEqual(numerals_for_alignment("0.5倍"), "0.5倍")
 
     def test_long_or_padded_runs_are_read_digit_by_digit(self):
         self.assertEqual(number_to_kanji("007"), "〇〇七")
