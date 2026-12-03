@@ -398,6 +398,19 @@ class FocusTests(StoreBase):
         keys, skipped = review_checklist.load_focus(path)
         self.assertEqual((keys, skipped), (want, 2))
 
+    def test_a_utf16_append_with_cjk_paths_is_recovered_whole(self) -> None:
+        # U+4E0A holds the byte 0x0A and a mostly-CJK path is under any NUL ratio: neither may split or lose the line
+        path = self.reports.parent / "review_focus.txt"
+        a = r"D:\Music\Album A\Rain.flac"
+        shanghai = r"D:\Music\上海\Snow.flac"
+        cjk = r"D:\音楽\中島みゆき\時代～ありがとう、さようなら～.flac"
+        for name, line in (("0x0A in a code unit", shanghai), ("mostly CJK", cjk)):
+            with self.subTest(case=name):
+                path.write_bytes((a + "\r\n").encode("utf-8") + (line + "\r\n").encode("utf-16-le"))
+                self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(a), review_checklist.audio_key(line)}, 0))
+        path.write_bytes((a + "\r\n").encode("utf-8") + (shanghai + "\r\n" + cjk + "\r\n").encode("utf-16-le"))
+        self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, shanghai, cjk)}, 0))
+
     def test_a_mixed_writer_focus_file_names_its_lost_line_in_the_banner(self) -> None:
         self.standard()
         path = self.reports.parent / "review_focus.txt"

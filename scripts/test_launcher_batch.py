@@ -187,7 +187,8 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         result = self.run_bat("Review LRC.bat")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.review_calls()
-        self.assertEqual(calls[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports")])
+        # the setUp checklist path does not exist: a named path is passed anyway so the server can warn
+        self.assertEqual(calls[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(self.tmp / "no-such-checklist.md")])
 
     def test_an_existing_checklist_is_passed_to_the_review_server(self) -> None:
         checklist = self.tmp / "DF_checklist.md"
@@ -242,6 +243,22 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(copy / "outputs" / "reports"), "--checklist", str(checklist)])
                 self.assertIn("Reviewing the songs the checklist marks", result.stdout)
+
+    def test_a_named_checklist_that_does_not_exist_is_still_passed_so_the_server_warns(self) -> None:
+        missing = self.tmp / "no-such-checklist.md"
+        self.env["LRC_REVIEW_CHECKLIST"] = str(missing)
+        result = self.run_bat("Review LRC.bat")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(REPO_ROOT / "outputs" / "reports"), "--checklist", str(missing)])
+
+    def test_a_missing_checklist_named_in_the_cfg_is_still_passed(self) -> None:
+        copy = self.bat_copy()
+        missing = self.tmp / "cfg missing" / "DF_checklist.md"
+        (copy / "review_checklist.cfg").write_bytes(str(missing).encode("utf-8") + b"\r\n")
+        del self.env["LRC_REVIEW_CHECKLIST"]
+        result = self.run_cmdline(f'cmd /d /c ""{copy / "Review LRC.bat"}""')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.review_calls()[0][1:], ["--report-dir", str(copy / "outputs" / "reports"), "--checklist", str(missing)])
 
     def test_a_dropped_target_never_gets_the_checklist(self) -> None:
         checklist = self.tmp / "DF_checklist.md"

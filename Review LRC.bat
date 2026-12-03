@@ -13,9 +13,12 @@ if not exist "%PYTHON%" (
 echo Keep this window open. Closing it stops the review server.
 set "CHECKLIST=%LRC_REVIEW_CHECKLIST%"
 if not defined CHECKLIST if exist "%~dp0review_checklist.cfg" for /f "usebackq eol=# tokens=* delims=" %%L in ("%~dp0review_checklist.cfg") do if not defined CHECKLIST set "CFGL=%%L" & call :cfgline
-if not defined CHECKLIST set "CHECKLIST=D:\Users\Administrator\Music\LRC tools checked references\DF_checklist.md"
+set "CHECKLIST_DEFAULT="
+if not defined CHECKLIST set "CHECKLIST_DEFAULT=1" & set "CHECKLIST=D:\Users\Administrator\Music\LRC tools checked references\DF_checklist.md"
 set "CHECKLIST_FILE="
 if exist "%CHECKLIST%" if not exist "%CHECKLIST%\" set "CHECKLIST_FILE=%CHECKLIST%"
+rem A path the user named (LRC_REVIEW_CHECKLIST or review_checklist.cfg) is passed even when it is missing, so the server shows its missing-checklist banner; only the built-in default is skipped silently.
+if not defined CHECKLIST_FILE if not defined CHECKLIST_DEFAULT set "CHECKLIST_FILE=%CHECKLIST%"
 if "%~1"=="" (
   if defined CHECKLIST_FILE (
     echo Reviewing the songs the checklist marks as unreviewed or LOSS. Drag a folder or FLAC onto this file to review only those.

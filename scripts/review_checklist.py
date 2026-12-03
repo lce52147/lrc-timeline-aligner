@@ -134,23 +134,35 @@ def read_config(root):
 _ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")  # a drive letter or a UNC prefix
 
 
-def _utf16_chunk(chunk):
-    """A NUL-heavy line (UTF-16LE text that a PowerShell 5.1 ``>>`` appended without a BOM) decoded, or None. The split on b"\n" left the
-    high byte of the previous line's newline in front of it."""
-    if chunk.startswith(b"\x00"):
-        chunk = chunk[1:]
-    if len(chunk) % 2:
-        chunk += b"\x00"
-    try:
-        return chunk.decode("utf-16-le").lstrip("﻿")
-    except UnicodeError:
-        return None
+def _utf16_lines(region):
+    """The lines of a UTF-16LE region (what a PowerShell 5.1 ``>>`` appended without a BOM), None for a piece that cannot be decoded. A line
+    ends at b"\n\x00" on an even offset, so a 0x0A byte inside a code unit (U+4E0A) never splits a line."""
+    pieces, pos, search = [], 0, 0
+    while True:
+        idx = region.find(b"\n\x00", search)
+        if idx < 0:
+            pieces.append(region[pos:])
+            break
+        if idx % 2:
+            search = idx + 1
+            continue
+        pieces.append(region[pos:idx])
+        pos = search = idx + 2
+    out = []
+    for piece in pieces:
+        if len(piece) % 2:
+            piece += b"\x00"
+        try:
+            out.append(piece.decode("utf-16-le").lstrip("\ufeff"))
+        except UnicodeError:
+            out.append(None)
+    return out
 
 
 def load_focus(path):
     """(keys, skipped): the keys of the songs listed in a focus file, one absolute audio path per line (``#`` comments and blank lines ignored),
     and the number of lines that could not be read. A UTF-16 file (BOM, what PowerShell 5.1 writes) is decoded as such; any other file is
-    decoded line by line as UTF-8, a NUL-heavy line as UTF-16LE (an append by another writer), so a line in another encoding costs only itself.
+    decoded line by line as UTF-8 except the region holding NULs, which is UTF-16LE split on newline code units (an append by another writer), so a line in another encoding costs only itself.
     A line that holds a NUL or does not start with a drive letter or UNC prefix is skipped and counted, never turned into a wrong key.
     A missing file is (empty, 0); an unreadable one counts as one skipped line."""
     keys, skipped = set(), 0
@@ -167,15 +179,28 @@ def load_focus(path):
             return keys, 1
     else:
         lines = []
-        for chunk in raw.split(b"\n"):
-            text = None
-            if chunk and chunk.count(b"\x00") * 4 >= len(chunk):  # NUL-heavy: UTF-16LE
-                text = _utf16_chunk(chunk)
-            else:
+        # Valid UTF-8 text holds no NUL: the region from the line of the first NUL to the end of the line of the last one is UTF-16LE,
+        # located before any split so a 0x0A inside a code unit never cuts a line; the text around it is UTF-8.
+        first, last = raw.find(b"\x00"), raw.rfind(b"\x00")
+        if first < 0:
+            head, region, tail = raw, b"", b""
+        else:
+            start = raw.rfind(b"\n", 0, first) + 1
+            end = last + 1
+            if not raw[:end].endswith(b"\n\x00"):
+                newline = raw.find(b"\n", end)
+                end = len(raw) if newline < 0 else newline + 1
+            head, region, tail = raw[:start], raw[start:end], raw[end:]
+        pieces = []
+        for part in (head, tail):
+            for chunk in part.split(b"\n"):
                 try:
-                    text = chunk.decode("utf-8-sig")
+                    pieces.append(chunk.decode("utf-8-sig"))
                 except UnicodeError:
-                    pass
+                    pieces.append(None)
+            if part is head and region:
+                pieces.extend(_utf16_lines(region))
+        for text in pieces:
             if text is None:
                 skipped += 1
             else:
