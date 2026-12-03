@@ -14,7 +14,8 @@ import unicodedata
 _KANJI_DIGITS = "〇一二三四五六七八九"
 _SMALL_UNITS = ("", "十", "百", "千")
 _JAPANESE_RE = re.compile(r"[぀-ヿ㐀-鿿]")
-_KANJI_RE = re.compile(r"[ 　]*(?:[㐀-鿿]|[ヶヵケカか箇](?=[㐀-鿿]))")
+_COUNTER_HEADS = "月所国条年回度箇"  # kanji a ヶヵケカか counter letter must precede to keep 〇 (0か月, 0ヶ所); 0か何か stays ゼロか何か
+_KANJI_RE = re.compile(r"[ 　]*(?:[㐀-鿿]|[ヶヵケカか](?=[" + _COUNTER_HEADS + "]))")
 _DIGIT_RUN_RE = re.compile(r"(?<![0-9.])[0-9]+(?![0-9]|\.[0-9])")
 
 
