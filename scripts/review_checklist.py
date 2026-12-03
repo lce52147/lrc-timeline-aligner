@@ -236,3 +236,25 @@ def load_focus(path, errors=None):
             errors.append(str(path))
         return set(), 1
     return parse_focus(raw)
+
+
+def unmatched_rows(rows, reports_per_key):
+    """Titles of the rows left without a report in a maximum matching of rows to report slots (each report covers one row,
+    a row may be covered through any of its candidate keys). ``rows``: ``[(title, keys)]``; ``reports_per_key``: key -> count."""
+    owner = {}  # (key, slot) -> row index
+
+    def place(index, seen):
+        for key in sorted(rows[index][1]):
+            for slot in range(reports_per_key.get(key, 0)):
+                if (key, slot) in seen:
+                    continue
+                seen.add((key, slot))
+                if (key, slot) not in owner or place(owner[(key, slot)], seen):
+                    owner[(key, slot)] = index
+                    return True
+        return False
+
+    for index in range(len(rows)):
+        place(index, set())
+    matched = set(owner.values())
+    return [title for index, (title, _keys) in enumerate(rows) if index not in matched]

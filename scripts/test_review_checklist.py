@@ -699,6 +699,19 @@ class DuplicateKeyTests(StoreBase):
         self.report("AlbumB/Disc 1", "01. Intro", "intro-b1")
         self.assertNotIn("沒有報告", self.store().checklist_notice)
 
+    def test_alternative_keys_are_matched_not_taken_greedily(self) -> None:
+        self.report("Disc 1", "A｜B", "ab")  # full-width bar: Windows has no | in a file name, NFKC folds it to |
+        self.report("B", "A", "a")
+        self.write_checklist(row(1, "未審", "A|B", "Disc 1"), row(2, "未審", "A", "B"))
+        self.assertNotIn("沒有報告", self.store().checklist_notice)
+
+    def test_a_row_with_no_report_is_still_named(self) -> None:
+        self.report("Disc 1", "A｜B", "ab")  # full-width bar: Windows has no | in a file name, NFKC folds it to |
+        self.write_checklist(row(1, "未審", "A|B", "Disc 1"), row(2, "未審", "A", "B"), row(3, "未審", "Zed", "Disc 9"))
+        notice = self.store().checklist_notice
+        self.assertIn("沒有報告: 2", notice)
+        self.assertIn("Zed", notice)
+
     def test_no_clash_no_mention(self) -> None:
         self.standard()
         self.assertNotIn("重複鍵", self.store().checklist_notice)

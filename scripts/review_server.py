@@ -3219,13 +3219,7 @@ class ReviewStore:
             hidden.append(path)
             if key not in info["statuses"]:  # no row at all (aligned after the checklist was made): hidden, but named
                 rowless.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
-        missing = []  # a row is missing when none of its candidate keys has a report left (each report covers one row)
-        for title, keys in info["shown_rows"]:
-            free = [key for key in sorted(keys) if reports_per_key.get(key, 0) > 0]
-            if free:
-                reports_per_key[free[0]] -= 1
-            else:
-                missing.append(title)
+        missing = review_checklist.unmatched_rows(info["shown_rows"], reports_per_key)  # a row is missing only when no maximum matching of rows to reports covers it
         tail, tail_banner = "", ""
         if missing:
             tail += "；%s 但沒有報告: %d (%s)" % (names, len(missing), "、".join(missing))
