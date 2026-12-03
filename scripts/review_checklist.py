@@ -132,80 +132,77 @@ def read_config(root):
 
 
 _ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")  # a drive letter or a UNC prefix
+AUDIO_EXTENSIONS = (".flac", ".mp3", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".ape", ".alac", ".dsf", ".dff")
+UNREADABLE_NOTE = "重點清單有 %d 行無法讀取（請用 review_focus_add.py 加入）"
 
 
-def _decode16(piece):
-    """One UTF-16LE piece as text, None when it cannot be decoded."""
-    if len(piece) % 2:
-        piece += b"\x00"
-    try:
-        return piece.decode("utf-16-le").lstrip("﻿")
-    except UnicodeError:
-        return None
-
-
-def _scan_lines(raw):
-    """The lines of a file written by more than one writer, None for each line that cannot be decoded. UTF-8 lines split on b"\n"; a line that
-    holds a NUL starts a UTF-16LE run (what a PowerShell 5.1 ``>>`` appended without a BOM) at that line's start, read up to a b"\n\x00" on an
-    even offset from the run start, so a 0x0A byte inside a code unit (U+4E0A) never splits it; UTF-8 parsing resumes after the run."""
-    out, pos, size = [], 0, len(raw)
-    while pos < size:
-        nl = raw.find(b"\n", pos)
-        end = size if nl < 0 else nl + 1
-        if b"\x00" not in raw[pos:end]:
-            try:
-                out.append(raw[pos:end].decode("utf-8-sig"))
-            except UnicodeError:
-                out.append(None)
-            pos = end
-            continue
-        search = pos
-        while True:
-            idx = raw.find(b"\n\x00", search)
-            if idx < 0 or (idx - pos) % 2 == 0:
-                break
-            search = idx + 1
-        if idx < 0:  # no terminator: only this physical line (a stray NUL, or an unterminated last UTF-16 line)
-            out.append(_decode16(raw[pos:end]))
-            pos = end
-        else:
-            out.append(_decode16(raw[pos:idx]))
-            pos = idx + 2
-    return out
-
-
-def load_focus(path):
-    """(keys, skipped): the keys of the songs listed in a focus file, one absolute audio path per line (``#`` comments and blank lines ignored),
-    and the number of lines that could not be read. A UTF-16 file (BOM, what PowerShell 5.1 writes) is decoded as such; any other file is
-    scanned run by run: UTF-8 lines, and a UTF-16LE run (an append by another writer) from any line that holds a NUL, so a line in another encoding costs only itself.
-    A line that holds a NUL or does not start with a drive letter or UNC prefix is skipped and counted, never turned into a wrong key.
-    A missing file is (empty, 0); an unreadable one counts as one skipped line."""
-    keys, skipped = set(), 0
-    try:
-        raw = pathlib.Path(path).read_bytes()
-    except FileNotFoundError:
-        return keys, skipped
-    except OSError:
-        return keys, 1
+def focus_encoding(raw):
+    """The one encoding a whole focus file is read with: ``utf-8-sig`` (UTF-8, BOM or not), ``utf-16`` (a BOM, either order) or ``utf-16-le`` (no BOM,
+    every odd byte of the first line is NUL). Nothing is guessed line by line."""
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            lines = raw.decode("utf-16").splitlines()
-        except UnicodeError:
-            return keys, 1
-    else:
-        lines = []
-        for text in _scan_lines(raw):
-            if text is None:
-                skipped += 1
-            else:
-                lines.append(text)
-    for line in lines:
+        return "utf-16"
+    end = len(raw)
+    pos = raw.find(b"\n\x00")
+    while pos >= 0:
+        if pos % 2 == 0:
+            end = pos + 2
+            break
+        pos = raw.find(b"\n\x00", pos + 1)
+    first = raw[:end]
+    if len(first) >= 2 and len(first) % 2 == 0 and not any(first[1::2]):
+        return "utf-16-le"
+    return "utf-8-sig"
+
+
+def focus_lines(raw):
+    """The physical lines of a focus file (text, not yet checked). A whole-file decode that works gives every line; one that fails, or a file that
+    mixes encodings, is read as UTF-8 with replacement characters. The NUL that ends a UTF-16 newline is dropped from the line after it."""
+    try:
+        text = raw.decode(focus_encoding(raw))
+    except UnicodeError:
+        text = raw.decode("utf-8", errors="replace")
+    lines, tail_nul = [], False
+    for piece in text.split("\n"):
+        if tail_nul and piece.startswith("\x00"):
+            piece = piece[1:]
+        tail_nul = "\x00" in piece
+        lines.append(piece)
+    return lines
+
+
+def focus_key(line):
+    """The key of one focus line: an absolute path of an audio file, whole and readable; None for anything else (a partial line never gives a key)."""
+    if "\x00" in line or "�" in line or not _ABSOLUTE.match(line):
+        return None
+    if not line.casefold().endswith(AUDIO_EXTENSIONS):
+        return None
+    return audio_key(line)
+
+
+def parse_focus(raw):
+    """(keys, unreadable) of the bytes of a focus file. One absolute audio path per line, ``#`` comments and blank lines ignored; a line that cannot be
+    read as one counts as 1 unreadable line and gives no key."""
+    keys, unreadable = set(), 0
+    for line in focus_lines(raw):
         line = line.strip().lstrip("﻿")
         if not line or line.startswith("#"):
             continue
-        key = audio_key(line) if "\x00" not in line and _ABSOLUTE.match(line) else None
+        key = focus_key(line)
         if key is None:
-            skipped += 1
+            unreadable += 1
         else:
             keys.add(key)
-    return keys, skipped
+    return keys, unreadable
+
+
+def load_focus(path):
+    """(keys, unreadable) of the songs listed in a focus file; see ``parse_focus``. The writers are our own tools (scripts/review_focus_add.py, UTF-8);
+    whole files in UTF-8 or UTF-16 (a BOM, what PowerShell 5.1 ``>`` writes) are read as they are, and a file that mixes encodings costs only the lines
+    that are not UTF-8. A missing file is (empty, 0); one that cannot be opened counts as one unreadable line."""
+    try:
+        raw = pathlib.Path(path).read_bytes()
+    except FileNotFoundError:
+        return set(), 0
+    except OSError:
+        return set(), 1
+    return parse_focus(raw)

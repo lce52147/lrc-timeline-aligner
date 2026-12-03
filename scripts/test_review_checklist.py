@@ -381,65 +381,110 @@ class FocusTests(StoreBase):
         keys, skipped = review_checklist.load_focus(path)
         self.assertEqual((len(keys), skipped), (1, 1))
 
-    def test_a_focus_line_from_another_writer_is_recovered_or_named(self) -> None:
-        path = self.reports.parent / "review_focus.txt"
-        a, b = r"D:\Music\Album A\Rain.flac", r"D:\Music\Album B\Snow.flac"
-        want = {review_checklist.audio_key(a), review_checklist.audio_key(b)}
-        # UTF-8 file, then a PowerShell 5.1 `>>` append: UTF-16LE with no BOM. The NUL-heavy line is decoded, not dropped.
-        path.write_bytes((a + "\r\n").encode("utf-8") + (b + "\r\n").encode("utf-16-le"))
-        self.assertEqual(review_checklist.load_focus(path), (want, 0))
-        # UTF-16 file (BOM), then a UTF-8 line appended: the line decodes to mojibake and is counted, never turned into a key
-        path.write_bytes(b"\xff\xfe" + (a + "\r\n").encode("utf-16-le") + (b + "\r\n").encode("utf-8"))
-        keys, skipped = review_checklist.load_focus(path)
-        self.assertGreaterEqual(skipped, 1)
-        self.assertTrue(keys <= want, keys)
-        # a line with a NUL in it, and a line that is not an absolute path, are counted too; a UNC path is a path
-        path.write_bytes((a + "\r\n").encode("utf-8") + b"D:\\M\\x\x00\x01.flac\r\n" + b"relative\\path.flac\r\n" + b"\\\\server\\share\\Album B\\Snow.flac\r\n")
-        keys, skipped = review_checklist.load_focus(path)
-        self.assertEqual((keys, skipped), (want, 2))
+    A = r"D:\Music\Album A\Rain.flac"
+    B = r"D:\Music\Album B\Snow.flac"
+    SHANGHAI = r"D:\Music\上海\Snow.flac"  # U+4E0A holds the byte 0x0A
+    CJK = r"D:\音楽\中島みゆき\時代～ありがとう、さようなら～.flac"
 
-    def test_a_utf16_append_with_cjk_paths_is_recovered_whole(self) -> None:
-        # U+4E0A holds the byte 0x0A and a mostly-CJK path is under any NUL ratio: neither may split or lose the line
+    def keys_of(self, *paths):
+        return {review_checklist.audio_key(p) for p in paths}
+
+    def load_bytes(self, data: bytes):
         path = self.reports.parent / "review_focus.txt"
-        a = r"D:\Music\Album A\Rain.flac"
-        shanghai = r"D:\Music\上海\Snow.flac"
-        cjk = r"D:\音楽\中島みゆき\時代～ありがとう、さようなら～.flac"
-        for name, line in (("0x0A in a code unit", shanghai), ("mostly CJK", cjk)):
+        path.write_bytes(data)
+        return review_checklist.load_focus(path)
+
+    def test_whole_file_encodings_are_read_as_they_are(self) -> None:
+        lines = [self.A, self.SHANGHAI, self.CJK]
+        text = "# tonight\r\n" + "\r\n".join(lines) + "\r\n"
+        cases = (
+            ("utf-8", text.encode("utf-8")),
+            ("utf-8 BOM", b"\xef\xbb\xbf" + text.encode("utf-8")),
+            ("utf-8 LF", text.replace("\r\n", "\n").encode("utf-8")),
+            ("utf-16le BOM", b"\xff\xfe" + text.encode("utf-16-le")),
+            ("utf-16be BOM", b"\xfe\xff" + text.encode("utf-16-be")),
+            ("utf-16le no BOM", text.encode("utf-16-le")),
+            ("utf-16le no BOM, no final newline", text.rstrip().encode("utf-16-le")),
+        )
+        for name, data in cases:
             with self.subTest(case=name):
-                path.write_bytes((a + "\r\n").encode("utf-8") + (line + "\r\n").encode("utf-16-le"))
-                self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(a), review_checklist.audio_key(line)}, 0))
-        path.write_bytes((a + "\r\n").encode("utf-8") + (shanghai + "\r\n" + cjk + "\r\n").encode("utf-16-le"))
-        self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, shanghai, cjk)}, 0))
+                self.assertEqual(self.load_bytes(data), (self.keys_of(*lines), 0))
 
-    def test_alternating_writers_recover_every_line(self) -> None:
-        # u8 / u16 / u8 / u16 with an odd and an even UTF-8 line length, CRLF and LF: each line stays in its own run
-        path = self.reports.parent / "review_focus.txt"
-        odd, even = r"D:\Music\Album A\Rain.flac", r"D:\Music\Album A\Rain2.flac"
-        self.assertNotEqual(len(odd) % 2, len(even) % 2)
-        b, d = r"D:\Music\上海\Snow.flac", r"D:\音楽\中島みゆき\時代.flac"
-        for u8 in (odd, even):
-            for eol in ("\r\n", "\n"):
-                with self.subTest(u8_len=len(u8), eol=eol):
-                    a = u8
-                    c = u8.replace("Album A", "Album C")
-                    path.write_bytes((a + eol).encode("utf-8") + (b + eol).encode("utf-16-le") + (c + eol).encode("utf-8") + (d + eol).encode("utf-16-le"))
-                    self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, b, c, d)}, 0))
-
-    def test_a_corrupt_line_between_writers_costs_one_and_the_rest_are_recovered(self) -> None:
-        path = self.reports.parent / "review_focus.txt"
-        a, b, d = r"D:\Music\Album A\Rain.flac", r"D:\Music\Album B\Snow.flac", r"D:\Music\Album D\Hail.flac"
-        path.write_bytes((a + "\r\n").encode("utf-8") + (b + "\r\n").encode("utf-16-le") + b"D:\\M\\caf\xe9.flac\r\n" + (d + "\r\n").encode("utf-16-le"))
-        self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, b, d)}, 1))
-
-    def test_a_pure_utf16le_file_with_and_without_a_bom_is_recovered_whole(self) -> None:
-        path = self.reports.parent / "review_focus.txt"
-        lines = [r"D:\Music\Album A\Rain.flac", r"D:\Music\上海\Snow.flac", r"D:\音楽\中島みゆき\時代.flac"]
-        want = {review_checklist.audio_key(p) for p in lines}
-        body = ("\r\n".join(lines) + "\r\n").encode("utf-16-le")
-        for name, data in (("no BOM", body), ("BOM", b"\xff\xfe" + body)):
+    def test_shanghai_path_alone_in_each_whole_file_encoding(self) -> None:
+        for name, data in (("utf-8", (self.SHANGHAI + "\r\n").encode("utf-8")), ("utf-16 BOM", (self.SHANGHAI + "\r\n").encode("utf-16"))):
             with self.subTest(case=name):
-                path.write_bytes(data)
-                self.assertEqual(review_checklist.load_focus(path), (want, 0))
+                self.assertEqual(self.load_bytes(data), (self.keys_of(self.SHANGHAI), 0))
+
+    def test_a_unc_path_and_an_uppercase_extension_are_read(self) -> None:
+        self.assertEqual(self.load_bytes(b"\\\\server\\share\\Album B\\Snow.flac\r\nD:\\M\\Album\\LOUD.FLAC\r\n"),
+                         (self.keys_of(r"\\server\share\Album B\Snow.flac", r"D:\M\Album\LOUD.FLAC"), 0))
+
+    def test_every_audio_extension_is_a_song_and_anything_else_is_one_unreadable_line(self) -> None:
+        for ext in review_checklist.AUDIO_EXTENSIONS:
+            with self.subTest(ext=ext):
+                self.assertEqual(self.load_bytes(("D:\\M\\Album\\x" + ext + "\n").encode("utf-8")), (self.keys_of("D:\\M\\Album\\x" + ext), 0))
+        self.assertEqual(self.load_bytes(b"D:\\M\\Album\\x.txt\nD:\\M\\Album\\y\n"), (set(), 2))
+
+    def test_a_truncated_path_never_gives_a_key(self) -> None:
+        for name, data in (("cut extension", b"D:\\Music\\Album A\\Rain.fl\n"), ("cut folder", b"D:\\Music\n"), ("no newline, cut", b"D:\\Music\\Album A\\Ra"),
+                           ("cut in the middle of a CJK char", (self.SHANGHAI + "\n").encode("utf-8")[:-8]),
+                           ("relative", b"Album A\\Rain.flac\n"), ("drive only", b"D:\\\n")):
+            with self.subTest(case=name):
+                keys, unreadable = self.load_bytes(data)
+                self.assertEqual((keys, unreadable), (set(), 1))
+
+    def test_a_mixed_file_keeps_its_utf8_lines_and_never_builds_a_partial_key(self) -> None:
+        a, b, c = self.A, self.B, r"D:\Music\Album C\Hail.flac"
+        want = self.keys_of(a, c)
+        cases = (
+            ("utf-8 then utf-16le append, then utf-8", (a + "\r\n").encode() + (b + "\r\n").encode("utf-16-le") + (c + "\r\n").encode()),
+            ("utf-8 then a CJK utf-16le append", (a + "\r\n").encode() + (self.SHANGHAI + "\r\n").encode("utf-16-le") + (c + "\r\n").encode()),
+            ("utf-8 no final newline then utf-16le append", (a + "\n").encode() + (c + "\n").encode() + b"D:\\Music\\A\\one.flac" + (b + "\r\n").encode("utf-16-le")),
+            ("stray NUL inside a utf-8 line", (a + "\n").encode() + b"D:\\M\\X\\x\x00.flac\n" + (c + "\n").encode()),
+            ("latin-1 line between utf-8 lines", (a + "\n").encode() + b"D:\\M\\caf\xe9.flac\n" + (c + "\n").encode()),
+        )
+        for name, data in cases:
+            with self.subTest(case=name):
+                keys, unreadable = self.load_bytes(data)
+                self.assertGreater(unreadable, 0)
+                self.assertTrue(keys <= self.keys_of(a, b, c, self.SHANGHAI), keys)  # nothing that was never a whole path
+        keys, unreadable = self.load_bytes(cases[0][1])
+        self.assertEqual((keys, unreadable), (want, 1))  # the utf-16le line is the one lost line; the NUL its terminator leaves on the next line is dropped
+        keys, unreadable = self.load_bytes(cases[3][1])
+        self.assertEqual((keys, unreadable), (want, 1))
+        keys, unreadable = self.load_bytes(cases[4][1])
+        self.assertEqual((keys, unreadable), (want, 1))
+
+    def test_a_utf16_file_with_a_utf8_append_is_counted_and_never_mis_keyed(self) -> None:
+        # a BOM file plus UTF-8 lines: odd total length fails the whole decode, even length decodes to CJK noise; neither may produce a key
+        for tail in (b"D:\\M\\C\\c.flac\r\n", b"D:\\M\\C\\cc.flac\r\n"):
+            with self.subTest(tail=tail):
+                keys, unreadable = self.load_bytes(b"\xff\xfe" + (self.A + "\r\n").encode("utf-16-le") + tail)
+                self.assertGreaterEqual(unreadable, 1)
+                self.assertTrue(keys <= self.keys_of(self.A, r"D:\M\C\c.flac", r"D:\M\C\cc.flac"), keys)
+
+    def test_the_probe_byte_strings_of_the_earlier_reviews_never_give_a_wrong_key(self) -> None:
+        a, b, c, d, e = (r"D:\M\%s\%s.flac" % (x, x.lower()) for x in "ABCDE")
+        u8, u16 = (lambda s: s.encode("utf-8")), (lambda s: s.encode("utf-16-le"))
+        probes = (
+            u8(a + "\r\n") + u8(r"D:\M\X\x") + b"\x00" + u8(".flac\r\n") + u8(c + "\r\n") + u8(d + "\r\n") + u16(e + "\r\n"),
+            u8(a[:-5]) + u16(b + "\r\n") + u16(c + "\r\n"),  # a utf-8 line with no newline, then appends
+            u8(a) + u16(b + "\r\n") + u16(c + "\r\n"),
+            u16("上海\r\n") + u16(b + "\r\n") + u8(c + "\n"),
+            u8(a + "\r\n") + u16(self.SHANGHAI),  # unterminated utf-16 line, 0x0A inside a code unit
+            b"\xff\xfe" + u16(a + "\r\n" + b + "\r\n") + u8(c + "\r\n"),
+            b"\xff\xfe" + u16(self.SHANGHAI + "\r\n") + u8(c + "\r\n"),
+        )
+        whole = self.keys_of(a, b, c, d, e, self.SHANGHAI)
+        for number, data in enumerate(probes):
+            with self.subTest(probe=number):
+                keys, unreadable = self.load_bytes(data)
+                self.assertTrue(keys <= whole, keys)
+                self.assertGreater(unreadable, 0)
+        keys, _ = self.load_bytes(probes[0])  # the valid UTF-8 lines around the stray NUL are kept
+        self.assertEqual(keys, self.keys_of(a, c, d))
+        keys, _ = self.load_bytes(probes[5])  # odd total length: the whole decode fails, the appended UTF-8 line is still read
+        self.assertEqual(keys, self.keys_of(c))
 
     def test_a_mixed_writer_focus_file_names_its_lost_line_in_the_banner(self) -> None:
         self.standard()

@@ -3193,8 +3193,8 @@ class ReviewStore:
             tail += "；今晚修正：%d 首 (%s)" % (len(focused), "、".join(focused))
             tail_banner += "；今晚修正：%d 首 (%s%s)" % (len(focused), "、".join(focused[:5]), "…" if len(focused) > 5 else "")
         if focus_skipped:  # a focus line that cannot be read must not drop its song silently
-            tail += "；重點清單有 %d 行無法讀取" % focus_skipped
-            tail_banner += "；重點清單有 %d 行無法讀取" % focus_skipped
+            tail += "；" + review_checklist.UNREADABLE_NOTE % focus_skipped
+            tail_banner += "；" + review_checklist.UNREADABLE_NOTE % focus_skipped
         return kept, hidden, _Notice((names, len(kept), len(hidden), tail, tail_banner), [], None, None).rendered()
 
     def _adopt_notice(self, excluded):
