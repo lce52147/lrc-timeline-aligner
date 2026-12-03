@@ -1,6 +1,9 @@
+import os
 import pathlib
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -75,6 +78,65 @@ class FocusAddTests(unittest.TestCase):
                 review_focus_add.add([B], self.file)
         self.assertEqual(self.file.read_bytes(), (A + "\n").encode("utf-8"))
         self.assertEqual([p.name for p in self.file.parent.iterdir()], ["review_focus.txt"])
+
+    def test_a_file_with_an_unreadable_line_is_not_touched_and_main_returns_2(self) -> None:
+        self.file.parent.mkdir(parents=True)
+        c = r"D:\M\C\cc.flac"
+        mixed = b"\xff\xfe" + (A + "\r\n").encode("utf-16-le") + c.encode("utf-8") + b"\r\n"
+        for name, data in (("utf-16 head, utf-8 tail", mixed), ("a note line", (A + "\nnot a path\n").encode("utf-8")),
+                           ("cut path", (A + "\nD:\\Music\\Album A\\Ra").encode("utf-8"))):
+            with self.subTest(case=name):
+                self.file.write_bytes(data)
+                with self.assertRaises(review_focus_add.NotCleanError):
+                    review_focus_add.add([B], self.file)
+                self.assertEqual(self.file.read_bytes(), data)
+                with mock.patch.object(review_focus_add.sys, "stderr") as err:
+                    self.assertEqual(review_focus_add.main([B, "--file", str(self.file)]), 2)
+                self.assertTrue(err.write.called)
+                self.assertEqual(self.file.read_bytes(), data)
+                self.assertEqual([p.name for p in self.file.parent.iterdir()], ["review_focus.txt"])  # no temp file, no stale lock
+
+    def test_two_concurrent_writers_both_keep_their_lines(self) -> None:
+        self.file.parent.mkdir(parents=True)
+        paths = [r"D:\Music\Album\Song %02d.flac" % number for number in range(12)]
+        real = review_focus_add.merged_bytes
+
+        def slow(existing, new):  # widen the read-merge-replace window so an unlocked writer would lose a line
+            result = real(existing, new)
+            time.sleep(0.05)
+            return result
+        errors = []
+
+        def run(path):
+            try:
+                review_focus_add.add([path], self.file)
+            except Exception as exc:  # reported below
+                errors.append(exc)
+        with mock.patch.object(review_focus_add, "merged_bytes", side_effect=slow):
+            threads = [threading.Thread(target=run, args=(path,)) for path in paths]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(errors, [])
+        keys, unreadable = review_checklist.load_focus(self.file)
+        self.assertEqual((keys, unreadable), ({review_checklist.audio_key(path) for path in paths}, 0))
+        self.assertEqual([p.name for p in self.file.parent.iterdir()], ["review_focus.txt"])
+
+    def test_a_stale_lock_is_removed_and_a_held_lock_times_out(self) -> None:
+        self.file.parent.mkdir(parents=True)
+        lock = pathlib.Path(str(self.file) + ".lock")
+        lock.write_bytes(b"")
+        old = time.time() - 120
+        os.utime(lock, (old, old))
+        self.assertEqual(review_focus_add.add([A], self.file)[0], [A])  # older than 60 s: taken over
+        self.assertFalse(lock.exists())
+        lock.write_bytes(b"")  # fresh: another writer holds it
+        with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.2):
+            with self.assertRaises(TimeoutError):
+                review_focus_add.add([B], self.file)
+        self.assertTrue(lock.exists())  # not ours, not removed
+        self.assertEqual(self.file.read_bytes(), (A + "\n").encode("utf-8"))
 
     def test_main_prints_a_summary_and_returns_2_for_a_rejected_path(self) -> None:
         self.assertEqual(review_focus_add.main([A, "--file", str(self.file)]), 0)

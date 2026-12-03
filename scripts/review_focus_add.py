@@ -7,6 +7,7 @@ normalised key) is skipped, a missing file is created, and the file is replaced 
 never reads a half-written list. Nothing here starts a process or opens a window.
 """
 import argparse
+import contextlib
 import os
 import pathlib
 import sys
@@ -18,12 +19,20 @@ import review_checklist
 DEFAULT_FILE = pathlib.Path(__file__).resolve().parent.parent / "outputs" / review_checklist.FOCUS_NAME
 
 
+class NotCleanError(Exception):
+    """The focus file has a line that gives no key (mixed encodings, a cut path, a note): it is left exactly as it is."""
+
+
 def merged_bytes(existing, paths):
-    """(new file bytes, added paths, already listed paths, rejected paths) for ``existing`` (the old bytes, or None) plus ``paths``."""
+    """(new file bytes, added paths, already listed paths, rejected paths) for ``existing`` (the old bytes, or None) plus ``paths``.
+    Raises NotCleanError when a non-blank, non-comment line of ``existing`` gives no key under the encoding the reader accepts."""
     keys = set()
     body = b""
     if existing:
-        keys, _ = review_checklist.parse_focus(existing)
+        keys, unreadable = review_checklist.parse_focus(existing)
+        if unreadable:
+            raise NotCleanError("%d line(s) of the focus file cannot be read as an absolute audio path; the file was not changed. "
+                                "Fix or remove them by hand, then run this again." % unreadable)
         if review_checklist.focus_encoding(existing) == "utf-8-sig":
             body = existing  # UTF-8 stays byte for byte, the old lines included
         else:
@@ -70,16 +79,50 @@ def write_atomic(path, data):
             os.unlink(temp)
 
 
-def add(paths, focus_file=DEFAULT_FILE):
-    """Add ``paths`` to the focus file -> (added, already listed, rejected)."""
-    focus_file = pathlib.Path(focus_file)
+LOCK_WAIT_S = 10.0
+LOCK_STALE_S = 60.0
+
+
+@contextlib.contextmanager
+def locked(focus_file):
+    """Exclusive ``<file>.lock`` (O_CREAT|O_EXCL) held around read, merge and replace; retried up to LOCK_WAIT_S, a lock older than LOCK_STALE_S is removed."""
+    lock = pathlib.Path(str(focus_file) + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+                    lock.unlink()
+                    continue
+            except OSError:
+                continue  # it vanished or is being replaced: try again at once
+            if time.monotonic() >= deadline:
+                raise TimeoutError("focus file lock %s is held by another writer" % lock)
+            time.sleep(0.05)
     try:
-        existing = focus_file.read_bytes()
-    except FileNotFoundError:
-        existing = None
-    data, added, listed, rejected = merged_bytes(existing, paths)
-    if added or existing is None:
-        write_atomic(focus_file, data)
+        yield
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def add(paths, focus_file=DEFAULT_FILE):
+    """Add ``paths`` to the focus file -> (added, already listed, rejected). Raises NotCleanError (file untouched) for an unreadable existing line."""
+    focus_file = pathlib.Path(focus_file)
+    with locked(focus_file):
+        try:
+            existing = focus_file.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        data, added, listed, rejected = merged_bytes(existing, paths)
+        if added or existing is None:
+            write_atomic(focus_file, data)
     return added, listed, rejected
 
 
@@ -89,7 +132,11 @@ def main(argv=None):
     parser.add_argument("--file", default=str(DEFAULT_FILE), help="the focus file (default: outputs/review_focus.txt)")
     args = parser.parse_args(argv)
     sys.stderr.reconfigure(errors="replace")
-    added, listed, rejected = add(args.paths, args.file)
+    try:
+        added, listed, rejected = add(args.paths, args.file)
+    except (NotCleanError, TimeoutError) as exc:
+        print("not added: %s" % exc, file=sys.stderr)
+        return 2
     for path in rejected:
         print("rejected (not an absolute audio file path): %s" % path, file=sys.stderr)
     print("added %d, already listed %d, rejected %d" % (len(added), len(listed), len(rejected)))

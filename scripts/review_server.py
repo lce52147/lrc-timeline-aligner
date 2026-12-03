@@ -2858,6 +2858,7 @@ class ReviewStore:
         self.songs = []
         self.excluded = []
         self.hidden_songs = []  # the checklist-hidden songs, loaded for the phone lookup only; indexed HIDDEN_INDEX_BASE + position
+        self._read_failed = set()  # paths (checklist, focus list) the last build could not read (OSError): the baseline marks them "retry" so the next poll reads again
         self._pinned = set()  # checklist keys of songs added through the import panel: listed for the server's lifetime
         self.focus_path = self.report_dir.parent / review_checklist.FOCUS_NAME  # outputs/review_focus.txt: audio paths listed whatever the checklist says
         self.export_status = {}
@@ -2921,8 +2922,15 @@ class ReviewStore:
         """Cheap fingerprint of every file the review depends on (names, sizes, mtimes)."""
         return hashlib.sha256(repr(sorted(self._stats().items(), key=lambda item: item[0])).encode("utf-8", "replace")).hexdigest()
 
+    def _mark_retry(self, stats):
+        """A file whose last read failed with an OSError is adopted into a baseline as "retry", never as its stat: the next poll differs and rebuilds."""
+        for key in self._read_failed:
+            if key in stats:
+                stats[key] = "retry"
+        return stats
+
     def _remember(self):
-        self.file_stats = self._stats()
+        self.file_stats = self._mark_retry(self._stats())
         self.version = self._digest(self.file_stats)
 
     @staticmethod
@@ -3036,6 +3044,7 @@ class ReviewStore:
                 fresh = self._stats(built)
                 # A file that moved while we were reading keeps its older stat, so the next poll still sees it.
                 fresh.update({key: value for key, value in stats.items() if key in fresh})
+                self._mark_retry(fresh)
                 with self.lock:
                     if self.epoch != epoch:
                         return self.generation
@@ -3156,11 +3165,16 @@ class ReviewStore:
         if not self._checklist_active():
             return reports, [], _Notice(None, [], "", None)
         names = "/".join(self.checklist_statuses)
+        failed = self._read_failed = set()
         info = review_checklist.load(self.checklist_path, self.checklist_statuses)
+        if info.get("retry"):
+            failed.add(str(self.checklist_path))
         if not info["ok"]:
             text = "清單檔 %s 無法使用：%s，已顯示全部歌曲" % (self.checklist_path.name, info["reason"])
             return reports, [], _Notice(None, [], text, "WARN " + text)
-        focus, focus_skipped = review_checklist.load_focus(self.focus_path)
+        focus_errors = []
+        focus, focus_skipped = review_checklist.load_focus(self.focus_path, focus_errors)
+        failed.update(focus_errors)
         kept, hidden, seen, rowless, focused = [], [], set(), [], []
         for path in reports:
             data = parsed.get(path)

@@ -88,6 +88,7 @@ def load(path, shown=SHOWN_STATUSES):
         text = pathlib.Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         info["reason"] = "讀不到清單檔 (%s)" % (type(exc).__name__,)
+        info["retry"] = isinstance(exc, OSError)  # a sharing violation passes: the caller reads again on its next poll
         return info
     parsed = parse(text)
     rows = parsed["rows"]
@@ -154,13 +155,7 @@ def focus_encoding(raw):
     return "utf-8-sig"
 
 
-def focus_lines(raw):
-    """The physical lines of a focus file (text, not yet checked). A whole-file decode that works gives every line; one that fails, or a file that
-    mixes encodings, is read as UTF-8 with replacement characters. The NUL that ends a UTF-16 newline is dropped from the line after it."""
-    try:
-        text = raw.decode(focus_encoding(raw))
-    except UnicodeError:
-        text = raw.decode("utf-8", errors="replace")
+def _split_focus(text):
     lines, tail_nul = [], False
     for piece in text.split("\n"):
         if tail_nul and piece.startswith("\x00"):
@@ -168,6 +163,26 @@ def focus_lines(raw):
         tail_nul = "\x00" in piece
         lines.append(piece)
     return lines
+
+
+def _focus_entries(lines):
+    """The lines that must give a key: not blank, not a ``#`` comment."""
+    stripped = (line.strip().lstrip("﻿") for line in lines)
+    return [line for line in stripped if line and not line.startswith("#")]
+
+
+def focus_lines(raw):
+    """The physical lines of a focus file (text, not yet checked). A whole-file UTF-16 decode is accepted only when it works and every non-blank,
+    non-comment line of it gives a key (a UTF-16 head with a UTF-8 tail decodes into noise without an error); anything else is read as one UTF-8 file
+    with replacement characters. The NUL that ends a UTF-16 newline is dropped from the line after it."""
+    encoding = focus_encoding(raw)
+    try:
+        lines = _split_focus(raw.decode(encoding))
+        if encoding == "utf-8-sig" or all(focus_key(line) for line in _focus_entries(lines)):
+            return lines
+    except UnicodeError:
+        pass
+    return _split_focus(raw.decode("utf-8", errors="replace"))
 
 
 def focus_key(line):
@@ -195,14 +210,16 @@ def parse_focus(raw):
     return keys, unreadable
 
 
-def load_focus(path):
+def load_focus(path, errors=None):
     """(keys, unreadable) of the songs listed in a focus file; see ``parse_focus``. The writers are our own tools (scripts/review_focus_add.py, UTF-8);
     whole files in UTF-8 or UTF-16 (a BOM, what PowerShell 5.1 ``>`` writes) are read as they are, and a file that mixes encodings costs only the lines
-    that are not UTF-8. A missing file is (empty, 0); one that cannot be opened counts as one unreadable line."""
+    that are not UTF-8. A missing file is (empty, 0); one that cannot be opened counts as one unreadable line (and is appended to ``errors``)."""
     try:
         raw = pathlib.Path(path).read_bytes()
     except FileNotFoundError:
         return set(), 0
     except OSError:
+        if errors is not None:
+            errors.append(str(path))
         return set(), 1
     return parse_focus(raw)

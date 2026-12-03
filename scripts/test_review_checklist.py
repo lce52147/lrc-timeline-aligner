@@ -339,6 +339,37 @@ class FocusTests(StoreBase):
     def focus_bytes(self, data: bytes):
         (self.reports.parent / "review_focus.txt").write_bytes(data)
 
+    def test_a_one_shot_read_error_is_retried_by_the_next_poll(self) -> None:
+        # a sharing violation (editor, sync client) at the moment of the poll must not freeze the failure state until the file is edited again
+        self.standard()
+        self.focus(str(self.music / "Album D" / "unlisted.flac"))
+        store = self.store()
+        self.assertEqual(len(store.songs), 3)
+        for target in ("checklist", "focus"):
+            with self.subTest(file=target):
+                if target == "checklist":
+                    self.write_checklist(row(1, "未審", "01 Mas？uerade ", "Album A"), row(3, "PASS", "03 Lost Song", "Album C"))
+                    self.bump()
+                    real, name = Path.read_text, self.checklist.name
+                    blocked = mock.patch.object(Path, "read_text", autospec=True,
+                                                side_effect=lambda p, *a, **k: (_ for _ in ()).throw(PermissionError(32, "in use")) if p.name == name else real(p, *a, **k))
+                else:
+                    self.focus(str(self.music / "Album D" / "unlisted.flac"), str(self.music / "Album C" / "03 Lost Song.flac"))
+                    self.bump_focus()
+                    real = Path.read_bytes
+                    blocked = mock.patch.object(Path, "read_bytes", autospec=True,
+                                                side_effect=lambda p, *a, **k: (_ for _ in ()).throw(PermissionError(32, "in use")) if p.name == "review_focus.txt" else real(p, *a, **k))
+                with blocked:
+                    store.refresh_if_changed()
+                self.assertTrue(store.checklist_notice)  # the failure state is shown (checklist unusable / focus line unreadable)
+                generation = store.generation
+                store.refresh_if_changed()  # a normal poll, no edit: the file is read again
+                self.assertNotEqual(store.generation, generation)
+                self.assertNotIn("無法使用", store.checklist_notice)
+                self.assertNotIn("無法讀取", store.checklist_notice)
+        self.assertEqual(self.names(store), sorted(["mas--a1", "unlisted--d4", "lost--c3"]))
+        self.assertEqual(store.refresh_if_changed(), store.generation)  # and then it is quiet again
+
     def test_a_utf16_focus_file_is_read_like_a_utf8_one(self) -> None:
         self.standard()
         line = str(self.music / "Album D" / "unlisted.flac")
@@ -455,13 +486,18 @@ class FocusTests(StoreBase):
         keys, unreadable = self.load_bytes(cases[4][1])
         self.assertEqual((keys, unreadable), (want, 1))
 
-    def test_a_utf16_file_with_a_utf8_append_is_counted_and_never_mis_keyed(self) -> None:
-        # a BOM file plus UTF-8 lines: odd total length fails the whole decode, even length decodes to CJK noise; neither may produce a key
-        for tail in (b"D:\\M\\C\\c.flac\r\n", b"D:\\M\\C\\cc.flac\r\n"):
-            with self.subTest(tail=tail):
-                keys, unreadable = self.load_bytes(b"\xff\xfe" + (self.A + "\r\n").encode("utf-16-le") + tail)
-                self.assertGreaterEqual(unreadable, 1)
-                self.assertTrue(keys <= self.keys_of(self.A, r"D:\M\C\c.flac", r"D:\M\C\cc.flac"), keys)
+    def test_a_utf16_file_with_a_utf8_append_keeps_the_utf8_line(self) -> None:
+        # BOM or no BOM, then UTF-8 lines of even and odd total length: the UTF-16 decode is not accepted (a line gives no key), the file is read as UTF-8
+        a = r"D:\M\A\a.flac"
+        head16 = (a + "\r\n").encode("utf-16-le")
+        for label, head in (("bom", b"\xff\xfe" + head16), ("no bom", head16)):
+            for tail in (b"D:\\M\\C\\c.flac\r\n", b"D:\\M\\C\\cc.flac\r\n"):
+                with self.subTest(head=label, tail=tail):
+                    keys, unreadable = self.load_bytes(head + tail)
+                    self.assertEqual(keys, self.keys_of(tail.decode().strip()))
+                    self.assertGreater(unreadable, 0)
+        clean = b"\xff\xfe" + (a + "\r\nD:\\M\\B\\b.flac\r\n").encode("utf-16-le")  # a clean UTF-16 file is still accepted whole
+        self.assertEqual(self.load_bytes(clean), (self.keys_of(a, r"D:\M\B\b.flac"), 0))
 
     def test_the_probe_byte_strings_of_the_earlier_reviews_never_give_a_wrong_key(self) -> None:
         a, b, c, d, e = (r"D:\M\%s\%s.flac" % (x, x.lower()) for x in "ABCDE")
