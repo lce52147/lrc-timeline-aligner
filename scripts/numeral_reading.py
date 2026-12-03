@@ -14,7 +14,7 @@ import unicodedata
 _KANJI_DIGITS = "〇一二三四五六七八九"
 _SMALL_UNITS = ("", "十", "百", "千")
 _JAPANESE_RE = re.compile(r"[぀-ヿ㐀-鿿]")
-_KANJI_RE = re.compile(r"[ 　]*(?:[㐀-鿿]|[ヶケカか箇](?=[㐀-鿿]))")
+_KANJI_RE = re.compile(r"[ 　]*(?:[㐀-鿿]|[ヶヵケカか箇](?=[㐀-鿿]))")
 _DIGIT_RUN_RE = re.compile(r"(?<![0-9.])[0-9]+(?![0-9]|\.[0-9])")
 
 

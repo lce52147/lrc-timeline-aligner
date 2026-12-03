@@ -15,7 +15,7 @@ class NumeralReadingTests(unittest.TestCase):
         self.assertEqual(numerals_for_alignment("0じゃない1つを主張するため"), "ゼロじゃない一つを主張するため")
         self.assertEqual(numerals_for_alignment("１０の０"), "十のゼロ")
         self.assertEqual(numerals_for_alignment("0.5倍"), "0.5倍")
-        for text, expected in (("0時", "〇時"), ("0歳の", "〇歳の"), ("0度", "〇度"), ("0点", "〇点"), ("0分0秒", "〇分〇秒"), ("0人", "〇人"), ("0じゃない", "ゼロじゃない"), ("0ヶ月", "〇ヶ月"), ("0か月", "〇か月"), ("0カ月", "〇カ月"), ("0 時", "〇 時"), ("0箇所", "〇箇所"), ("0かな", "ゼロかな")):
+        for text, expected in (("0時", "〇時"), ("0歳の", "〇歳の"), ("0度", "〇度"), ("0点", "〇点"), ("0分0秒", "〇分〇秒"), ("0人", "〇人"), ("0じゃない", "ゼロじゃない"), ("0ヶ月", "〇ヶ月"), ("0か月", "〇か月"), ("0カ月", "〇カ月"), ("0 時", "〇 時"), ("0箇所", "〇箇所"), ("0ヵ月", "〇ヵ月"), ("0ヵ所", "〇ヵ所"), ("0かな", "ゼロかな")):
             self.assertEqual(numerals_for_alignment(text), expected, text)
 
     def test_long_or_padded_runs_are_read_digit_by_digit(self):
