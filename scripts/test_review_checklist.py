@@ -411,6 +411,36 @@ class FocusTests(StoreBase):
         path.write_bytes((a + "\r\n").encode("utf-8") + (shanghai + "\r\n" + cjk + "\r\n").encode("utf-16-le"))
         self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, shanghai, cjk)}, 0))
 
+    def test_alternating_writers_recover_every_line(self) -> None:
+        # u8 / u16 / u8 / u16 with an odd and an even UTF-8 line length, CRLF and LF: each line stays in its own run
+        path = self.reports.parent / "review_focus.txt"
+        odd, even = r"D:\Music\Album A\Rain.flac", r"D:\Music\Album A\Rain2.flac"
+        self.assertNotEqual(len(odd) % 2, len(even) % 2)
+        b, d = r"D:\Music\上海\Snow.flac", r"D:\音楽\中島みゆき\時代.flac"
+        for u8 in (odd, even):
+            for eol in ("\r\n", "\n"):
+                with self.subTest(u8_len=len(u8), eol=eol):
+                    a = u8
+                    c = u8.replace("Album A", "Album C")
+                    path.write_bytes((a + eol).encode("utf-8") + (b + eol).encode("utf-16-le") + (c + eol).encode("utf-8") + (d + eol).encode("utf-16-le"))
+                    self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, b, c, d)}, 0))
+
+    def test_a_corrupt_line_between_writers_costs_one_and_the_rest_are_recovered(self) -> None:
+        path = self.reports.parent / "review_focus.txt"
+        a, b, d = r"D:\Music\Album A\Rain.flac", r"D:\Music\Album B\Snow.flac", r"D:\Music\Album D\Hail.flac"
+        path.write_bytes((a + "\r\n").encode("utf-8") + (b + "\r\n").encode("utf-16-le") + b"D:\\M\\caf\xe9.flac\r\n" + (d + "\r\n").encode("utf-16-le"))
+        self.assertEqual(review_checklist.load_focus(path), ({review_checklist.audio_key(p) for p in (a, b, d)}, 1))
+
+    def test_a_pure_utf16le_file_with_and_without_a_bom_is_recovered_whole(self) -> None:
+        path = self.reports.parent / "review_focus.txt"
+        lines = [r"D:\Music\Album A\Rain.flac", r"D:\Music\上海\Snow.flac", r"D:\音楽\中島みゆき\時代.flac"]
+        want = {review_checklist.audio_key(p) for p in lines}
+        body = ("\r\n".join(lines) + "\r\n").encode("utf-16-le")
+        for name, data in (("no BOM", body), ("BOM", b"\xff\xfe" + body)):
+            with self.subTest(case=name):
+                path.write_bytes(data)
+                self.assertEqual(review_checklist.load_focus(path), (want, 0))
+
     def test_a_mixed_writer_focus_file_names_its_lost_line_in_the_banner(self) -> None:
         self.standard()
         path = self.reports.parent / "review_focus.txt"

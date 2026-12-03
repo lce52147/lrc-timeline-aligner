@@ -134,35 +134,50 @@ def read_config(root):
 _ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")  # a drive letter or a UNC prefix
 
 
-def _utf16_lines(region):
-    """The lines of a UTF-16LE region (what a PowerShell 5.1 ``>>`` appended without a BOM), None for a piece that cannot be decoded. A line
-    ends at b"\n\x00" on an even offset, so a 0x0A byte inside a code unit (U+4E0A) never splits a line."""
-    pieces, pos, search = [], 0, 0
-    while True:
-        idx = region.find(b"\n\x00", search)
-        if idx < 0:
-            pieces.append(region[pos:])
-            break
-        if idx % 2:
-            search = idx + 1
+def _decode16(piece):
+    """One UTF-16LE piece as text, None when it cannot be decoded."""
+    if len(piece) % 2:
+        piece += b"\x00"
+    try:
+        return piece.decode("utf-16-le").lstrip("﻿")
+    except UnicodeError:
+        return None
+
+
+def _scan_lines(raw):
+    """The lines of a file written by more than one writer, None for each line that cannot be decoded. UTF-8 lines split on b"\n"; a line that
+    holds a NUL starts a UTF-16LE run (what a PowerShell 5.1 ``>>`` appended without a BOM) at that line's start, read up to a b"\n\x00" on an
+    even offset from the run start, so a 0x0A byte inside a code unit (U+4E0A) never splits it; UTF-8 parsing resumes after the run."""
+    out, pos, size = [], 0, len(raw)
+    while pos < size:
+        nl = raw.find(b"\n", pos)
+        end = size if nl < 0 else nl + 1
+        if b"\x00" not in raw[pos:end]:
+            try:
+                out.append(raw[pos:end].decode("utf-8-sig"))
+            except UnicodeError:
+                out.append(None)
+            pos = end
             continue
-        pieces.append(region[pos:idx])
-        pos = search = idx + 2
-    out = []
-    for piece in pieces:
-        if len(piece) % 2:
-            piece += b"\x00"
-        try:
-            out.append(piece.decode("utf-16-le").lstrip("\ufeff"))
-        except UnicodeError:
-            out.append(None)
+        search = pos
+        while True:
+            idx = raw.find(b"\n\x00", search)
+            if idx < 0 or (idx - pos) % 2 == 0:
+                break
+            search = idx + 1
+        if idx < 0:  # no terminator: only this physical line (a stray NUL, or an unterminated last UTF-16 line)
+            out.append(_decode16(raw[pos:end]))
+            pos = end
+        else:
+            out.append(_decode16(raw[pos:idx]))
+            pos = idx + 2
     return out
 
 
 def load_focus(path):
     """(keys, skipped): the keys of the songs listed in a focus file, one absolute audio path per line (``#`` comments and blank lines ignored),
     and the number of lines that could not be read. A UTF-16 file (BOM, what PowerShell 5.1 writes) is decoded as such; any other file is
-    decoded line by line as UTF-8 except the region holding NULs, which is UTF-16LE split on newline code units (an append by another writer), so a line in another encoding costs only itself.
+    scanned run by run: UTF-8 lines, and a UTF-16LE run (an append by another writer) from any line that holds a NUL, so a line in another encoding costs only itself.
     A line that holds a NUL or does not start with a drive letter or UNC prefix is skipped and counted, never turned into a wrong key.
     A missing file is (empty, 0); an unreadable one counts as one skipped line."""
     keys, skipped = set(), 0
@@ -179,28 +194,7 @@ def load_focus(path):
             return keys, 1
     else:
         lines = []
-        # Valid UTF-8 text holds no NUL: the region from the line of the first NUL to the end of the line of the last one is UTF-16LE,
-        # located before any split so a 0x0A inside a code unit never cuts a line; the text around it is UTF-8.
-        first, last = raw.find(b"\x00"), raw.rfind(b"\x00")
-        if first < 0:
-            head, region, tail = raw, b"", b""
-        else:
-            start = raw.rfind(b"\n", 0, first) + 1
-            end = last + 1
-            if not raw[:end].endswith(b"\n\x00"):
-                newline = raw.find(b"\n", end)
-                end = len(raw) if newline < 0 else newline + 1
-            head, region, tail = raw[:start], raw[start:end], raw[end:]
-        pieces = []
-        for part in (head, tail):
-            for chunk in part.split(b"\n"):
-                try:
-                    pieces.append(chunk.decode("utf-8-sig"))
-                except UnicodeError:
-                    pieces.append(None)
-            if part is head and region:
-                pieces.extend(_utf16_lines(region))
-        for text in pieces:
+        for text in _scan_lines(raw):
             if text is None:
                 skipped += 1
             else:
