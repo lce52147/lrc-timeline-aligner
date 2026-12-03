@@ -340,6 +340,18 @@ class SidecarPathTests(unittest.TestCase):
             if kana:
                 self.assertEqual(lrc_reading.reading_kana(line), kana, line)
 
+    def test_crossing_span_alone_reads_the_swapped_text(self):
+        self.assertEqual(lrc_reading.romanize_line("溢(こぼ)れ落ちる 足早(あしばや)に"), "koboreochiru ashibaya ni")
+
+    def test_sidecar_head_with_kana_before_the_base_falls_back_to_the_analyzer(self):
+        for segments, line, roma in (
+            ([["あの世界", None], ["(ほし)が", None]], "あの世界(ほし)が", "ano hoshi ga"),
+            ([["この地球", None], ["[ほし]を", None]], "この地球[ほし]を", "kono hoshi wo"),
+            ([["ねぇ世界", None], ["[ほし]が", None]], "ねぇ世界[ほし]が", "nee hoshi ga"),
+        ):
+            self.assertEqual(" ".join(lrc_reading.romanize_words(line, furigana=segments)), roma, line)
+            self.assertEqual(lrc_reading.romanize_line(line), roma, line)
+
     def test_sidecar_head_with_words_before_the_base_keeps_them(self):
         for segments, roma in (
             ([["ねぇ 私の世界", None], ["[ほし]が知りたがっているわ", None]], "nee watashi no hoshi ga shiritagatteiru wa"),

@@ -525,6 +525,9 @@ def _fallback_words(text: str):
 _SIDECAR_BRACKET = re.compile(r"^(?:[(（][ぁ-ゖァ-ヺーｦ-ﾟ]+[)）]|[\[［][ぁ-ゖァ-ヺーｦ-ﾟ]+[\]］])")
 
 
+_BASE_ONLY = re.compile(r"^[㐀-鿿々〆ヶ]+$")  # a segment that is nothing but the ruby base
+
+
 def sidecar_ruby(segments):
     """The sidecar segments with inline kana ruby folded into the readings: a segment without a reading is run through
     ruby_for_alignment on its own text ("君(きみ)と" -> "きみと"), and a bracket that opens a segment ("世界" + "(ほし)が", the
@@ -543,8 +546,8 @@ def sidecar_ruby(segments):
             rest = surface[bracket.end():]
             head = swapped[: len(swapped) - len(rest)]
             if swapped != joined and swapped.endswith(rest) and head:
-                if re.search(r"\s", head) or _CJK_RE.search(head):
-                    out[index - 1][0] = head  # words or kanji before the base: the analyzer reads the swapped text itself
+                if not _BASE_ONLY.match(out[index - 1][0]) or re.search(r"\s", head) or _CJK_RE.search(head):
+                    out[index - 1][0] = head  # any text before the base (kana too): the analyzer reads the swapped text itself
                 else:
                     out[index - 1][1] = _Inline(head)
                 out[index][0] = rest
@@ -553,40 +556,56 @@ def sidecar_ruby(segments):
     return [(surface, reading) for surface, reading in out]
 
 
-def _crosses_inline(text, spans):
-    """True when an analyzer token cuts an inline ruby span edge: it starts inside the span and ends after it (親友(なかま)達:
-    親 + 友達), or it covers the base plus a kanji outside the span (溢(こぼ)れ落ちる)."""
-    inline = [(a, b) for a, b, _, flag in spans if flag]
+def _crossing_spans(text, spans):
+    """Indexes (into ``spans``) of the inline ruby spans an analyzer token cuts: it starts inside the span and ends after it
+    (親友(なかま)達: 親 + 友達), or it covers the base plus a kanji outside the span (溢(こぼ)れ落ちる)."""
+    inline = [(n, a, b) for n, (a, b, _, flag) in enumerate(spans) if flag]
+    found = set()
     if not inline:
-        return False
+        return found
     offset = 0
     for token in _tagger()(text):
         offset += len(getattr(token, "white_space", "") or "")
         start, offset = offset, offset + len(token.surface)
-        for a, b in inline:
+        for n, a, b in inline:
             if b <= start or a >= offset:
                 continue
             if a <= start and offset <= b:
                 continue
             if start <= a and b <= offset and not _CJK_RE.search(text[start:a] + text[b:offset]):
                 continue
-            return True
-    return False
+            found.add(n)
+    return found
 
 
 def _line_text(furigana, spans, text, use_dictionary):
     """(analyzed text, ruby spans) of a line: the source furigana as is, or the line with its inline kana ruby swapped.  On the
     text path the swap goes in as a ruby span (base surface + reading) so the analyzer keeps the word (足早(あしばや) is one
-    word, not あ/しば/や); the reading dictionary needs the plain swapped text, so it keeps the old path."""
+    word, not あ/しば/や); a span an analyzer token cuts is read from its swapped text alone (the other spans keep the word);
+    the reading dictionary needs the plain swapped text, so it keeps the old path."""
     if furigana:
         return unicodedata.normalize("NFKC", furigana_text(furigana) if spans is None else (text or "")), spans
     text = text or ""
     if _tagger() is not None:
         segments = ruby_segments(text)
         if segments:
-            joined, ruby = ruby_spans(segments, inline=True)
-            if (not use_dictionary or apply_overrides(joined)[0] == joined) and not _crosses_inline(joined, ruby):
-                return joined, ruby
+            plain = ruby_spans(segments, inline=True)[0]
+            if use_dictionary and apply_overrides(plain)[0] != plain:
+                return unicodedata.normalize("NFKC", ruby_for_alignment(text)), spans
+            for _ in range(len(segments)):
+                joined, ruby = ruby_spans(segments, inline=True)
+                crossing = _crossing_spans(joined, ruby)
+                if not crossing:
+                    return joined, ruby
+                seen = -1
+                swapped = []
+                for surface, reading in segments:
+                    if reading:
+                        seen += 1
+                        if seen in crossing:
+                            surface, reading = reading, ""
+                    swapped.append((surface, reading))
+                segments = swapped
     return unicodedata.normalize("NFKC", ruby_for_alignment(text)), spans
 
 
