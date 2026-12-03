@@ -509,6 +509,34 @@ def _fallback_words(text: str):
     return words
 
 
+_SIDECAR_BRACKET = re.compile(r"^(?:[(（][ぁ-ゖァ-ヺーｦ-ﾟ]+[)）])")
+
+
+def sidecar_ruby(segments):
+    """The sidecar segments with inline kana ruby folded into the readings: a segment without a reading is run through
+    ruby_for_alignment on its own text ("君(きみ)と" -> "きみと"), and a bracket that opens a segment ("世界" + "(ほし)が", the
+    sidecar form of 世界[ほし]が) becomes the reading of the segment before it.  Segment boundaries and every other
+    segment stay as they are; the joined text is never rewritten."""
+    if not segments or not any("(" in (surface or "") or "（" in (surface or "") for surface, _ in segments):
+        return segments
+    out = [[surface, reading] for surface, reading in segments]
+    for index, (surface, reading) in enumerate(out):
+        if reading or not surface:
+            continue
+        bracket = _SIDECAR_BRACKET.match(surface)
+        if bracket and index and out[index - 1][0]:
+            joined = out[index - 1][0] + surface
+            swapped = ruby_for_alignment(joined)
+            rest = surface[bracket.end():]
+            head = swapped[: len(swapped) - len(rest)]
+            if swapped != joined and swapped.endswith(rest) and head:
+                out[index - 1][1] = head
+                out[index][0] = rest
+                continue
+        out[index][0] = ruby_for_alignment(surface)
+    return [(surface, reading) for surface, reading in out]
+
+
 def romanize_words(text: str, phonetic: bool = False, use_dictionary: bool = True, furigana=None) -> list[str]:
     """Spaced Hepburn words for a lyric line ('' list when nothing readable).
 
@@ -517,6 +545,7 @@ def romanize_words(text: str, phonetic: bool = False, use_dictionary: bool = Tru
     particles stay right).
     """
     spans = None
+    furigana = sidecar_ruby(furigana)
     if furigana and _tagger() is not None:
         text, spans = ruby_spans(furigana)
         use_dictionary = False  # the source's ruby is what is sung; the tagger keeps the spacing and particles
@@ -556,6 +585,7 @@ def romanize_words(text: str, phonetic: bool = False, use_dictionary: bool = Tru
 def reading_kana(text: str, furigana=None, use_dictionary: bool = True) -> str:
     """Katakana reading of a lyric line (kana only: spaces, punctuation and latin are dropped), same pipeline as the romaji."""
     spans = None
+    furigana = sidecar_ruby(furigana)
     if furigana and _tagger() is not None:
         text, spans = ruby_spans(furigana)
         use_dictionary = False

@@ -264,23 +264,35 @@ KILLKISS_SIDECAR = {
 
 
 class SidecarPathTests(unittest.TestCase):
-    """With a furigana sidecar the span offsets are fixed: the ruby rule must not rewrite that text."""
+    """With a furigana sidecar the ruby rule folds inline kana ruby into the segments' own readings and never rewrites the joined text."""
 
-    # expected values are what main (92d2aa78) produces for the same sidecar lines
     EXPECTED = [
-        ("nee watashi no sekai hoshi ga shiritagatteiru wa saa", "ネェワタシノセカイホシガシリタガッテイルワサア"),
-        ("you bleed yes bleed sono chi de ten sora no go sen fu wo kakikaereba", "ソノチデテンソラノゴセンフオカキカエレバ"),
+        ("nee watashi no hoshi ga shiritagatteiru wa saa", "ネェワタシノホシガシリタガッテイルワサア"),
+        ("you bleed yes bleed sono chi de sora no go sen fu wo kakikaereba", "ソノチデソラノゴセンフオカキカエレバ"),
     ]
 
-    def test_real_killkiss_sidecar_lines_read_as_on_main(self):
+    def test_real_killkiss_sidecar_lines_read_the_bracket_once(self):
         for (line, segments), (roma, kana) in zip(KILLKISS_SIDECAR.items(), self.EXPECTED):
             self.assertEqual(lrc_reading.romanize_line(line, furigana=segments), roma)
             self.assertEqual(lrc_reading.reading_kana(line, furigana=segments), kana)
 
-    def test_inline_ruby_in_a_sidecar_line_is_not_collapsed(self):
+    def test_inline_ruby_in_a_sidecar_segment_is_read_once(self):
         segments = [["君(きみ)と", None], ["未来", "あした"], ["へ", None]]
-        self.assertEqual(lrc_reading.reading_kana("君(きみ)と未来へ", furigana=segments), "キミキミトアシタエ")
-        self.assertEqual(lrc_reading.romanize_line("君(きみ)と未来へ", furigana=segments), "kimi kimi to ashita e")
+        self.assertEqual(lrc_reading.reading_kana("君(きみ)と未来へ", furigana=segments), "キミトアシタエ")
+        self.assertEqual(lrc_reading.romanize_line("君(きみ)と未来へ", furigana=segments), "kimi to ashita e")
+
+    def test_sidecar_without_brackets_is_untouched(self):
+        segments = [["君", "きみ"], ["と", None], ["未来", "あした"], ["へ", None]]
+        self.assertIs(lrc_reading.sidecar_ruby(segments), segments)
+
+    def test_echo_bracket_stays_in_a_sidecar_segment(self):
+        segments = [["愛(ラララ)が", None]]
+        self.assertEqual(lrc_reading.sidecar_ruby(segments), [("愛(ラララ)が", None)])
+
+    def test_input_segments_are_not_modified(self):
+        segments = [["世界", "せかい"], ["(ほし)が", ""]]
+        lrc_reading.sidecar_ruby(segments)
+        self.assertEqual(segments, [["世界", "せかい"], ["(ほし)が", ""]])
 
 
 if __name__ == "__main__":
