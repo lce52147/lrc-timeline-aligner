@@ -94,6 +94,7 @@ def locked(focus_file):
     lock = pathlib.Path(str(focus_file) + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + LOCK_WAIT_S
+    open_error = None  # the last error other than "the lock exists": named when the wait times out
     while True:
         try:
             os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -104,9 +105,11 @@ def locked(focus_file):
                     raise StaleLockError("focus file lock %s is older than %d s (a crashed writer?): remove it by hand after checking no writer runs" % (lock, LOCK_STALE_S))
             except OSError:
                 pass  # it vanished or cannot be read: fall through to the deadline check and the sleep
-        except OSError:
-            pass  # a transient open error: same
+        except OSError as exc:
+            open_error = exc  # a transient open error: same
         if time.monotonic() >= deadline:
+            if open_error is not None:
+                raise TimeoutError("could not create lock %s: %s: %s" % (lock, type(open_error).__name__, open_error))
             raise TimeoutError("focus file lock %s is held by another writer" % lock)
         time.sleep(0.05)
     try:

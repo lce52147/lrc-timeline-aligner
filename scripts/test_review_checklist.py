@@ -459,6 +459,31 @@ class FocusTests(StoreBase):
         self.assertNotIn("已顯示全部歌曲", store.checklist_notice)
         self.assertEqual(store._read_failures, {})
 
+    def test_a_changed_file_gets_a_fresh_retry_budget_after_the_old_one_ran_out(self) -> None:
+        self.standard()
+        real, name = Path.read_text, self.checklist.name
+        def deny(p, *a, **k):
+            raise PermissionError(32, "in use")
+        def patched(fail):
+            return mock.patch.object(Path, "read_text", autospec=True,
+                                     side_effect=lambda p, *a, **k: deny(p) if p.name == name and fail() else real(p, *a, **k))
+        with patched(lambda: True):
+            store = self.store()
+            for _ in range(3):
+                store.refresh_if_changed()  # 4 failed builds in a row: the budget is gone
+            self.assertEqual(store._read_failed, set())
+            self.assertEqual(store._read_failures[str(self.checklist)][0], 4)
+        shots = []
+        self.write_checklist(row(1, "未審", "01 Mas?uerade ", "Album A"))
+        self.bump()
+        with patched(lambda: not shots and not shots.append(1)):  # the edit's first read hits a one-shot sharing violation
+            store.refresh_if_changed()
+            self.assertEqual(store._read_failed, {str(self.checklist)})  # a fresh budget: still marked retry
+            self.assertEqual(store._read_failures[str(self.checklist)][0], 1)
+            store.refresh_if_changed()  # the next poll reads the edited file
+        self.assertNotIn("已顯示全部歌曲", store.checklist_notice)
+        self.assertEqual(store._read_failures, {})
+
     def test_a_focus_file_that_cannot_be_opened_is_named(self) -> None:
         self.standard()
         (self.reports.parent / "review_focus.txt").mkdir()  # a folder where the file should be: OSError, not a missing file

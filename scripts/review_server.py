@@ -2841,6 +2841,15 @@ class _Excluded(list):
     hidden_songs = ()
 
 
+def _file_stat(path):
+    """(size, mtime_ns) of ``path``, None when it is missing or unreadable (the shape ReviewStore._stats keeps)."""
+    try:
+        info = os.stat(path)
+        return (info.st_size, info.st_mtime_ns)
+    except (OSError, ValueError):
+        return None
+
+
 READ_RETRIES = 3  # consecutive builds that mark an unreadable checklist / focus file "retry" before its real stat is adopted
 
 
@@ -2862,7 +2871,7 @@ class ReviewStore:
         self.excluded = []
         self.hidden_songs = []  # the checklist-hidden songs, loaded for the phone lookup only; indexed HIDDEN_INDEX_BASE + position
         self._read_failed = set()  # paths (checklist, focus list) the last build could not read (transient OSError): the baseline marks them "retry" so the next poll reads again
-        self._read_failures = {}  # path -> consecutive failed builds; a path is marked "retry" at most READ_RETRIES times in a row
+        self._read_failures = {}  # path -> (consecutive failed builds, its stat then); a path is marked "retry" at most READ_RETRIES times in a row
         self._pinned = set()  # checklist keys of songs added through the import panel: listed for the server's lifetime
         self.focus_path = self.report_dir.parent / review_checklist.FOCUS_NAME  # outputs/review_focus.txt: audio paths listed whatever the checklist says
         self.export_status = {}
@@ -2929,9 +2938,13 @@ class ReviewStore:
     def _settle_read_failures(self, failed):
         """``failed``: the paths this build could not read. A path keeps the "retry" mark for READ_RETRIES builds in a row, then its real stat is adopted
         (the banner stays until the file changes); a successful read resets the count."""
-        counts = {path: self._read_failures.get(path, 0) + 1 for path in failed}
+        counts = {}
+        for path in failed:
+            count, seen = self._read_failures.get(path, (0, None))
+            now = _file_stat(path)
+            counts[path] = (1 if count and seen != now else count + 1, now)  # a changed file starts a fresh READ_RETRIES budget
         self._read_failures = counts
-        self._read_failed = {path for path, count in counts.items() if count <= READ_RETRIES}
+        self._read_failed = {path for path, (count, _) in counts.items() if count <= READ_RETRIES}
 
     def _mark_retry(self, stats):
         """A file whose last read failed with an OSError is adopted into a baseline as "retry", never as its stat: the next poll differs and rebuilds."""

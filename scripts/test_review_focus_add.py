@@ -164,8 +164,11 @@ class FocusAddTests(unittest.TestCase):
         real_sleep = time.sleep
         with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.3), mock.patch.object(review_focus_add.os, "open", side_effect=PermissionError(5, "denied")), \
                 mock.patch.object(review_focus_add.time, "sleep", side_effect=lambda s: (sleeps.append(s), real_sleep(0.01))):
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises(TimeoutError) as caught:
                 review_focus_add.add([A], self.file)
+        self.assertIn("could not create lock", str(caught.exception))  # not "held by another writer": no lock exists
+        self.assertIn("PermissionError", str(caught.exception))
+        self.assertNotIn("held by another writer", str(caught.exception))
         self.assertTrue(sleeps)
         lock.write_bytes(b"")
         sleeps.clear()
@@ -176,8 +179,9 @@ class FocusAddTests(unittest.TestCase):
             return real_stat(path, *a, **k)
         with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.3), mock.patch.object(pathlib.Path, "stat", bad_stat), \
                 mock.patch.object(review_focus_add.time, "sleep", side_effect=lambda s: (sleeps.append(s), real_sleep(0.01))):
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises(TimeoutError) as caught:
                 review_focus_add.add([A], self.file)
+        self.assertIn("held by another writer", str(caught.exception))  # the lock does exist here
         self.assertTrue(sleeps)
         self.assertFalse(self.file.exists())
 
