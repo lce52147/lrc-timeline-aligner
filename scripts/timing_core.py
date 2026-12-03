@@ -1323,6 +1323,16 @@ def select_timing_decision(
         arbiter_mode == "reviewer-validity"
         and current_evaluation is not None
         and not current_evaluation.valid
+        and not any(
+            evaluation.valid
+            and evaluation.candidate.candidate_id in eligible_ids
+            and evaluation.candidate.candidate_id != current_evaluation.candidate.candidate_id
+            and abs(
+                evaluation.candidate.written_time.seconds
+                - current_evaluation.candidate.written_time.seconds
+            ) <= RAW_CTC_CONSENSUS_MAX_DELTA_SECONDS
+            for evaluation in evaluations
+        )
     ):
         reviewer_decision = _reviewer_validity_endorsement(
             current_evaluation.candidate, reviewer_evidence
