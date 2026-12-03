@@ -543,11 +543,35 @@ def sidecar_ruby(segments):
             rest = surface[bracket.end():]
             head = swapped[: len(swapped) - len(rest)]
             if swapped != joined and swapped.endswith(rest) and head:
-                out[index - 1][1] = _Inline(head)
+                if re.search(r"\s", head) or _CJK_RE.search(head):
+                    out[index - 1][0] = head  # words or kanji before the base: the analyzer reads the swapped text itself
+                else:
+                    out[index - 1][1] = _Inline(head)
                 out[index][0] = rest
                 continue
         out[index][0] = ruby_for_alignment(surface)
     return [(surface, reading) for surface, reading in out]
+
+
+def _crosses_inline(text, spans):
+    """True when an analyzer token cuts an inline ruby span edge: it starts inside the span and ends after it (親友(なかま)達:
+    親 + 友達), or it covers the base plus a kanji outside the span (溢(こぼ)れ落ちる)."""
+    inline = [(a, b) for a, b, _, flag in spans if flag]
+    if not inline:
+        return False
+    offset = 0
+    for token in _tagger()(text):
+        offset += len(getattr(token, "white_space", "") or "")
+        start, offset = offset, offset + len(token.surface)
+        for a, b in inline:
+            if b <= start or a >= offset:
+                continue
+            if a <= start and offset <= b:
+                continue
+            if start <= a and b <= offset and not _CJK_RE.search(text[start:a] + text[b:offset]):
+                continue
+            return True
+    return False
 
 
 def _line_text(furigana, spans, text, use_dictionary):
@@ -561,7 +585,7 @@ def _line_text(furigana, spans, text, use_dictionary):
         segments = ruby_segments(text)
         if segments:
             joined, ruby = ruby_spans(segments, inline=True)
-            if not use_dictionary or apply_overrides(joined)[0] == joined:
+            if (not use_dictionary or apply_overrides(joined)[0] == joined) and not _crosses_inline(joined, ruby):
                 return joined, ruby
     return unicodedata.normalize("NFKC", ruby_for_alignment(text)), spans
 

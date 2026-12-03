@@ -325,6 +325,30 @@ class SidecarPathTests(unittest.TestCase):
         self.assertEqual(lrc_reading.romanize_line("君(きみ)と未来へ"), "kimi to mirai e")
         self.assertEqual(lrc_reading.romanize_line("夜に駆ける (hey)"), lrc_reading.romanize_line("夜に駆ける (hey)", furigana=None))
 
+    SPAN_EDGE_LINES = [
+        ("親友(なかま)達と賑わって", "nakamatachi to nigiwatte", None),
+        ("溢(こぼ)れ落ちる", "koboreochiru", "コボレオチル"),
+        ("書留(かきとめ)る", "kakitomeru", None),
+        ("足早(あしばや)に歩く", "ashibaya ni aruku", None),
+    ]
+
+    def test_token_crossing_an_inline_span_edge_reads_the_swapped_text(self):
+        for line, roma, kana in self.SPAN_EDGE_LINES:
+            self.assertEqual(lrc_reading.romanize_line(line), roma, line)
+            if roma != "ashibaya ni aruku":  # a span the analyzer keeps whole stays a span (word kept)
+                self.assertEqual(lrc_reading.romanize_line(line), lrc_reading.romanize_line(ruby_for_alignment(line)), line)
+            if kana:
+                self.assertEqual(lrc_reading.reading_kana(line), kana, line)
+
+    def test_sidecar_head_with_words_before_the_base_keeps_them(self):
+        for segments, roma in (
+            ([["ねぇ 私の世界", None], ["[ほし]が知りたがっているわ", None]], "nee watashi no hoshi ga shiritagatteiru wa"),
+            ([["私の世界", None], ["(ほし)が", None]], "watashi no hoshi ga"),
+        ):
+            line = "".join(surface for surface, _ in segments)
+            self.assertEqual(lrc_reading.romanize_line(line, furigana=segments), roma, line)
+            self.assertTrue(lrc_reading.reading_kana(line, furigana=segments).startswith(("ネェ", "ワタシ")), line)
+
 
 
 class NoAnalyzerWarningTests(unittest.TestCase):
