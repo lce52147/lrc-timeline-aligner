@@ -13,18 +13,27 @@ from functools import lru_cache
 
 _KANJI = "㐀-䶿一-鿿々〆"
 # (digits +) base kanji run + ( or [ kana-only reading ); NFKC has already turned （）［］ and ２ into ()[] and 2
-_KANA = "ぁ-ゖァ-ヺー"
-_RUBY_RE = re.compile(r"([0-9]*)([" + _KANJI + r"]+)(?:\(([" + _KANA + r"]+)\)|\[([" + _KANA + r"]+)\])")
+_KANA = "ぁ-ゖァ-ヺーｦ-ﾟ"
+# the pattern reads the text as written (fullwidth brackets and digits included); only the matched span is NFKC'd
+_RUBY_RE = re.compile(
+    r"([0-9０-９]*)([" + _KANJI + r"]+)(?:[(（]([" + _KANA + r"]+)[)）]|[\[［]([" + _KANA + r"]+)[\]］])"
+)
+_KANA_CHAR = re.compile("[" + _KANA + "]")
 # a reading is at least one kana per kanji and not absurdly long for the base (an echo is usually a phrase)
 _MAX_KANA_PER_KANJI = 6
 _SMALL_KANA = "ぁぃぅぇぉゃゅょゎァィゥェォャュョヮ"
 _VOWELS = "あいうえお"
-# a bracket that is a backing shout / call, not the reading of the word before it (compared as hiragana, small vowels
-# made big, long marks dropped)
+# A bracket that is a backing shout / call rather than the reading of the word before it.  Katakana shouts are listed as
+# written (katakana brackets are otherwise gikun: 理想(エデン)).  Hiragana is NOT listed by word: ほお, ふう, ねえ, はい,
+# ああ, うお, おお are all common kun / gikun readings (頬, 風, 姉, 灰, 嗚呼, 魚, 大(おお)きな), so a plain hiragana bracket is
+# a reading.  Hiragana is a shout only when it is spelled like one: a small vowel or a long mark (ねぇ, はぁ, ふぅ, おー).
+# ほら stays a reading on purpose (洞(ほら) is a word; 今(ほら) is as likely gikun as a call, and the two cannot be told apart)
 INTERJECTIONS = frozenset({
-    "はい", "へい", "ほら", "ねえ", "ああ", "おお", "うお", "わお", "いえい", "はあ", "へえ", "ふう", "ほお", "よお",
-    "さあ",
+    "ハイ", "ヘイ", "ホラ", "ネェ", "ネエ", "ネー", "ハァ", "ハア", "ヘェ", "ヘエ", "ホォ", "ホオ", "ホー", "フゥ", "フウ", "フー",
+    "オー", "オオ", "ウォー", "ウオー", "ウォ", "ウオ", "ウー", "イェー", "イエー", "イェイ", "イエイ", "イェ", "イエ",
+    "ワオ", "ワォ", "ヨー", "ヨォ", "ヨオ", "サァ", "サア", "サー", "ヤー", "ヤァ", "ヤア", "ヘー", "ハー", "アァ", "アア",
 })
+_SMALL_VOWELS = "ぁぃぅぇぉ"
 
 
 @lru_cache(maxsize=1)
@@ -89,55 +98,93 @@ def _to_hira(kana: str) -> str:
 def _echo_form(kana: str) -> str:
     """Hiragana with small vowels made big and long marks dropped: ねぇ -> ねえ, ウォーオー -> うおお."""
     hira = _to_hira(kana)
-    for small, big in zip("ぁぃぅぇぉ", _VOWELS):
+    for small, big in zip(_SMALL_VOWELS, _VOWELS):
         hira = hira.replace(small, big)
     return hira.replace("ー", "")
 
 
-def _is_echo(reading: str, outside: str) -> bool:
-    """True when the bracket is a backing shout / echo rather than a reading: an interjection, one repeated mora or
-    vowels with a long mark (ラララ, アー, ウォーオー), or text the line also sings outside the brackets."""
+def _outside_tokens(text: str) -> frozenset[str]:
+    """The kana forms of the separate tokens the line sings outside its brackets (split on whitespace / punctuation)."""
+    outside = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", text)
+    return frozenset(_echo_form(token) for token in re.split(r"[\W_]+", outside) if token)
+
+
+def _is_echo(reading: str, tokens: frozenset[str]) -> bool:
+    """True when the bracket is a backing shout / echo rather than a reading: a listed shout, a hiragana spelled like
+    one (small vowel / long mark), three or more repeats of one mora (ラララ), a single mora or vowels with long marks
+    (アー, ウォーオー), or the whole bracket sung again as a separate token outside the brackets."""
     form = _echo_form(reading)
-    if form in INTERJECTIONS:
+    if reading in INTERJECTIONS:
         return True
-    if len(set(form)) == 1 and (len(form) >= 3 or "ー" in reading or (len(form) == 2 and _to_hira(reading) != reading)):
-        return True  # ここ (hiragana, two moras) is a word; ラララ / ララ / アー are not
-    if "ー" in reading and all(ch in _VOWELS for ch in form):
+    if reading == _to_hira(reading) and any(ch in _SMALL_VOWELS or ch == "ー" for ch in reading):
         return True
-    return len(form) >= 2 and form in _echo_form(outside)
+    if len(set(form)) == 1 and len(form) >= 3:
+        return True  # ラララ; ここ / ママ / ココ (two repeats) are words
+    if "ー" in reading and (len(form) == 1 or all(ch in _VOWELS for ch in form)):
+        return True  # アー, ラー, ウォーオー; ルール (two moras) is not
+    return len(form) >= 2 and form in tokens
 
 
-def _swap(match: re.Match, text: str) -> str:
-    digits, base, reading = match.group(1), match.group(2), match.group(3) or match.group(4)
+def _counter_covers_digits(digits: str, base: str, reading: str) -> bool:
+    """True when the bracket is the reading of digits + counter (2人(ふたり), 3日(みっか)); False when it reads the counter
+    alone (100年(ねん), 24時(じ), 第2章(しょう)), so the digits stay in the text."""
+    tagger = _tagger()
+    own = ""
+    if tagger is not None:
+        try:
+            words = list(tagger(digits + base))
+            tail = []
+            for word in reversed(words):
+                tail.insert(0, word)
+                if "".join(item.surface for item in tail) == base:
+                    break
+            if "".join(item.surface for item in tail) == base:
+                own = "".join(str(getattr(item.feature, "kana", "") or "") for item in tail)
+                own = "" if "*" in own else _to_hira(own)
+        except Exception:
+            own = ""
+    # the counter's reading in context (年 ネン) or on its own (日 ニチ; the analyzer reads 365日 as カ)
+    return _to_hira(reading) not in {own, _reading_text(base)}
+
+
+def _swap(match: re.Match, text: str, tokens: frozenset[str]) -> str:
+    digits, base = match.group(1), match.group(2)
+    reading = unicodedata.normalize("NFKC", match.group(3) or match.group(4))
     if len(reading) < len(base) or len(reading) > _MAX_KANA_PER_KANJI * len(base):
         return match.group(0)
-    outside = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", text)
-    if _is_echo(reading, outside):
+    # okurigana (大(おお)きな, 多(おお)く): kana right after the bracket makes it a reading, never an echo
+    okurigana = match.end() < len(text) and _KANA_CHAR.match(text[match.end()]) is not None
+    if not okurigana and _is_echo(reading, tokens):
         return match.group(0)
+    prefix = ""
+    if digits:
+        digits = unicodedata.normalize("NFKC", digits)
+        if not _counter_covers_digits(digits, base, reading):
+            prefix = digits
     start = match.start(2)
     words = _run_words(text, start, match.end(2))
     if len(words) == 1:
-        return reading  # one analyzer word: gikun (瞬間(とき)) and the stem of an okurigana word (惹(ひ)き合う), 2人(ふたり)
+        return prefix + reading  # one analyzer word: gikun (瞬間(とき)) and the stem of an okurigana word (惹(ひ)き合う), 2人(ふたり)
     if len(words) > 1:  # a compound the analyzer splits; trust the bracket only when it clearly covers the whole run
         katakana = all("ァ" <= ch <= "ヺ" or ch == "ー" for ch in reading)
         if katakana:
-            return reading
+            return prefix + reading
         if len(reading) >= 0.5 * len(base) and abs(_moras(_to_hira(reading)) - _moras(_reading_text(base))) <= 1:
-            return reading
+            return prefix + reading
         # 市販薬(くすり): a one-kanji head word after a longer modifier, and the bracket is not just the modifier's own
         # reading.  A bracket that is the head kanji's own reading (東京港(みなと), 光, 翼, 扉) is ruby on the head only,
         # unless the analyzer reads the head as a bound suffix (薬 -> ヤク) after a common-noun modifier
         head, modifier = words[-1], words[-2]
         if len(head[0]) == 1 and len(modifier[0]) >= 2 and _to_hira(reading) != _reading_text("".join(w[0] for w in words[:-1])):
             if _to_hira(reading) != _reading_text(head[0]) or (head[1] == "接尾辞" and modifier[2] != "固有名詞"):
-                return reading
+                return prefix + reading
     return match.group(0)
 
 
 def ruby_for_alignment(text: str) -> str:
-    """The line with every kanji(kana) ruby replaced by its kana reading; text without ruby is returned unchanged."""
+    """The line with every kanji(kana) ruby replaced by its kana reading; everything outside a swapped span is returned
+    exactly as written, and text without ruby is returned unchanged."""
     if not text or not any(ch in text for ch in "(（[［"):
         return text
-    normalized = unicodedata.normalize("NFKC", text)
-    swapped = _RUBY_RE.sub(lambda match: _swap(match, normalized), normalized)
-    return text if swapped == normalized else swapped
+    tokens = _outside_tokens(unicodedata.normalize("NFKC", text))
+    return _RUBY_RE.sub(lambda match: _swap(match, text, tokens), text)

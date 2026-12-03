@@ -83,9 +83,10 @@ class RubyForAlignmentTests(unittest.TestCase):
 
     def test_backing_shout_or_echo_bracket_after_one_word_is_kept(self):
         for line in [
-            "愛(ラララ)", "声(アー)", "君(ねぇ)", "手を伸ばして 空(ハイ)", "叫べ 世界(ヘイ)", "僕らは今(ほら)",
-            "夢(ウォーオー)", "海(イェー)", "星(ワオ)", "愛(ああ)", "空(おー)", "歌(ララ)",
-            "地球(ほし) ほし",  # the line also sings the same text outside the brackets
+            "愛(ラララ)", "声(アー)", "君(ねぇ)", "手を伸ばして 空(ハイ)", "叫べ 世界(ヘイ)", "夢(ウォーオー)", "海(イェー)", "星(ワオ)",
+            "空(おー)", "愛(はぁ)", "歌(ラー)", "風(フー)",
+            "地球(ほし) ほし",  # the line also sings the same text as a separate token outside the brackets
+            "夜(よる) よる", "地球(ほし)、ほし",
         ]:
             self.assertEqual(ruby_for_alignment(line), line, line)
         for source, expected in {
@@ -94,11 +95,46 @@ class RubyForAlignmentTests(unittest.TestCase):
         }.items():
             self.assertEqual(ruby_for_alignment(source), expected, source)
 
-    def test_digit_counter_ruby_takes_the_digits_into_the_base(self):
+    def test_common_hiragana_readings_that_look_like_shouts_swap(self):
         for source, expected in {
-            "2人(ふたり)で": "ふたりで", "1人(ひとり)": "ひとり", "２人（ふたり）": "ふたり", "3人(さんにん)で": "さんにんで",
+            "頬(ほお)を伝う": "ほおを伝う", "風(ふう)": "ふう", "姉(ねえ)さん": "ねえさん", "灰(はい)になる": "はいになる",
+            "嗚呼(ああ)": "ああ", "魚(うお)": "うお", "洞(ほら)": "ほら", "今(ほら)": "ほら", "愛(ああ)": "ああ",
         }.items():
             self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_okurigana_after_the_bracket_skips_the_echo_check(self):
+        for source, expected in {
+            "大(おお)きな夢": "おおきな夢", "多(おお)く": "おおく", "覆(おお)う": "おおう", "新(あたら)しい あたらしい": "あたらしい あたらしい",
+            "夜(よる)はよるだ": "よるはよるだ", "夜(よる)よる": "よるよる", "瞬間(とき)ときめく": "ときときめく",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_echo_needs_a_separate_token_not_a_substring(self):
+        for source, expected in {
+            "夢(ゆめ)の中で ゆめ見た": "ゆめの中で ゆめ見た", "日(ひ)が 日(ひ)": "ひが ひ",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+        self.assertEqual(ruby_for_alignment("歌(うた) うた"), "歌(うた) うた")
+
+    def test_repeated_mora_rule_needs_three_repeats_or_long_marks(self):
+        for source, expected in {
+            "母(ママ)": "ママ", "父(パパ)": "パパ", "此処(ココ)": "ココ", "規則(ルール)": "ルール", "歌(ララ)": "ララ",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_digits_stay_unless_the_bracket_reads_digits_and_counter(self):
+        for source, expected in {
+            "2人(ふたり)": "ふたり", "3日(みっか)": "みっか", "1人(ひとり)": "ひとり",
+            "100年(ねん)": "100ねん", "365日(にち)": "365にち", "24時(じ)": "24じ", "第2章(しょう)": "第2しょう",
+            "１００年（ねん）": "100ねん",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_only_the_swapped_span_is_normalised(self):
+        self.assertEqual(ruby_for_alignment("Ｙｕｍｅ 夢(ゆめ)"), "Ｙｕｍｅ ゆめ")
+        self.assertEqual(ruby_for_alignment("ＡＢＣ　君（きみ）ｘ２"), "ＡＢＣ　きみｘ２")
+        self.assertEqual(ruby_for_alignment("Ｙｕｍｅ 夢"), "Ｙｕｍｅ 夢")
+        self.assertEqual(ruby_for_alignment("Ｙｕｍｅ (ゆめ)"), "Ｙｕｍｅ (ゆめ)")
 
     def test_head_word_rule_needs_more_than_the_head_kanjis_own_reading(self):
         for line in ["東京港(みなと)", "未来翼(つばさ)", "東京光(ひかり)", "天国扉(とびら)"]:
