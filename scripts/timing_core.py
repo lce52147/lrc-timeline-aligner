@@ -1317,22 +1317,54 @@ def select_timing_decision(
         and peer_graph.mode == "cross_backend_neutral"
         else fallback_current_evaluation
     )
+    def select_valid_winner(
+        valid_evaluations: tuple[CandidateEvaluation, ...],
+    ) -> CandidateEvaluation | None:
+        undominated = tuple(
+            candidate for candidate in valid_evaluations
+            if not any(
+                other.candidate.candidate_id != candidate.candidate.candidate_id
+                and candidate_dominates(other, candidate)
+                for other in valid_evaluations
+            )
+        )
+        if len(undominated) == 1:
+            return undominated[0]
+        winner = _semantically_equivalent_valid_winner(undominated)
+        if winner is None:
+            # Consensus belongs to the full valid evidence graph.  A support
+            # witness may be individually Pareto-dominated by the strongest
+            # member of the same tight cluster while still contributing the
+            # independent lineage needed to distinguish that cluster from a
+            # distant singleton.  Pruning it before consensus discards real
+            # evidence.  The winner remains one existing valid candidate; no
+            # timestamp is averaged or fabricated.
+            winner = _bounded_independent_consensus_winner(valid_evaluations)
+        return winner
+
+    def nearby_valid_winner_replaces_current() -> bool:
+        # Without the reviewer endorsement the valid-candidate arbitration
+        # decides.  Endorsement is skipped only when that arbitration would
+        # itself select a candidate within the consensus delta of the invalid
+        # current (the endorsement would demote it); every other outcome keeps
+        # the endorsed current exactly as before.  Centisecond compare so the
+        # exact-delta boundary does not depend on float rounding.
+        nearby_winner = select_valid_winner(tuple(
+            evaluation for evaluation in evaluations
+            if evaluation.valid and evaluation.candidate.candidate_id in eligible_ids
+        ))
+        return nearby_winner is not None and abs(
+            nearby_winner.candidate.written_time.centiseconds
+            - current_evaluation.candidate.written_time.centiseconds
+        ) <= round(RAW_CTC_CONSENSUS_MAX_DELTA_SECONDS * 100)
+
     reviewer_endorsed_current = False
     reviewer_current_support: int | None = None
     if (
         arbiter_mode == "reviewer-validity"
         and current_evaluation is not None
         and not current_evaluation.valid
-        and not any(
-            evaluation.valid
-            and evaluation.candidate.candidate_id in eligible_ids
-            and evaluation.candidate.candidate_id != current_evaluation.candidate.candidate_id
-            and abs(
-                evaluation.candidate.written_time.seconds
-                - current_evaluation.candidate.written_time.seconds
-            ) <= RAW_CTC_CONSENSUS_MAX_DELTA_SECONDS
-            for evaluation in evaluations
-        )
+        and not nearby_valid_winner_replaces_current()
     ):
         reviewer_decision = _reviewer_validity_endorsement(
             current_evaluation.candidate, reviewer_evidence
@@ -1403,27 +1435,7 @@ def select_timing_decision(
         else:
             winner = current_evaluation
     elif valid:
-        undominated = tuple(
-            candidate for candidate in valid
-            if not any(
-                other.candidate.candidate_id != candidate.candidate.candidate_id
-                and candidate_dominates(other, candidate)
-                for other in valid
-            )
-        )
-        if len(undominated) == 1:
-            winner = undominated[0]
-        else:
-            winner = _semantically_equivalent_valid_winner(undominated)
-            if winner is None:
-                # Consensus belongs to the full valid evidence graph.  A support
-                # witness may be individually Pareto-dominated by the strongest
-                # member of the same tight cluster while still contributing the
-                # independent lineage needed to distinguish that cluster from a
-                # distant singleton.  Pruning it before consensus discards real
-                # evidence.  The winner remains one existing valid candidate; no
-                # timestamp is averaged or fabricated.
-                winner = _bounded_independent_consensus_winner(valid)
+        winner = select_valid_winner(valid)
 
     if (
         winner is not None
