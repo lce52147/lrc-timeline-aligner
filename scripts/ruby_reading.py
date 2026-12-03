@@ -18,6 +18,7 @@ _KANA = "ぁ-ゖァ-ヺーｦ-ﾟ"
 _RUBY_RE = re.compile(
     r"([0-9０-９]*)([" + _KANJI + r"]+)(?:[(（]([" + _KANA + r"]+)[)）]|[\[［]([" + _KANA + r"]+)[\]］])"
 )
+_ASCII_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 _KANA_CHAR = re.compile("[" + _KANA + "]")
 # a reading is at least one kana per kanji and not absurdly long for the base (an echo is usually a phrase)
 _MAX_KANA_PER_KANJI = 6
@@ -31,7 +32,7 @@ _VOWELS = "あいうえお"
 INTERJECTIONS = frozenset({
     "ハイ", "ヘイ", "ホラ", "ネェ", "ネエ", "ネー", "ハァ", "ハア", "ヘェ", "ヘエ", "ホォ", "ホオ", "ホー", "フゥ", "フウ", "フー",
     "オー", "オオ", "ウォー", "ウオー", "ウォ", "ウオ", "ウー", "イェー", "イエー", "イェイ", "イエイ", "イェ", "イエ",
-    "ワオ", "ワォ", "ヨー", "ヨォ", "ヨオ", "サァ", "サア", "サー", "ヤー", "ヤァ", "ヤア", "ヘー", "ハー", "アァ", "アア",
+    "ワオ", "ワォ", "ヨー", "ヨォ", "ヨオ", "サァ", "サア", "サー", "ヤー", "ヤァ", "ヤア", "ヘー", "ハー", "アァ", "アア", "ラー", "ラァ",
 })
 _SMALL_VOWELS = "ぁぃぅぇぉ"
 
@@ -109,10 +110,10 @@ def _outside_tokens(text: str) -> frozenset[str]:
     return frozenset(_echo_form(token) for token in re.split(r"[\W_]+", outside) if token)
 
 
-def _is_echo(reading: str, tokens: frozenset[str]) -> bool:
-    """True when the bracket is a backing shout / echo rather than a reading: a listed shout, a hiragana spelled like
-    one (small vowel / long mark), three or more repeats of one mora (ラララ), a single mora or vowels with long marks
-    (アー, ウォーオー), or the whole bracket sung again as a separate token outside the brackets."""
+def _is_shout(reading: str) -> bool:
+    """True when the bracket is spelled like a backing shout: a listed shout, a hiragana with a small vowel / long mark
+    (ねぇ, おー), three or more repeats of one mora (ラララ), or vowels with long marks (アー, ウォーオー).  These hold even
+    when kana follows the bracket; a long mark after a consonant mora (キー, シー, ユー, ルール) is a reading."""
     form = _echo_form(reading)
     if reading in INTERJECTIONS:
         return True
@@ -120,9 +121,23 @@ def _is_echo(reading: str, tokens: frozenset[str]) -> bool:
         return True
     if len(set(form)) == 1 and len(form) >= 3:
         return True  # ラララ; ここ / ママ / ココ (two repeats) are words
-    if "ー" in reading and (len(form) == 1 or all(ch in _VOWELS for ch in form)):
-        return True  # アー, ラー, ウォーオー; ルール (two moras) is not
-    return len(form) >= 2 and form in tokens
+    return "ー" in reading and bool(form) and all(ch in _VOWELS for ch in form)
+
+
+def _is_echo(reading: str, tokens: frozenset[str]) -> bool:
+    """A shout, or the whole bracket sung again as a separate token outside the brackets (rule c)."""
+    form = _echo_form(reading)
+    return _is_shout(reading) or (len(form) >= 2 and form in tokens)
+
+
+_PLAIN = {}
+for _voiced, _plain in zip("がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽ", "かきくけこさしすせそたちつてとはひふへほはひふへほ"):
+    _PLAIN[_voiced] = _plain
+
+
+def _undo_sound_change(hira: str) -> str:
+    """The reading with rendaku / handakuten undone on its first mora (ぼん -> ほん, ぱい -> はい)."""
+    return _PLAIN.get(hira[:1], hira[:1]) + hira[1:]
 
 
 def _counter_covers_digits(digits: str, base: str, reading: str) -> bool:
@@ -144,7 +159,9 @@ def _counter_covers_digits(digits: str, base: str, reading: str) -> bool:
         except Exception:
             own = ""
     # the counter's reading in context (年 ネン) or on its own (日 ニチ; the analyzer reads 365日 as カ)
-    return _to_hira(reading) not in {own, _reading_text(base)}
+    counter = {own, _reading_text(base)}
+    hira = _to_hira(reading)
+    return hira not in counter and _undo_sound_change(hira) not in counter
 
 
 def _swap(match: re.Match, text: str, tokens: frozenset[str]) -> str:
@@ -152,17 +169,20 @@ def _swap(match: re.Match, text: str, tokens: frozenset[str]) -> str:
     reading = unicodedata.normalize("NFKC", match.group(3) or match.group(4))
     if len(reading) < len(base) or len(reading) > _MAX_KANA_PER_KANJI * len(base):
         return match.group(0)
-    # okurigana (大(おお)きな, 多(おお)く): kana right after the bracket makes it a reading, never an echo
+    # a shout spelled like one stays, okurigana or not; kana right after the bracket (大(おお)きな, 多(おお)く) only
+    # lifts rule (c), the same text sung again outside the brackets (瞬間(とき)ときめく; 夜(よる)よる swaps the same way,
+    # the two shapes cannot be told apart)
+    if _is_shout(reading):
+        return match.group(0)
     okurigana = match.end() < len(text) and _KANA_CHAR.match(text[match.end()]) is not None
     if not okurigana and _is_echo(reading, tokens):
         return match.group(0)
     prefix = ""
     if digits:
-        digits = unicodedata.normalize("NFKC", digits)
-        if not _counter_covers_digits(digits, base, reading):
+        if not _counter_covers_digits(unicodedata.normalize("NFKC", digits), base, reading):
             prefix = digits
     start = match.start(2)
-    words = _run_words(text, start, match.end(2))
+    words = _run_words(text.translate(_ASCII_DIGITS), start, match.end(2))  # full-width digits read like 2人 (same length)
     if len(words) == 1:
         return prefix + reading  # one analyzer word: gikun (瞬間(とき)) and the stem of an okurigana word (惹(ひ)き合う), 2人(ふたり)
     if len(words) > 1:  # a compound the analyzer splits; trust the bracket only when it clearly covers the whole run

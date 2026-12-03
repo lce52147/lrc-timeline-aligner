@@ -126,7 +126,39 @@ class RubyForAlignmentTests(unittest.TestCase):
         for source, expected in {
             "2人(ふたり)": "ふたり", "3日(みっか)": "みっか", "1人(ひとり)": "ひとり",
             "100年(ねん)": "100ねん", "365日(にち)": "365にち", "24時(じ)": "24じ", "第2章(しょう)": "第2しょう",
-            "１００年（ねん）": "100ねん",
+            "１００年（ねん）": "１００ねん",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_long_mark_echo_needs_vowels_only(self):
+        for source, expected in {
+            "鍵(キー)": "キー", "海(シー)": "シー", "貴方(ユー)": "ユー", "君(ユー)": "ユー", "鍵(キー)を": "キーを",
+            "海(シー)が": "シーが", "貴方(ユー)へ": "ユーへ",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+        for line in ["声(アー)", "声(アー)が", "夢(ウォーオー)", "海(イェー)"]:
+            self.assertEqual(ruby_for_alignment(line), line, line)
+
+    def test_shouts_stay_when_kana_follows_the_bracket(self):
+        for line in ["空(ハイ)へ", "空(ハイ)いくよ", "君(ねぇ)どこ", "君(ねぇ)どこにいるの", "愛(ラララ)が", "愛(ラララ)らら", "世界(ヘイ)みんな",
+                     "声(アー)が", "愛(おー)が"]:
+            self.assertEqual(ruby_for_alignment(line), line, line)
+        for source, expected in {"大(おお)きな": "おおきな", "多(おお)く": "おおく", "覆(おお)う": "おおう", "瞬間(とき)ときめく": "ときときめく",
+                                 "夜(よる)よる": "よるよる"}.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_counter_with_a_sound_change_keeps_the_digits(self):
+        for source, expected in {
+            "3本(ぼん)": "3ぼん", "10本(ぼん)": "10ぼん", "1本(ぽん)": "1ぽん", "1杯(ぱい)": "1ぱい", "6分(ぷん)": "6ぷん",
+            "8匹(ぴき)": "8ぴき", "3階(がい)": "3がい", "3本(ほん)": "3ほん", "1回(かい)": "1かい",
+            "2人(ふたり)": "ふたり", "3日(みっか)": "みっか", "1人(ひとり)": "ひとり",
+        }.items():
+            self.assertEqual(ruby_for_alignment(source), expected, source)
+
+    def test_fullwidth_digit_counters(self):
+        for source, expected in {
+            "２人（ふたり）で": "ふたりで", "２人(ふたり)で": "ふたりで", "１人（ひとり）": "ひとり", "３日（みっか）": "みっか",
+            "１００年（ねん）": "１００ねん", "３本（ぼん）": "３ぼん",
         }.items():
             self.assertEqual(ruby_for_alignment(source), expected, source)
 
