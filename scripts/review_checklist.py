@@ -80,6 +80,19 @@ def parse(text):
     return {"rows": rows, "table_rows": table_rows, "parsed_rows": parsed_rows}
 
 
+def transient_read_error(exc, path):
+    """True for a read error worth reading again on the next poll (a sharing violation, a locked or briefly denied file). A missing file, a folder
+    (Windows reports opening one as PermissionError) and a not-a-directory path are stable: the same read fails the same way until the file changes."""
+    if not isinstance(exc, OSError) or isinstance(exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError)):
+        return False
+    try:
+        if pathlib.Path(path).is_dir():
+            return False
+    except OSError:
+        pass
+    return True
+
+
 def load(path, shown=SHOWN_STATUSES):
     """Read ``path`` -> dict(ok, reason, statuses {key: set(status keys)}, shown set(keys), shown_rows [(title, {keys})], conflicts {key: title}).
     ``ok`` is False (with a ``reason``) when the file is missing, unreadable, has no rows or fewer than half of its table rows parse."""
@@ -88,7 +101,7 @@ def load(path, shown=SHOWN_STATUSES):
         text = pathlib.Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         info["reason"] = "讀不到清單檔 (%s)" % (type(exc).__name__,)
-        info["retry"] = isinstance(exc, OSError)  # a sharing violation passes: the caller reads again on its next poll
+        info["retry"] = transient_read_error(exc, path)  # a sharing violation passes: the caller reads again on its next poll (a missing file or a folder does not)
         return info
     parsed = parse(text)
     rows = parsed["rows"]
@@ -218,8 +231,8 @@ def load_focus(path, errors=None):
         raw = pathlib.Path(path).read_bytes()
     except FileNotFoundError:
         return set(), 0
-    except OSError:
-        if errors is not None:
+    except OSError as exc:
+        if errors is not None and transient_read_error(exc, path):  # ``errors`` names the paths the caller should read again
             errors.append(str(path))
         return set(), 1
     return parse_focus(raw)

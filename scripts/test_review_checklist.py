@@ -398,6 +398,67 @@ class FocusTests(StoreBase):
         log = (self.reports.parent / "review-server.log").read_text(encoding="utf-8")
         self.assertIn("重點清單有 1 行無法讀取", log)
 
+    def idle_polls(self, store, n=4):
+        generations = []
+        for _ in range(n):
+            store.refresh_if_changed()
+            generations.append(store.generation)
+        return generations
+
+    def log_text(self):
+        log = self.reports.parent / "review-server.log"
+        return log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def assert_idle_quiet(self, store):
+        generation, log = store.generation, self.log_text()
+        self.assertEqual(self.idle_polls(store), [generation] * 4)
+        self.assertEqual(self.log_text(), log)  # no new log line either
+
+    def test_idle_polls_stay_quiet_with_a_missing_checklist(self) -> None:
+        self.standard()
+        self.checklist.unlink()
+        store = self.store()
+        self.assert_idle_quiet(store)
+        self.assertEqual(store._read_failed, set())
+
+    def test_idle_polls_stay_quiet_with_a_folder_at_the_focus_path(self) -> None:
+        self.standard()
+        (self.reports.parent / "review_focus.txt").mkdir()
+        store = self.store()
+        self.assertIn("重點清單有 1 行無法讀取", store.checklist_notice)
+        self.assert_idle_quiet(store)
+        self.assertIn("重點清單有 1 行無法讀取", store.checklist_notice)  # the banner stays
+
+    def test_idle_polls_stay_quiet_with_a_folder_at_the_checklist_path(self) -> None:
+        self.standard()
+        self.checklist.unlink()
+        self.checklist.mkdir()
+        store = self.store()
+        self.assertIn("已顯示全部歌曲", store.checklist_notice)
+        self.assert_idle_quiet(store)
+
+    def test_a_persistent_permission_error_is_retried_three_times_then_goes_quiet(self) -> None:
+        self.standard()
+        real, name = Path.read_text, self.checklist.name
+        denied = mock.patch.object(Path, "read_text", autospec=True,
+                                   side_effect=lambda p, *a, **k: (_ for _ in ()).throw(PermissionError(32, "in use")) if p.name == name else real(p, *a, **k))
+        with denied:
+            store = self.store()
+            self.assertIn("已顯示全部歌曲", store.checklist_notice)
+            self.assertEqual(store._read_failed, {str(self.checklist)})
+            for _ in range(2):  # builds 2 and 3 are the retries
+                store.refresh_if_changed()
+                self.assertEqual(store._read_failed, {str(self.checklist)})
+            store.refresh_if_changed()  # the 4th failed build adopts the real stat
+            self.assertEqual(store._read_failed, set())
+            self.assert_idle_quiet(store)
+        self.assertIn("已顯示全部歌曲", store.checklist_notice)  # the banner stays until the file changes
+        self.write_checklist(row(1, "未審", "01 Mas?uerade ", "Album A"))
+        self.bump()
+        store.refresh_if_changed()  # the file is readable and changed: the list follows it, the count restarts
+        self.assertNotIn("已顯示全部歌曲", store.checklist_notice)
+        self.assertEqual(store._read_failures, {})
+
     def test_a_focus_file_that_cannot_be_opened_is_named(self) -> None:
         self.standard()
         (self.reports.parent / "review_focus.txt").mkdir()  # a folder where the file should be: OSError, not a missing file

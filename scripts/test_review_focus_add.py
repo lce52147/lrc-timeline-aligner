@@ -1,6 +1,8 @@
+import io
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -123,13 +125,10 @@ class FocusAddTests(unittest.TestCase):
         self.assertEqual((keys, unreadable), ({review_checklist.audio_key(path) for path in paths}, 0))
         self.assertEqual([p.name for p in self.file.parent.iterdir()], ["review_focus.txt"])
 
-    def test_a_stale_lock_is_removed_and_a_held_lock_times_out(self) -> None:
+    def test_a_held_lock_times_out_and_a_free_one_is_taken_and_released(self) -> None:
         self.file.parent.mkdir(parents=True)
         lock = pathlib.Path(str(self.file) + ".lock")
-        lock.write_bytes(b"")
-        old = time.time() - 120
-        os.utime(lock, (old, old))
-        self.assertEqual(review_focus_add.add([A], self.file)[0], [A])  # older than 60 s: taken over
+        self.assertEqual(review_focus_add.add([A], self.file)[0], [A])
         self.assertFalse(lock.exists())
         lock.write_bytes(b"")  # fresh: another writer holds it
         with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.2):
@@ -137,6 +136,50 @@ class FocusAddTests(unittest.TestCase):
                 review_focus_add.add([B], self.file)
         self.assertTrue(lock.exists())  # not ours, not removed
         self.assertEqual(self.file.read_bytes(), (A + "\n").encode("utf-8"))
+
+    def test_a_stale_lock_is_not_taken_over_and_main_returns_2_with_the_list_untouched(self) -> None:
+        self.file.parent.mkdir(parents=True)
+        self.file.write_bytes((A + "\n").encode("utf-8"))
+        lock = pathlib.Path(str(self.file) + ".lock")
+        lock.write_bytes(b"")
+        old = time.time() - 120
+        os.utime(lock, (old, old))
+        before = self.file.read_bytes()
+        with self.assertRaises(review_focus_add.StaleLockError):
+            review_focus_add.add([B], self.file)
+        err = io.StringIO()
+        err.reconfigure = lambda **kw: None
+        with mock.patch.object(sys, "stderr", err):
+            self.assertEqual(review_focus_add.main([B, "--file", str(self.file)]), 2)
+        self.assertIn("older than", err.getvalue())
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertTrue(lock.exists())  # left for the owner to look at
+        self.assertEqual(sorted(p.name for p in self.file.parent.iterdir()), ["review_focus.txt", "review_focus.txt.lock"])
+
+    def test_lock_errors_are_bounded_by_the_deadline(self) -> None:
+        # a failing open (not FileExistsError) and a failing stat of an existing lock both sleep and end at the deadline instead of spinning
+        self.file.parent.mkdir(parents=True)
+        lock = pathlib.Path(str(self.file) + ".lock")
+        sleeps = []
+        real_sleep = time.sleep
+        with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.3), mock.patch.object(review_focus_add.os, "open", side_effect=PermissionError(5, "denied")), \
+                mock.patch.object(review_focus_add.time, "sleep", side_effect=lambda s: (sleeps.append(s), real_sleep(0.01))):
+            with self.assertRaises(TimeoutError):
+                review_focus_add.add([A], self.file)
+        self.assertTrue(sleeps)
+        lock.write_bytes(b"")
+        sleeps.clear()
+        real_stat = pathlib.Path.stat
+        def bad_stat(path, *a, **k):
+            if path == lock:
+                raise PermissionError(5, "denied")
+            return real_stat(path, *a, **k)
+        with mock.patch.object(review_focus_add, "LOCK_WAIT_S", 0.3), mock.patch.object(pathlib.Path, "stat", bad_stat), \
+                mock.patch.object(review_focus_add.time, "sleep", side_effect=lambda s: (sleeps.append(s), real_sleep(0.01))):
+            with self.assertRaises(TimeoutError):
+                review_focus_add.add([A], self.file)
+        self.assertTrue(sleeps)
+        self.assertFalse(self.file.exists())
 
     def test_main_prints_a_summary_and_returns_2_for_a_rejected_path(self) -> None:
         self.assertEqual(review_focus_add.main([A, "--file", str(self.file)]), 0)

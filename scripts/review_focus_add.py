@@ -23,6 +23,10 @@ class NotCleanError(Exception):
     """The focus file has a line that gives no key (mixed encodings, a cut path, a note): it is left exactly as it is."""
 
 
+class StaleLockError(Exception):
+    """The lock file is older than LOCK_STALE_S: a crashed writer left it, or one is stuck. Nobody takes it over automatically."""
+
+
 def merged_bytes(existing, paths):
     """(new file bytes, added paths, already listed paths, rejected paths) for ``existing`` (the old bytes, or None) plus ``paths``.
     Raises NotCleanError when a non-blank, non-comment line of ``existing`` gives no key under the encoding the reader accepts."""
@@ -85,7 +89,8 @@ LOCK_STALE_S = 60.0
 
 @contextlib.contextmanager
 def locked(focus_file):
-    """Exclusive ``<file>.lock`` (O_CREAT|O_EXCL) held around read, merge and replace; retried up to LOCK_WAIT_S, a lock older than LOCK_STALE_S is removed."""
+    """Exclusive ``<file>.lock`` (O_CREAT|O_EXCL) held around read, merge and replace; retried up to LOCK_WAIT_S. A lock older than LOCK_STALE_S is not
+    taken over (two waiters could both do it and run together): StaleLockError, the list untouched. Every pass of the wait loop checks the deadline and sleeps."""
     lock = pathlib.Path(str(focus_file) + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + LOCK_WAIT_S
@@ -96,13 +101,14 @@ def locked(focus_file):
         except FileExistsError:
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
-                    lock.unlink()
-                    continue
+                    raise StaleLockError("focus file lock %s is older than %d s (a crashed writer?): remove it by hand after checking no writer runs" % (lock, LOCK_STALE_S))
             except OSError:
-                continue  # it vanished or is being replaced: try again at once
-            if time.monotonic() >= deadline:
-                raise TimeoutError("focus file lock %s is held by another writer" % lock)
-            time.sleep(0.05)
+                pass  # it vanished or cannot be read: fall through to the deadline check and the sleep
+        except OSError:
+            pass  # a transient open error: same
+        if time.monotonic() >= deadline:
+            raise TimeoutError("focus file lock %s is held by another writer" % lock)
+        time.sleep(0.05)
     try:
         yield
     finally:
@@ -134,7 +140,7 @@ def main(argv=None):
     sys.stderr.reconfigure(errors="replace")
     try:
         added, listed, rejected = add(args.paths, args.file)
-    except (NotCleanError, TimeoutError) as exc:
+    except (NotCleanError, StaleLockError, TimeoutError) as exc:
         print("not added: %s" % exc, file=sys.stderr)
         return 2
     for path in rejected:
