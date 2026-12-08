@@ -1691,8 +1691,10 @@ def _song_payload(report_path, report, anchor=None):
                 "dropped_count": len(extra_candidates),
             }
             rows.append(row)
+    rereview_path = _rereview_path(report_path)
     payload = {
         "report": str(report_path),
+        "review_all_pending": rereview_path.is_file(),
         "song": report_path.name.replace(".align-report.json", ""),
         "rows": rows,
         "review_rows": sum(row.get("review") == "REVIEW" for row in rows),
@@ -1729,6 +1731,12 @@ def _song_payload(report_path, report, anchor=None):
     _apply_romaji(payload)
     _apply_flags(payload)
     return payload
+
+
+def _rereview_path(report_path):
+    """Server-side per-report marker that makes every line pending after an embedded-lyrics rollback."""
+    report_path = pathlib.Path(report_path)
+    return report_path.with_name(report_path.name[:-len(".align-report.json")] + ".review-rereview.json") if report_path.name.endswith(".align-report.json") else report_path.with_suffix(report_path.suffix + ".review-rereview.json")
 
 
 def _apply_flags(song):
@@ -1988,6 +1996,7 @@ def _export_song(song, body, report_dir, store=None):
             step = time.perf_counter()
             publish(step="archive")
             archive = result["archive"] = lyrics_tag_export.archive_lrc(output, work_dir, chosen.name)
+            _rereview_path(pathlib.Path(song["report"])).unlink(missing_ok=True)
             timings["archive"] = round((time.perf_counter() - step) * 1000)
             result["timings"] = timings
             result["_log"] = (work_dir, song.get("song"), archive)
@@ -2109,6 +2118,8 @@ def _rollback_song(song, body, report_dir, store=None):
             name = _park_sidecar(sidecar)
             if name:
                 parked.append(name)
+        marker = _rereview_path(pathlib.Path(song["report"]))
+        marker.write_text(json.dumps({"reason": "embedded-lyrics-rollback", "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n", encoding="utf-8")
     except OSError as exc:
         _export_log(work_dir, song.get("song"), "rollback-failed", archive, f"{type(exc).__name__}: {exc}", timings, started)
         return 500, {"error": f"還原失敗：{exc}"}
@@ -3052,7 +3063,7 @@ def _folder_file_matters(name):
 _OWN_LOGS = {"export.log", "export-log.jsonl"}  # written by the server itself; never a reason to refresh
 # Sidecars the server writes beside a song (first save, every save, every decision): each belongs to its song (see _song_files),
 # so a folder listing must not count them as unknown files - that made the first save after a poll rescan every report.
-_SIDECAR_SUFFIXES = (".auto.lrc", ".review-edits.json", ".review-decisions.jsonl", review_remote.FLAGS_SUFFIX, ".paren_flags.json", ".harmony_cands.json")
+_SIDECAR_SUFFIXES = (".auto.lrc", ".review-edits.json", ".review-decisions.jsonl", ".review-rereview.json", review_remote.FLAGS_SUFFIX, ".paren_flags.json", ".harmony_cands.json")
 
 
 def _song_sidecars(song):
@@ -3062,6 +3073,7 @@ def _song_sidecars(song):
     if edits.endswith(".review-edits.json"):
         keys.append(edits[:-len(".review-edits.json")] + ".review-decisions.jsonl")
         keys.append(edits[:-len(".review-edits.json")] + review_remote.FLAGS_SUFFIX)
+        keys.append(edits[:-len(".review-edits.json")] + ".review-rereview.json")
     if song.get("audio_path"):  # lyricsee's optional flag file beside the audio
         audio = pathlib.Path(song["audio_path"])
         keys.append(str(audio.with_name(audio.stem + ".paren_flags.json")))

@@ -163,6 +163,27 @@ class RollbackTests(RollbackBase):
         status, check = self.rollback(check=True)
         self.assertTrue(check["unchanged"])
 
+    def test_rollback_marks_every_line_pending_until_export_and_survives_reload(self) -> None:
+        audio = self.flac("A", "song", LRC_TEXT)
+        report, _output = self.report_for(audio, "song")
+        self.serve(self.store())
+        status, result = self.rollback()
+        self.assertEqual(status, 200, result)
+        marker = review_server._rereview_path(report)
+        self.assertTrue(marker.is_file())
+        self.assertIn(marker.name.casefold(), [Path(path).name.casefold() for path in review_server._song_files(self.store.cached_song(0))], "the watcher tracks its own marker as this song's sidecar")
+        self.assertTrue(result["song"]["review_all_pending"])
+        status, detail = self.call("GET", "/api/song/0")
+        self.assertTrue(detail["review_all_pending"])
+        self.assertEqual(len(detail["rows"]), result["lines"])
+        self.store.reload()
+        self.assertTrue(self.store.cached_song(0)["review_all_pending"], "server-side marker survives a report rebuild")
+        current_id = str(self.store.cached_song(0)["report"])
+        status, exported = self.call("POST", "/api/song/0/export", {"song_id": current_id, "audio": audio.name})
+        self.assertEqual(status, 200, exported)
+        self.assertFalse(marker.exists(), "successful export clears the re-review marker")
+        self.assertFalse(self.call("GET", "/api/song/0")[1]["review_all_pending"])
+
     def test_review_sidecars_are_parked_not_deleted(self) -> None:
         audio = self.flac("A", "song", LRC_TEXT)
         report, output = self.report_for(audio, "song", b"[00:01.00]one\n[00:02.50]two\n")

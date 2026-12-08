@@ -348,7 +348,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const MOVED_CODES = ['F3-span-rescued', 'F3-order-replaced', 'output-order-forced', 'F3-order-suggested'];
   const movedByStage = row => (Array.isArray(row?.reason_codes) ? row.reason_codes : []).some(code => MOVED_CODES.includes(code && typeof code === 'object' ? (code.code || code.reason) : code));
   const riskRank = item => item.row.phone_flag && item.row.review === 'REVIEW' ? -1 : sane(item) ? 1 : item.row.review !== 'REVIEW' ? 3 : movedByStage(item.row) ? 0 : ({high:0, normal:1, low:2}[item.row.risk] ?? 1);
-  const counted = item => sane(item) || (item.row.review === 'REVIEW' && item.row.risk !== 'low');
+  const counted = item => !!item.song.detail?.review_all_pending || sane(item) || (item.row.review === 'REVIEW' && item.row.risk !== 'low');
   // Whole-song view (default): every line in lyric order, so a wrong line the detector missed can still be fixed and logged.
   const visible = () => {
     const rows = state.rows.filter(item => state.activeSong == null || item.song.index === state.activeSong);
@@ -1249,9 +1249,10 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       state.activeSong = first.index;
     }
     if (state.activeSong != null && !state.songs.some(song => song.index === state.activeSong)) state.activeSong = state.songs[0]?.index ?? null;
+    const song = state.songs.find(item => item.index === state.activeSong);
+    if (song?.detail?.review_all_pending && !state.showAll) setShowAll(true);
     const rows = visible();
     state.selected = Math.min(state.selected, Math.max(0, rows.length - 1));
-    const song = state.songs.find(item => item.index === state.activeSong);
     const current = rows[state.selected];
     // header
     document.getElementById('song-name').textContent = song ? song.song : 'LRC review';
@@ -1407,7 +1408,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       line.className = 'q' + (edit?.del ? ' pending-del' : '') + (index === state.selected ? ' cur' : '') + (done ? ' done' : '') + (state.showAll && row.review !== 'REVIEW' && !sane(item) && !edit && !done ? ' other' : '');
       const options = optionsOf(row).filter(option => option.kind !== 'keep');
       const tier = state.showAll ? (row.review !== 'REVIEW' ? (sane(item) ? '待審 · ' : '') : riskRank(item) < 0 ? '手機標記 · ' : ['高風險 · ', '待審 · ', '可略過 · '][riskRank(item)] || '') : '';
-      const hint = edit?.del ? '待刪除' : done ? (edit ? '已改 ' + deltaText(edit.cs - row.current_cs) : '已確認') : edit ? '暫存 ' + deltaText(edit.cs - row.current_cs) : row.review !== 'REVIEW' && !sane(item) ? '未標記' : tier + (options.length ? (options.every(o => o.kind === 'earlier') ? '提早?' : options.every(o => o.kind === 'later') ? '延後?' : '不一致') : '確認');
+      const hint = edit?.del ? '待刪除' : done ? (edit ? '已改 ' + deltaText(edit.cs - row.current_cs) : '已確認') : edit ? '暫存 ' + deltaText(edit.cs - row.current_cs) : song?.detail?.review_all_pending && !isDone(item) ? '待審 · 重審' : row.review !== 'REVIEW' && !sane(item) ? '未標記' : tier + (options.length ? (options.every(o => o.kind === 'earlier') ? '提早?' : options.every(o => o.kind === 'later') ? '延後?' : '不一致') : '確認');
       line.innerHTML = '<span class="num">' + row.entry + '</span><span class="num">' + time(working(item)) + '</span><span class="ly">' + esc((row.lyrics || [row.lyric || ''])[0]) + parenTag(row) + flagChip(row) + (sane(item) ? ' <span class="sanity-tag" title="' + esc(sanityText(row)) + '">間隔過短</span>' : '') + '</span><span class="st">' + hint + '</span>' + (editable(item.song) ? '<button type="button" class="q-del" aria-label="' + (edit?.del ? '復原這句' : '刪除這句') + '">' + (edit?.del ? '復原' : '刪除') + '</button>' : '');
       line.querySelectorAll('.q-del').forEach(button => button.addEventListener('click', event => { event.stopPropagation(); button.blur(); toggleDelete(item); }));
       line.addEventListener('click', () => { select(item); state.notice = ''; render(); });
@@ -1632,9 +1633,9 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     doneMoves.forEach(([key, lineKey]) => { state.done.add(key); doneLine.set(key, lineKey); });
     return lost;
   }
-  // Song details are fetched a few at a time and a transient failure (a proxy's 502/503/504, a dropped connection) is asked again: a reverse proxy
-  // over HTTP/2 would otherwise open one backend connection per song at once. A song whose detail never arrived is marked load_failed and never counts as done.
-  const DETAIL_CONCURRENCY = 4, DETAIL_TRIES = 3, DETAIL_BACKOFF_MS = [400, 1200];
+  // Song details load together; transient failures (a proxy's 502/503/504, a dropped connection) are retried. A song whose detail never arrived is
+  // marked load_failed and never counts as done.
+  const DETAIL_TRIES = 3, DETAIL_BACKOFF_MS = [400, 1200];
   const transientFailure = error => !!error && (error.network === true || error.name === 'TypeError' || error.status === 502 || error.status === 503 || error.status === 504);
   const detailPause = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function fetchDetail(index) {
@@ -1645,13 +1646,6 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
         await detailPause(DETAIL_BACKOFF_MS[attempt - 1] || 1200);
       }
     }
-  }
-  async function mapLimit(items, limit, work) {
-    const results = new Array(items.length);
-    let next = 0;
-    const lane = async () => { while (next < items.length) { const at = next++; results[at] = await work(items[at], at); } };
-    await Promise.all(Array.from({length:Math.min(limit, items.length)}, lane));
-    return results;
   }
   const failedDetail = (song, error) => Object.assign({}, song, {rows:[], load_error:error.message, load_failed:true, read_only:true});
   const loadFailed = song => !!song.detail?.load_failed;
@@ -1687,11 +1681,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       if (!list.length) { try { const answer = await api('/api/excluded'); state.excluded = answer.excluded_files || []; state.checklistHidden = answer.checklist_hidden || 0; } catch (error) { state.excluded = []; state.checklistHidden = 0; } }
       let fetched = 0, failedDetails = 0;
       busy.update('load', '載入中… 0/' + list.length + ' 首');
-      const details = await mapLimit(list, DETAIL_CONCURRENCY, async song => {
+      const details = await Promise.all(list.map(async song => {
         try { return await fetchDetail(song.index); }
         catch (error) { failedDetails++; return failedDetail(song, error); }
         finally { fetched++; busy.update('load', '載入中… ' + fetched + '/' + list.length + ' 首'); }
-      });
+      }));
       if (list.length && failedDetails === list.length) throw Error('伺服器沒有回應');
       state.songs = list.map((song,i) => Object.assign({}, song, {has_flac:details[i].has_flac, has_stem:details[i].has_stem, has_harmony:!!details[i].has_harmony, detail:details[i]}));
       state.rows = [];
@@ -2635,7 +2629,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     try {
       const list = await api('/api/songs');
       if (list.length !== state.songs.length || list.some((song, i) => draftId(song) !== draftId(state.songs[i]))) return false;
-      const details = await mapLimit(touched, DETAIL_CONCURRENCY, index => fetchDetail(index));
+      const details = await Promise.all(touched.map(index => fetchDetail(index)));
       const old = new Map(state.songs.map(song => [song.index, song]));
       state.songs = list.map(song => {
         const at = touched.indexOf(song.index), detail = at >= 0 ? details[at] : old.get(song.index).detail;

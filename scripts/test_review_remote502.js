@@ -10,7 +10,7 @@ const page = fs.readFileSync(path.join(__dirname, 'review_page', 'index.html'), 
 let source = page.split('<script>', 2)[1].split('</script>')[0];
 const hook = '  load().then(() => { refreshJobs(); watchFiles(); });\n})();';
 assert.ok(source.includes(hook), 'page bootstrap hook moved');
-source = source.replace(hook, '  globalThis.__t = {state, load, render, retrySong, openRollback, doRollback, runFind, forgetSongState, fetchDetail, rollback, DETAIL_CONCURRENCY, DETAIL_TRIES, batchPlan, mapLimit};\n  load().then(() => { refreshJobs(); watchFiles(); });\n})();');
+source = source.replace(hook, '  globalThis.__t = {state, load, render, retrySong, openRollback, doRollback, runFind, forgetSongState, fetchDetail, rollback, DETAIL_TRIES, batchPlan};\n  load().then(() => { refreshJobs(); watchFiles(); });\n})();');
 
 function element(id = '') {
   return {id, children: [], dataset: {}, className: '', textContent: '', disabled: false, hidden: false, listeners: {}, value: '',
@@ -75,13 +75,13 @@ const tabs = h => (h.elements.get('rail').children || []).filter(child => /^song
 const options = h => h.elements.get('song-picker').children || [];
 
 (async () => {
-  // 1. the details come a few at a time, never all at once
+  // 1. page detail fetches are unbatched, as requested
   {
     const h = await boot(42);
     assert.equal(h.t.state.songs.length, 42);
-    assert.ok(h.server.maxInflight <= h.t.DETAIL_CONCURRENCY && h.server.maxInflight >= 2, 'at most ' + h.t.DETAIL_CONCURRENCY + ' detail requests in flight (saw ' + h.server.maxInflight + ')');
+    assert.ok(h.server.maxInflight > 4, 'all details may load concurrently (saw ' + h.server.maxInflight + ')');
     assert.ok(h.t.state.songs.every(song => !song.detail.load_failed), 'every song loaded');
-    console.log('remote502 bounded concurrency: PASS (max in flight ' + h.server.maxInflight + ')');
+    console.log('remote502 unbatched detail fetch: PASS (max in flight ' + h.server.maxInflight + ')');
   }
   // 2. a transient 502 / dropped connection is asked again and ends loaded
   {
@@ -121,6 +121,21 @@ const options = h => h.elements.get('song-picker').children || [];
     assert.equal(h.server.attempts.get(1), 1);
     assert.equal(h.t.state.songs[1].detail.load_failed, true);
     console.log('remote502 no retry for 4xx: PASS');
+  }
+  // Re-review marker promotes every line to pending and forces whole-song view, even without risk data.
+  {
+    const h = await boot(1), t = h.t, song = t.state.songs[0];
+    song.detail.review_all_pending = true;
+    song.detail.rows = [{...rowOf(1), review:'PASS', risk:null}, {...rowOf(2), review:'PASS', risk:null}, {...rowOf(3), review:'PASS', risk:null}];
+    t.state.rows = song.detail.rows.map(row => ({song, row}));
+    t.state.showAll = false; t.state.activeSong = song.index; t.render();
+    assert.equal(t.state.showAll, true, 're-review opens whole-song view');
+    assert.equal(h.elements.get('pos-total').textContent, 3, 'all rows are shown');
+    assert.equal(h.elements.get('left-song').textContent, 3, 'all rows count as pending');
+    assert.match(tabs(h).find(child => /s0/.test(child.innerHTML)).innerHTML, /剩 3/);
+    t.state.done.add('0:1'); t.render();
+    assert.equal(h.elements.get('left-song').textContent, 2, 'done marks reduce the pending count');
+    console.log('remote502 whole-song re-review state: PASS');
   }
   // 5. rollback: check, confirm, write, the song's done marks, edits and drafts are gone
   {
