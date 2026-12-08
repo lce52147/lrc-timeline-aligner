@@ -35,6 +35,7 @@ header .song-name{font-weight:600;font-size:15px;max-width:34vw;overflow:hidden;
 .pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--panel-3);color:var(--fg-2)}
 .layout{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);min-height:0}
 .song-picker{display:none}
+.find-open{width:100%;margin:0 0 10px;padding:8px;text-align:left}.find-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)}.find-item .t{flex:1 1 180px;overflow-wrap:anywhere}#find-q{width:100%;margin:8px 0;padding:8px;font-size:16px}.rollback-bar,.load-failed-box{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .export-group{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}.export-group [hidden]{display:none}
 @media (max-width:760px){.layout{grid-template-columns:1fr}.rail{display:none}.song-picker{display:block;width:100%;margin:0 0 10px;padding:10px 8px;font-size:16px}.export-group{max-width:100%}.export-group button{min-height:44px;padding-left:12px;padding-right:12px}.export-group .num{display:none}.help{padding:8px}.help .box,.help .box.wide{padding:14px;max-height:92vh;overflow:auto;overflow-wrap:anywhere}.help .box button{min-height:44px;min-width:64px}#batch-body ul{max-height:38vh;overflow:auto}.vol{flex-wrap:wrap}.vol button,.vol .vol-num{min-height:44px}.vol button{min-width:44px}.vol input[type=range]{min-height:44px;flex:1 1 90px;min-width:90px}.vol .vol-num{width:76px;font-size:16px}}
 .pf-chip{display:inline-block;padding:0 8px;border-radius:10px;border:1px solid #c0392b99;background:#c0392b22;font-size:12px;line-height:1.7}
@@ -150,6 +151,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   <nav class="rail" id="rail"></nav>
   <main class="work"><div class="column">
     <select id="song-picker" class="song-picker" aria-label="選擇歌曲"></select>
+    <button type="button" id="find-open" class="find-open" title="找一首歌（包含清單已隱藏的），或讓它從音檔內嵌的歌詞重審">🔍 找歌／從嵌入歌詞重審</button>
     <div id="draft-restored" class="draft-banner" role="status" hidden><span id="draft-restored-text"></span><button type="button" id="draft-restored-discard">捨棄</button></div>
     <div id="draft-stale" class="draft-banner" role="status" hidden><span id="draft-stale-text"></span><button type="button" id="draft-stale-discard-legacy" hidden>捨棄舊版草稿</button><button type="button" id="draft-stale-discard">捨棄</button><button type="button" id="draft-stale-apply">仍然套用</button></div>
     <div id="s2tw" class="draft-banner" role="status" hidden><span id="s2tw-text"></span><button type="button" id="s2tw-open">轉成繁體</button></div>
@@ -222,6 +224,22 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     <button type="button" id="export-cancel">取消</button>
   </div>
 </div></div>
+<div class="help" id="find-box" hidden><div class="box glass">
+  <b>找歌</b>
+  <div class="muted" id="find-note" style="margin:6px 0 0">輸入歌名；留空會列出清單隱藏的歌（已完成／已檢查）。</div>
+  <input type="search" id="find-q" placeholder="歌名" autocomplete="off" aria-label="歌名">
+  <div id="find-list"></div>
+  <div style="margin-top:12px;text-align:right"><button type="button" id="find-close">關閉</button></div>
+</div></div>
+<div class="help" id="rollback-box" hidden><div class="box glass">
+  <b>從嵌入歌詞重審</b>
+  <div class="muted" id="rollback-info" style="margin:6px 0 8px"></div>
+  <div id="rollback-error" class="warning" hidden></div>
+  <div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end">
+    <button type="button" id="rollback-go" disabled>寫回並重審</button>
+    <button type="button" id="rollback-cancel">取消</button>
+  </div>
+</div></div>
 <div class="help" id="batch-box" hidden><div class="box glass wide">
   <b>全部 ✓ 寫入音檔</b>
   <div class="muted" style="margin:6px 0 8px">把每一首已確認（✓）的歌一首一首匯出，和單首匯出走同一條路：備份、寫入、驗證、歸檔 LRC。</div>
@@ -264,10 +282,10 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       const response = await fetch(path, Object.assign({}, options, guard ? {headers, signal:guard.signal} : {headers}));
       const data = await response.json().catch(() => ({error:response.statusText}));
       if (response.status === 409 && data.song_changed) { const changed = Error(data.error); changed.songChanged = true; if (!state.batching && !state.checking) queueMicrotask(() => { load().catch(() => {}); }); throw changed; }   // a batch (checking or running) re-resolves its song and reloads once itself
-      if (!response.ok) { const failure = Error(response.status === 403 ? '伺服器不接受這個頁面（可能已重新啟動，請重新開啟 Review LRC）' : (data.message || data.error || response.statusText)); failure.code = data.code || data.error; throw failure; }
+      if (!response.ok) { const failure = Error(response.status === 403 ? '伺服器不接受這個頁面（可能已重新啟動，請重新開啟 Review LRC）' : (data.message || data.error || response.statusText)); failure.code = data.code || data.error; failure.status = response.status; throw failure; }
       return data;
     } catch (error) {
-      if (guard && error && (error.name === 'AbortError' || error.name === 'TypeError')) throw Error('伺服器沒有回應');
+      if (guard && error && (error.name === 'AbortError' || error.name === 'TypeError')) { const down = Error('伺服器沒有回應'); down.network = true; throw down; }
       throw error;
     } finally { if (timer != null) clearTimeout(timer); }
   };
@@ -1264,19 +1282,21 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       rail.appendChild(add);
     }
     const songTab = item => {
-      const pending = pendingOf(item), left = leftOf(item), off = unreachable(item);
+      const pending = pendingOf(item), left = leftOf(item), off = unreachable(item), bad = loadFailed(item);
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'song-tab' + (item.index === state.activeSong ? ' active' : '') + (off ? ' off' : left ? ' todo' : skipOnly(item) ? ' todo skip-only' : ' done');
-      button.innerHTML = '<span class="dot"></span><span class="t">' + esc(item.song) + '</span><span class="n num">' + (off ? '唯讀' : left ? '剩 ' + left : skipOnly(item) ? '免審' : '✓') + '</span>';
+      button.className = 'song-tab' + (item.index === state.activeSong ? ' active' : '') + (bad ? ' off load-failed' : off ? ' off' : left ? ' todo' : skipOnly(item) ? ' todo skip-only' : ' done');
+      button.innerHTML = '<span class="dot"></span><span class="t">' + esc(item.song) + '</span><span class="n num">' + (bad ? '載入失敗' : off ? '唯讀' : left ? '剩 ' + left : skipOnly(item) ? '免審' : '✓') + '</span>';
       button.addEventListener('click', () => openSong(item));
       return button;
     };
-    const reachable = state.songs.filter(song => !unreachable(song)), hidden = state.songs.filter(unreachable);
+    const failed = state.songs.filter(loadFailed);   // a detail that never arrived is neither done nor read-only: its own group, with a retry
+    const reachable = state.songs.filter(song => !loadFailed(song) && !unreachable(song)), hidden = state.songs.filter(song => !loadFailed(song) && unreachable(song));
     // Every reviewed song stays listed: songs with lines left come first, finished ones below.
     const needs = reachable.filter(item => leftOf(item) > 0), skipOnlySongs = reachable.filter(skipOnly);
     const todo = needs.concat(skipOnlySongs), done = reachable.filter(item => leftOf(item) === 0 && !skipOnly(item));
     const heading = (text, count) => { const h = document.createElement('h2'); h.className = 'rail-sec'; h.textContent = text + ' ' + count; rail.appendChild(h); };
+    if (failed.length) { heading('載入失敗', failed.length); failed.forEach(item => rail.appendChild(songTab(item))); }
     heading('待確認', todo.length);
     todo.forEach(item => rail.appendChild(songTab(item)));
     if (done.length) {
@@ -1300,11 +1320,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     // Narrow screens hide the rail: the same songs, in the same order, as a picker that does what a rail entry does.
     const picker = document.getElementById('song-picker');
     picker.innerHTML = '';
-    todo.concat(done, hidden).forEach(item => {
+    failed.concat(todo, done, hidden).forEach(item => {
       const option = document.createElement('option');
       const off = unreachable(item), left = leftOf(item);
       option.value = String(item.index);
-      option.textContent = item.song + '　' + (off ? '唯讀' : left ? '剩 ' + left : skipOnly(item) ? '免審' : '✓');
+      option.textContent = item.song + '　' + (loadFailed(item) ? '載入失敗' : off ? '唯讀' : left ? '剩 ' + left : skipOnly(item) ? '免審' : '✓');
       picker.appendChild(option);
     });
     picker.value = state.activeSong == null ? '' : String(state.activeSong);
@@ -1319,7 +1339,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       const r2 = song.detail?.r2;
       const notes = [];
       if (r2?.skipped) notes.push('R2 skipped: ' + esc(r2.reason || 'unknown'));
-      if (song.detail?.load_error) notes.push('load error: ' + esc(song.detail.load_error));
+      if (song.detail?.load_error && !loadFailed(song)) notes.push('load error: ' + esc(song.detail.load_error));
       if (risk && risk.class === 'choir') notes.push('整首高風險（' + esc((risk.reasons || []).join(', ')) + '）：合唱／疊聲類，建議整首聽過再逐句確認');
       if (song.detail?.manual_edited) notes.push('<b>手動修改過</b>：顯示的是目前硬碟上的 LRC' + (song.detail.marked_rows ? '，其中 ' + song.detail.marked_rows + ' 句有你的 * 標記（已列為高風險）' : '') + '；存檔時改過時間的句子視為處理好了，* 標記會去掉，其餘原樣保留');
       if (song.detail?.entry_model === 'lrc' && !song.read_only) notes.push('以 LRC 檔為準（報告對不上）');
@@ -1327,6 +1347,25 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       if (song.read_only || song.detail?.server_read_only) notes.push('唯讀：' + esc(readOnlyText(song.read_only_reason || (song.detail?.server_read_only ? 'server' : 'unknown'))));
       if (state.notice && !notes.includes(esc(state.notice))) notes.push(esc(state.notice));
       if (notes.length) { const note = document.createElement('div'); note.className = 'meta'; note.innerHTML = notes.join(' · '); queue.appendChild(note); }
+      if (loadFailed(song)) {
+        const box = document.createElement('div');
+        box.className = 'meta load-failed-box';
+        box.innerHTML = '<b>載入失敗</b>：這首歌的內容沒有載入（' + esc(song.detail.load_error || '') + '），不是已完成。';
+        const retry = document.createElement('button');
+        retry.type = 'button'; retry.className = 'retry-song'; retry.textContent = '重試載入';
+        retry.addEventListener('click', () => retrySong(song.index));
+        box.appendChild(retry);
+        queue.appendChild(box);
+      } else if (!serverReadOnly()) {
+        const bar = document.createElement('div');
+        bar.className = 'meta rollback-bar';
+        const open = document.createElement('button');
+        open.type = 'button'; open.className = 'rollback-open'; open.textContent = '從嵌入歌詞重審';
+        open.title = '把音檔內嵌的歌詞寫回音檔旁邊的 .lrc，這首歌從頭重審';
+        open.addEventListener('click', () => openRollback({index:song.index, song:song.song, report:draftId(song)}));
+        bar.appendChild(open);
+        queue.appendChild(bar);
+      }
       const orphans = song.detail?.flags?.unmatched || [];
       if (orphans.length) {
         // A phone flag whose line is gone (deleted, or the text changed): shown here, never dropped.
@@ -1342,7 +1381,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       }
     }
     if (current) queue.appendChild(rowElement(current));
-    else { const empty = document.createElement('div'); empty.className = 'meta'; empty.textContent = song ? (unreachable(song) ? unreachableText(song) : '這首沒有需要審的句子。') : emptyText(); queue.appendChild(empty); }
+    else if (!(song && loadFailed(song))) { const empty = document.createElement('div'); empty.className = 'meta'; empty.textContent = song ? (unreachable(song) ? unreachableText(song) : '這首沒有需要審的句子。') : emptyText(); queue.appendChild(empty); }
     const list = document.createElement('section');
     list.className = 'queue-list glass';
     list.innerHTML = '<h3>' + (state.showAll ? '整首歌詞' : '本首待審') + '</h3>';
@@ -1593,6 +1632,29 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     doneMoves.forEach(([key, lineKey]) => { state.done.add(key); doneLine.set(key, lineKey); });
     return lost;
   }
+  // Song details are fetched a few at a time and a transient failure (a proxy's 502/503/504, a dropped connection) is asked again: a reverse proxy
+  // over HTTP/2 would otherwise open one backend connection per song at once. A song whose detail never arrived is marked load_failed and never counts as done.
+  const DETAIL_CONCURRENCY = 4, DETAIL_TRIES = 3, DETAIL_BACKOFF_MS = [400, 1200];
+  const transientFailure = error => !!error && (error.network === true || error.name === 'TypeError' || error.status === 502 || error.status === 503 || error.status === 504);
+  const detailPause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function fetchDetail(index) {
+    for (let attempt = 1; ; attempt++) {
+      try { return await api('/api/song/' + index); }
+      catch (error) {
+        if (attempt >= DETAIL_TRIES || !transientFailure(error)) throw error;
+        await detailPause(DETAIL_BACKOFF_MS[attempt - 1] || 1200);
+      }
+    }
+  }
+  async function mapLimit(items, limit, work) {
+    const results = new Array(items.length);
+    let next = 0;
+    const lane = async () => { while (next < items.length) { const at = next++; results[at] = await work(items[at], at); } };
+    await Promise.all(Array.from({length:Math.min(limit, items.length)}, lane));
+    return results;
+  }
+  const failedDetail = (song, error) => Object.assign({}, song, {rows:[], load_error:error.message, load_failed:true, read_only:true});
+  const loadFailed = song => !!song.detail?.load_failed;
   let portChecked = false;
   let loadRetry = null;
   async function load() {
@@ -1625,11 +1687,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       if (!list.length) { try { const answer = await api('/api/excluded'); state.excluded = answer.excluded_files || []; state.checklistHidden = answer.checklist_hidden || 0; } catch (error) { state.excluded = []; state.checklistHidden = 0; } }
       let fetched = 0, failedDetails = 0;
       busy.update('load', '載入中… 0/' + list.length + ' 首');
-      const details = await Promise.all(list.map(async song => {
-        try { return await api('/api/song/' + song.index); }
-        catch (error) { failedDetails++; return Object.assign({}, song, {rows:[], load_error:error.message, read_only:true}); }
+      const details = await mapLimit(list, DETAIL_CONCURRENCY, async song => {
+        try { return await fetchDetail(song.index); }
+        catch (error) { failedDetails++; return failedDetail(song, error); }
         finally { fetched++; busy.update('load', '載入中… ' + fetched + '/' + list.length + ' 首'); }
-      }));
+      });
       if (list.length && failedDetails === list.length) throw Error('伺服器沒有回應');
       state.songs = list.map((song,i) => Object.assign({}, song, {has_flac:details[i].has_flac, has_stem:details[i].has_stem, has_harmony:!!details[i].has_harmony, detail:details[i]}));
       state.rows = [];
@@ -1931,7 +1993,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     const sameSong = meta => meta && draftId(meta) === id;
     const meta = (await api('/api/songs')).find(item => item.index === index);
     if (!sameSong(meta)) return load();
-    const detail = await api('/api/song/' + index);
+    const detail = await fetchDetail(index);
     if (!sameSong((await api('/api/songs')).find(item => item.index === index))) return load();
     const at = state.songs.findIndex(item => item.index === index);
     if (at < 0) return load();
@@ -1948,6 +2010,99 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     if (lost) state.notice = lost + ' 筆修改無法套用：對應的句子已變動，已存成草稿';
     setDirty();
     render();
+  }
+  // A song that failed to load is asked for again on its own, never shown as done.
+  async function retrySong(index) {
+    try { await refreshSong(index); state.error = ''; }
+    catch (error) { state.notice = '重試載入失敗：' + ((error && error.message) || error); render(); }
+  }
+  // Re-review from the audio's embedded lyrics: the server writes them as the sibling .lrc (the old one is backed up) and this song starts over.
+  const rollbackBox = () => document.getElementById('rollback-box');
+  const findBox = () => document.getElementById('find-box');
+  const rollback = {target:null, busy:false};
+  const rollbackCall = (target, extra) => api('/api/song/' + target.index + '/rollback', {method:'POST', body:JSON.stringify(Object.assign({song_id:target.report}, extra))});
+  function rollbackShow(info, error, canGo) {
+    document.getElementById('rollback-info').textContent = info;
+    const box = document.getElementById('rollback-error');
+    box.textContent = error || ''; box.hidden = !error;
+    document.getElementById('rollback-go').disabled = !canGo;
+    findBox().hidden = true; rollbackBox().hidden = false;
+  }
+  async function openRollback(target) {
+    if (rollback.busy || state.exporting || state.batching) return;
+    stopPlayer();
+    rollback.target = null;
+    try {
+      const data = await rollbackCall(target, {audio:'', check:true});
+      rollback.target = Object.assign({}, target, {audio:data.audio});
+      const lines = ['「' + target.song + '」：把音檔 ' + data.audio + ' 內嵌的歌詞（' + data.lines + ' 行）寫成 ' + data.lrc_name + '，放在音檔旁邊，這首歌從頭重審（已確認的標記與暫存修改會清掉）。'];
+      if (data.unchanged) lines.push('目前的 ' + data.lrc_name + ' 和內嵌歌詞完全相同，不會改檔，只重設這首歌的審核狀態。');
+      else if (data.lrc_exists) lines.push('已有一個 ' + data.lrc_name + '：會先備份成 .pre-rollback-*.bak，再被取代。');
+      lines.push('音檔本身不會被改動。');
+      rollbackShow(lines.join(' '), '', true);
+    } catch (error) { rollbackShow('「' + target.song + '」', (error && error.message) || String(error), false); }
+  }
+  // Staged edits, done marks and stored drafts of one song: a fresh review starts with none of them.
+  function forgetSongState(id) {
+    const song = state.songs.find(item => draftId(item) === id);
+    if (song) {
+      const prefix = String(song.index) + ':';
+      [...state.edits.keys()].forEach(key => { if (key.startsWith(prefix)) state.edits.delete(key); });
+      [...state.done].forEach(key => { if (key.startsWith(prefix)) { state.done.delete(key); doneLine.delete(key); } });
+      [...draftTimes.keys()].forEach(key => { if (key.startsWith(prefix)) draftTimes.delete(key); });
+    }
+    [draftOwned, staleDrafts, draftRemnants, draftMine].forEach(map => map.delete(id));
+    [...draftWritten.keys()].forEach(key => { if (key.startsWith(id + '#')) draftWritten.delete(key); });
+    const drafts = readDrafts();
+    if (drafts[id]) { delete drafts[id]; writeDrafts(drafts); }
+    try { const all = readSettled(); if (all[id]) { delete all[id]; localStorage.setItem(SETTLED_KEY, JSON.stringify(all)); } } catch (_) {}
+    setDirty();
+  }
+  async function doRollback() {
+    const target = rollback.target;
+    if (!target || rollback.busy) return;
+    rollback.busy = true;
+    document.getElementById('rollback-go').disabled = true;
+    try {
+      const data = await rollbackCall(target, {audio:target.audio});
+      forgetSongState(target.report);
+      rollbackBox().hidden = true; rollback.target = null;
+      settleExportGeneration(data.generation, false);
+      try { await refreshSong(data.index); } catch (error) { console.error(error); await load(); }
+      const song = state.songs.find(item => draftId(item) === target.report);
+      if (song) state.activeSong = song.index;
+      state.selected = 0;
+      state.notice = '已從嵌入歌詞還原「' + target.song + '」（' + data.lines + ' 行）' + (data.backup ? '；舊 LRC 備份為 ' + data.backup : '') + '，可以重新審了。';
+      render();
+    } catch (error) { rollbackShow(document.getElementById('rollback-info').textContent, '還原失敗：' + ((error && error.message) || error), true); }
+    finally { rollback.busy = false; }
+  }
+  let findTimer = null, findSeq = 0;
+  async function runFind() {
+    const seq = ++findSeq, list = document.getElementById('find-list');
+    try {
+      const data = await api('/api/find?q=' + encodeURIComponent(document.getElementById('find-q').value.trim()));
+      if (seq !== findSeq) return;
+      list.innerHTML = '';
+      if (!data.songs.length) { list.innerHTML = '<div class="muted">沒有符合的歌</div>'; return; }
+      data.songs.forEach(item => {
+        const row = document.createElement('div');
+        row.className = 'find-item';
+        row.innerHTML = '<span class="t">' + esc(item.song) + '</span><span class="muted">' + (item.hidden ? '清單已隱藏' : item.read_only_reason ? '唯讀' : '') + '</span>';
+        const listed = state.songs.find(song => draftId(song) === item.report);
+        if (listed) {
+          const open = document.createElement('button');
+          open.type = 'button'; open.className = 'find-go'; open.textContent = '開啟';
+          open.addEventListener('click', () => { findBox().hidden = true; openSong(listed); });
+          row.appendChild(open);
+        }
+        const redo = document.createElement('button');
+        redo.type = 'button'; redo.className = 'find-rollback'; redo.textContent = '從嵌入歌詞重審';
+        redo.addEventListener('click', () => openRollback({index:item.index, song:item.song, report:item.report}));
+        row.appendChild(redo);
+        list.appendChild(row);
+      });
+    } catch (error) { if (seq === findSeq) list.textContent = '搜尋失敗：' + ((error && error.message) || error); }
   }
   async function doExport() {
     const song = exportSong();
@@ -2001,7 +2156,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const batchReason = error => { const message = (error && error.message) || String(error), code = error && error.code; return BATCH_CODES[code] || (typeof code === 'string' && /^伺服器不接受/.test(message) ? code : message); };
   async function batchPlan() {
     const will = [], wont = [];
-    const ids = state.songs.filter(item => !unreachable(item) && leftOf(item) === 0 && !skipOnly(item)).map(draftId);
+    const ids = state.songs.filter(item => !loadFailed(item) && !unreachable(item) && leftOf(item) === 0 && !skipOnly(item)).map(draftId);
     for (const id of ids) {
       // current index each time: the list may have been renumbered while an earlier song was probed; after a 409 one load(), then this probe once more
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -2141,6 +2296,11 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   document.getElementById('export').addEventListener('click', event => { event.currentTarget.blur(); openExport(); });
   document.getElementById('export-target').addEventListener('change', renderExportInfo);
   document.getElementById('export-go').addEventListener('click', () => { doExport(); });
+  document.getElementById('find-open').addEventListener('click', event => { event.currentTarget.blur(); findBox().hidden = false; document.getElementById('find-q').focus(); runFind(); });
+  document.getElementById('find-close').addEventListener('click', () => { findBox().hidden = true; });
+  document.getElementById('find-q').addEventListener('input', () => { clearTimeout(findTimer); findTimer = setTimeout(runFind, 250); });
+  document.getElementById('rollback-go').addEventListener('click', () => { doRollback(); });
+  document.getElementById('rollback-cancel').addEventListener('click', () => { if (!rollback.busy) rollbackBox().hidden = true; });
   document.getElementById('export-cancel').addEventListener('click', () => { exportBox().hidden = true; });
   document.getElementById('save').addEventListener('click', event => { event.currentTarget.blur(); save(); });
   // Remote pairing: only the page served on this PC's own address shows it (the server refuses the data to a remote request anyway).
@@ -2241,7 +2401,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'e') { event.preventDefault(); openBatch(); return; }
     if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 's') { event.preventDefault(); save(); return; }
     if (event.altKey || event.metaKey || event.ctrlKey) return;
-    if (event.key === 'Escape') { document.getElementById('help').hidden = true; remoteBox().hidden = true; importBox().hidden = true; exportBox().hidden = true; shutdownBox().hidden = true; if (!batchBusy()) { batchBox().hidden = true; batch.phase = 'idle'; } return; }
+    if (event.key === 'Escape') { document.getElementById('help').hidden = true; remoteBox().hidden = true; importBox().hidden = true; exportBox().hidden = true; if (!rollback.busy) { rollbackBox().hidden = true; findBox().hidden = true; } shutdownBox().hidden = true; if (!batchBusy()) { batchBox().hidden = true; batch.phase = 'idle'; } return; }
     if (event.key === '?') { event.preventDefault(); document.getElementById('help').hidden = false; return; }
     if (event.target?.closest?.('input,textarea,select,[contenteditable]') && event.target?.type !== 'checkbox') return;
     if (event.key.toLowerCase() === 'm') { event.preventDefault(); toggleMute(); return; }
@@ -2475,7 +2635,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
     try {
       const list = await api('/api/songs');
       if (list.length !== state.songs.length || list.some((song, i) => draftId(song) !== draftId(state.songs[i]))) return false;
-      const details = await Promise.all(touched.map(index => api('/api/song/' + index)));
+      const details = await mapLimit(touched, DETAIL_CONCURRENCY, index => fetchDetail(index));
       const old = new Map(state.songs.map(song => [song.index, song]));
       state.songs = list.map(song => {
         const at = touched.indexOf(song.index), detail = at >= 0 ? details[at] : old.get(song.index).detail;

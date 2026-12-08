@@ -2020,6 +2020,104 @@ def _export_log(work_dir, song_name, result, archive, error, timings, started):
         pass
 
 
+_SYNCED_TAG_RE = re.compile(r"^[ \t]*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]", re.M)
+
+
+def _rollback_bytes(text):
+    """The embedded lyrics as the sibling .lrc: UTF-8 without BOM, LF line endings, one final line break (the export wrote CRLF and no final break)."""
+    text = text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    return (text + "\n").encode("utf-8")
+
+
+def _park_sidecar(path):
+    """Move a review sidecar (auto baseline, edits log) aside as ``<name>.pre-rollback-<sha8>.bak``; its record is kept, never deleted. Returns the new name or None."""
+    if not path.is_file():
+        return None
+    target = path.with_name(path.name + ".pre-rollback-" + _sha256_bytes(path.read_bytes())[:8] + ".bak")
+    if target.exists():
+        path.unlink()  # the same bytes are already parked
+    else:
+        os.replace(path, target)
+    return target.name
+
+
+def _rollback_song(song, body, report_dir, store=None):
+    """Re-review from scratch: write the audio's embedded (synced) lyrics beside it as the song's .lrc (check=true only describes what would happen).
+    An existing .lrc is backed up first (``.pre-rollback-<sha8>.bak``); the old auto baseline and edits log are parked next to the report, so the
+    new file is the baseline of a fresh review. The audio file is only read."""
+    if set(body) - {"audio", "check"} or not isinstance(body.get("audio", ""), str):
+        return 400, {"error": "body must contain audio (and optionally check)"}
+    output = song.get("output")
+    if output is None:
+        return 403, {"error": "這首歌的報告沒有指定 LRC 輸出位置，無法寫回", "code": "no_output_path"}
+    audio_value = song.get("audio_path") or ""
+    if not audio_value or not _path_is_file(audio_value):
+        return 403, {"error": "找不到這首歌的音檔", "code": "audio_missing"}
+    targets = lyrics_tag_export.candidates(pathlib.Path(audio_value))
+    if body.get("audio"):
+        targets = [item for item in targets if item.name == body["audio"]]
+        if not targets:
+            return 400, {"error": "audio is not one of this song's audio files"}
+    chosen = text = None
+    for item in targets:
+        try:
+            found = lyrics_tag_export.read_lyrics(item)
+        except (lyrics_tag_export.ExportError, OSError):
+            continue
+        if found and found.strip():
+            chosen, text = item, found
+            break
+    if chosen is None:
+        return 422, {"error": "音檔裡沒有內嵌歌詞，沒有寫入任何東西（no embedded lyrics; nothing was written）", "code": "no_embedded_lyrics"}
+    if not _SYNCED_TAG_RE.search(text):
+        return 422, {"error": "音檔內嵌的是沒有時間標籤的歌詞，不能當 LRC 重審，沒有寫入任何東西（embedded lyrics have no timestamps; nothing was written）", "code": "embedded_not_synced"}
+    data = _rollback_bytes(text)
+    try:
+        existing = output.read_bytes() if output.is_file() else None
+    except OSError as exc:
+        return 500, {"error": f"無法讀取現有的 LRC：{exc}"}
+    lines = lyrics_tag_export._line_count(text)
+    if body.get("check"):
+        return 200, {"audio": chosen.name, "lines": lines, "lrc_exists": existing is not None, "lrc_name": output.name, "unchanged": existing == data}
+    work_dir = report_dir.parent if report_dir.name.casefold() == "reports" else report_dir
+    started = time.monotonic()
+    timings = {}
+    archive = {"mode": "rollback", "to": str(output)}
+    try:
+        if existing is not None and existing != data:
+            backup = output.with_name(output.name + ".pre-rollback-" + _sha256_bytes(existing)[:8] + ".bak")
+            if not backup.exists():
+                stage = _stage_bytes(backup, existing)
+                os.replace(stage, backup)
+            archive["backup"] = str(backup)
+        if existing != data:
+            stage = _stage_bytes(output, data)
+            for attempt in range(3):
+                try:
+                    os.replace(stage, output)
+                    stage = None
+                    break
+                except PermissionError:
+                    if attempt < 2:
+                        threading.Event().wait(0.2)
+            if stage is not None:
+                stage.unlink(missing_ok=True)
+                _export_log(work_dir, song.get("song"), "rollback-failed", archive, "LRC locked", timings, started)
+                return 423, {"error": "LRC 檔案被其他程式鎖住（請關閉播放器）再試一次 (LRC file is locked; close the player, then try again)"}
+        parked = []
+        for sidecar in review_artifact_paths(pathlib.Path(song["report"])):
+            name = _park_sidecar(sidecar)
+            if name:
+                parked.append(name)
+    except OSError as exc:
+        _export_log(work_dir, song.get("song"), "rollback-failed", archive, f"{type(exc).__name__}: {exc}", timings, started)
+        return 500, {"error": f"還原失敗：{exc}"}
+    timings["write"] = round((time.monotonic() - started) * 1000)
+    result = {"audio": chosen.name, "lines": lines, "unchanged": existing == data, "lrc_name": output.name, "backup": pathlib.Path(archive["backup"]).name if archive.get("backup") else None,
+              "parked": parked, "timings": timings, "_log": (work_dir, song.get("song"), archive)}
+    return 200, result
+
+
 def _free_slot(cs, prev, nxt, neighbours, limit):
     """Nearest free time for a line whose time equals a neighbour's: between its neighbours when there is room (order kept),
     otherwise just beyond the farther neighbour, away from the nearer one."""
@@ -3484,17 +3582,33 @@ class ReviewStore:
     def _title(song):
         return pathlib.PureWindowsPath(song.get("audio_path") or song["report"]).stem
 
-    def _promote_flagged(self, index):
+    def list_hidden(self, index):
+        """A checklist-hidden song the reviewer brought back (a rollback): listed now and for the server's lifetime (pinned like an imported song).
+        Returns its listed number. Caller holds the lock."""
+        song = self.cached_song(index)
+        key = review_checklist.audio_key(song.get("audio_path")) if song else None
+        if key is not None:
+            self._pinned.add(key)
+        self._promote_flagged(index, flagged=False)
+        return next(i for i, item in enumerate(self.songs) if item["report"] == song["report"])
+
+    def _promote_flagged(self, index, flagged=True):
         """A phone just flagged a song the checklist hides: move it into the list now (caller holds the lock) and bump, so open pages reload.
-        Its slot in ``hidden_songs`` becomes a tombstone (None), so the numbers other hidden songs were looked up under stay valid until the next rebuild."""
+        Its slot in ``hidden_songs`` becomes a tombstone (None), so the numbers other hidden songs were looked up under stay valid until the next rebuild.
+        ``flagged=False``: the song is listed for another reason (a rollback), so the banner does not name it as phone-flagged."""
         slot = index - HIDDEN_INDEX_BASE
         song = self.hidden_songs[slot]
         hidden = list(self.hidden_songs)  # replaced, never edited in place
         hidden[slot] = None
         self.hidden_songs = hidden
         self.songs = sorted(self.songs + [song], key=lambda item: pathlib.Path(item["report"]).name.casefold())
-        self._flagged_titles = self._flagged_titles + [self._title(song)]
-        self._render_notice()
+        if flagged:
+            self._flagged_titles = self._flagged_titles + [self._title(song)]
+            self._render_notice()
+        elif self._notice_parts is not None:  # the counts of the banner move with the song: one more listed, one less hidden
+            names, kept, hidden_count, tail, tail_banner = self._notice_parts
+            self._notice_parts = (names, kept + 1, hidden_count - 1, tail, tail_banner)
+            self._render_notice()
         for key in _song_files(song):  # only this song's own files join the baseline: a checklist edit or a new report that arrived before the flag is still seen by the next poll
             try:
                 info = pathlib.Path(key).stat()
@@ -3781,6 +3895,26 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                     payload["checklist_hidden"] = self.server.store.hidden_count()
             self._json(200, payload)
             return
+        if parsed.path == "/api/find":  # the song finder: every song by name, the checklist-hidden ones included (an empty query lists only those)
+            if not self._token_header_ok():
+                self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
+                return
+            wanted = urllib.parse.parse_qs(parsed.query).get("q", [""])[0].strip().casefold()
+            store = self.server.store
+            found = []
+            with store.lock:
+                songs, numbers = store.lookup_pool()
+                for song, number in zip(songs, numbers):
+                    if not wanted and number < HIDDEN_INDEX_BASE:
+                        continue
+                    if wanted and wanted not in (str(song.get("song", "")) + " " + store._title(song)).casefold():
+                        continue
+                    found.append({"index": number, "song": song["song"], "report": song["report"], "hidden": number >= HIDDEN_INDEX_BASE, "read_only_reason": song.get("read_only_reason")})
+                    if len(found) >= 30:
+                        break
+                hidden_total = store.hidden_count()
+            self._json(200, {"songs": found, "hidden_total": hidden_total})
+            return
         match = re.fullmatch(r"/api/song/(\d+)", parsed.path)
         if match:
             if not self._token_header_ok():
@@ -3919,7 +4053,7 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/admin/shutdown":
             self._shutdown()
             return
-        match = re.fullmatch(r"/api/song/(\d+)/(save|decision|export|romaji|convert|flag|flag-resolve)", parsed.path)
+        match = re.fullmatch(r"/api/song/(\d+)/(save|decision|export|rollback|romaji|convert|flag|flag-resolve)", parsed.path)
         cancel = re.fullmatch(r"/api/jobs/([A-Za-z0-9_]+)/cancel", parsed.path)
         local_only = cancel or parsed.path in self._IMPORT_POSTS or parsed.path in self._LOCAL_ONLY_POSTS
         if not match and not local_only:
@@ -3985,10 +4119,10 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
             # A page loaded before a hot update sends no song_id at all and cannot show an error for a decision (it only logs to
             # its console), so a decision without one is still recorded (an append-only log); a romaji or export is refused with
             # a message that page shows as it is.
-            if "song_id" not in body and match.group(2) in ("romaji", "export"):
+            if "song_id" not in body and match.group(2) in ("romaji", "export", "rollback"):
                 self._json(409, {"error": PAGE_OUTDATED_MESSAGE, "page_outdated": True})
                 return
-            if "song_id" in body or match.group(2) in ("romaji", "export"):
+            if "song_id" in body or match.group(2) in ("romaji", "export", "rollback"):
                 if not _same_report(body.get("song_id"), song["report"]):
                     self._json(409, {"error": "歌曲清單已變動，這個操作沒有寫入任何東西，請重新載入頁面（the song list changed; nothing was written）", "song_changed": True})
                     return
@@ -4023,6 +4157,21 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
                         result["other_changes"] = True
                     _export_log(work_dir, song_name, "ok", archive, "", result["timings"], 0)
                     store.update_export_status(active=False)
+                self._json(status, result)
+                return
+            if match.group(2) == "rollback":
+                store = self.server.store
+                status, result = _rollback_song(song, body, store.report_dir, store)
+                if status == 200 and not body.get("check"):
+                    work_dir, song_name, archive = result.pop("_log")
+                    index = int(match.group(1))
+                    if index >= HIDDEN_INDEX_BASE:
+                        index = store.list_hidden(index)  # a song the checklist hid joins the list now (and stays after a rebuild)
+                    store.refresh_song(index)
+                    result["index"] = index
+                    result["generation"] = store.generation
+                    result["song"] = _public_song(store.cached_song(index), store.read_only)
+                    _export_log(work_dir, song_name, "rollback", archive, "unchanged" if result["unchanged"] else "", result["timings"], 0)
                 self._json(status, result)
                 return
             status, result = (_convert_song if match.group(2) == "convert" else _save_song)(song, body)
@@ -4222,6 +4371,7 @@ def default_port():
 class ReviewHTTPServer(http.server.ThreadingHTTPServer):
     """A busy port must really fail: on Windows SO_REUSEADDR lets a second server bind a port the first still answers on."""
     allow_reuse_address = False
+    request_queue_size = 128  # the default 5 refuses connections when a reverse proxy (tailscale serve over HTTP/2) opens ~40 backend connections at once: a 502 per refused one
 
     def server_bind(self):
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
