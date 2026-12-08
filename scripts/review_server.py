@@ -1948,6 +1948,49 @@ def _restore_lrc(output, original):
     return False
 
 
+def _backup_bytes(source, data):
+    """Create or reuse a byte-identical rollback backup without overwriting a collision."""
+    digest = _sha256_bytes(data)
+    prefix = source.name + ".pre-rollback-"
+
+    def reserve(target):
+        descriptor = None
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            descriptor = os.open(str(target), flags, 0o666)
+        except FileExistsError:
+            try:
+                existing = target.read_bytes()
+            except FileNotFoundError:
+                return None
+            return (target, False) if existing == data else None
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                descriptor = None
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            if descriptor is not None:
+                os.close(descriptor)
+            target.unlink(missing_ok=True)
+            raise
+        return target, True
+
+    for target in (source.with_name(prefix + digest[:8] + ".bak"),
+                   source.with_name(prefix + digest + ".bak")):
+        result = reserve(target)
+        if result is not None:
+            return result
+    suffix = 2
+    while True:
+        target = source.with_name(prefix + digest + f"-{suffix}.bak")
+        result = reserve(target)
+        if result is not None:
+            return result
+        suffix += 1
+
+
 def _write_deleted_fallback(edits_path, lrc_name, records):
     """Best effort: append the deleted lines to <stem>.review-deleted-fallback.jsonl beside the edit log."""
     path = edits_path.with_name(edits_path.name[:-len(".review-edits.json")] + ".review-deleted-fallback.jsonl")
@@ -2109,15 +2152,20 @@ def _rollback_bytes(text):
 
 
 def _park_sidecar(path):
-    """Move a review sidecar (auto baseline, edits log) aside as ``<name>.pre-rollback-<sha8>.bak``; its record is kept, never deleted. Returns the new name or None."""
+    """Park a review sidecar only after its exact bytes exist in a collision-safe backup."""
     if not path.is_file():
         return None
-    target = path.with_name(path.name + ".pre-rollback-" + _sha256_bytes(path.read_bytes())[:8] + ".bak")
-    if target.exists():
-        path.unlink()  # the same bytes are already parked
-    else:
-        os.replace(path, target)
-    return target.name
+    data = path.read_bytes()
+    target, created = _backup_bytes(path, data)
+    try:
+        if path.read_bytes() != data:
+            raise OSError("sidecar changed while its rollback backup was being created")
+        path.unlink()
+    except Exception:
+        if created:
+            target.unlink(missing_ok=True)
+        raise
+    return target, created
 
 
 def _rollback_song(song, body, report_dir, store=None):
@@ -2172,20 +2220,13 @@ def _rollback_song(song, body, report_dir, store=None):
         marker_stage = _stage_bytes(marker, (json.dumps(marker_data, ensure_ascii=False) + "\n").encode("utf-8"))
         output_stage = _stage_bytes(output, data) if existing != data else None
         backup = None
-        backup_stage = None
         backup_created = False
-        if existing is not None and existing != data:
-            backup = output.with_name(output.name + ".pre-rollback-" + _sha256_bytes(existing)[:8] + ".bak")
-            if not backup.exists():
-                backup_stage = _stage_bytes(backup, existing)
-            archive["backup"] = str(backup)
         parked = []
         try:
             changes_started = True
-            if backup_stage is not None:
-                os.replace(backup_stage, backup)
-                backup_stage = None
-                backup_created = True
+            if existing is not None and existing != data:
+                backup, backup_created = _backup_bytes(output, existing)
+                archive["backup"] = str(backup)
             os.replace(marker_stage, marker)
             marker_stage = None
             if output_stage is not None:
@@ -2194,10 +2235,10 @@ def _rollback_song(song, body, report_dir, store=None):
             for sidecar in review_artifact_paths(pathlib.Path(song["report"])):
                 if not sidecar.is_file():
                     continue
-                target = sidecar.with_name(sidecar.name + ".pre-rollback-" + _sha256_bytes(sidecar.read_bytes())[:8] + ".bak")
-                existed = target.exists()
-                if _park_sidecar(sidecar):
-                    parked.append((sidecar, target, not existed))
+                parked_result = _park_sidecar(sidecar)
+                if parked_result is not None:
+                    target, target_created = parked_result
+                    parked.append((sidecar, target, target_created))
         except Exception:
             restored = True
             for sidecar, target, target_created in reversed(parked):
@@ -2228,13 +2269,11 @@ def _rollback_song(song, body, report_dir, store=None):
                     restored = False
             if output_stage is not None:
                 output_stage.unlink(missing_ok=True)
-            if backup_stage is not None:
-                backup_stage.unlink(missing_ok=True)
             if marker_stage is not None:
                 marker_stage.unlink(missing_ok=True)
             raise RuntimeError("rollback restored all files; nothing changed") if restored else RuntimeError("rollback recovery incomplete; inspect the affected files")
     except Exception as exc:
-        for stage in (locals().get("marker_stage"), locals().get("output_stage"), locals().get("backup_stage")):
+        for stage in (locals().get("marker_stage"), locals().get("output_stage")):
             if stage is not None:
                 stage.unlink(missing_ok=True)
         message = f"rollback failed: {exc}" if changes_started else f"rollback failed; nothing changed: {exc}"

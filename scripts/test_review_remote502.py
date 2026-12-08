@@ -150,16 +150,20 @@ class RollbackTests(RollbackBase):
         audio = self.flac("A", "song", LRC_TEXT)
         old = b"[00:01.00]one\n[00:02.50]two (edited)\n"
         _report, output = self.report_for(audio, "song", old)
+        legacy = output.with_name(output.name + ".pre-rollback-" + hashlib.sha256(old).hexdigest()[:8] + ".bak")
+        stale = b"stale legacy backup bytes"
+        legacy.write_bytes(stale)
         self.serve(self.store())
         status, result = self.rollback()
         self.assertEqual(status, 200, result)
-        backup = output.with_name(output.name + ".pre-rollback-" + hashlib.sha256(old).hexdigest()[:8] + ".bak")
+        backup = output.with_name(output.name + ".pre-rollback-" + hashlib.sha256(old).hexdigest() + ".bak")
         self.assertEqual(result["backup"], backup.name)
         self.assertEqual(backup.read_bytes(), old)
+        self.assertEqual(legacy.read_bytes(), stale)
         self.assertEqual(output.read_bytes(), b"[00:01.00]one\n[00:02.50]two\n")
         status, again = self.rollback()
         self.assertEqual((status, again["unchanged"], again["backup"]), (200, True, None))
-        self.assertEqual(sorted(p.name for p in output.parent.glob("*.bak")), [backup.name])
+        self.assertEqual(sorted(p.name for p in output.parent.glob("*.bak")), sorted([backup.name, legacy.name]))
         status, check = self.rollback(check=True)
         self.assertTrue(check["unchanged"])
 
@@ -197,13 +201,43 @@ class RollbackTests(RollbackBase):
         self.assertTrue(review_server._rereview_path(renamed).is_file(), "the identity marker migrates beside the new report name")
         self.assertFalse(marker.exists())
 
+    def test_rollback_sidecar_collision_preserves_stale_target(self) -> None:
+        audio = self.flac("A", "song", LRC_TEXT)
+        report, output = self.report_for(audio, "song")
+        auto, edits = review_server.review_artifact_paths(report)
+        auto_bytes = b"old auto baseline bytes"
+        edits_bytes = b"old edits log bytes"
+        auto.write_bytes(auto_bytes)
+        edits.write_bytes(edits_bytes)
+        legacy = auto.with_name(auto.name + ".pre-rollback-" + hashlib.sha256(auto_bytes).hexdigest()[:8] + ".bak")
+        stale = b"stale sidecar backup bytes"
+        legacy.write_bytes(stale)
+        self.serve(self.store())
+        status, result = self.rollback()
+        self.assertEqual(status, 200, result)
+        auto_backup = auto.with_name(auto.name + ".pre-rollback-" + hashlib.sha256(auto_bytes).hexdigest() + ".bak")
+        edits_backup = edits.with_name(edits.name + ".pre-rollback-" + hashlib.sha256(edits_bytes).hexdigest()[:8] + ".bak")
+        self.assertFalse(auto.exists() or edits.exists())
+        self.assertEqual(auto_backup.read_bytes(), auto_bytes)
+        self.assertEqual(edits_backup.read_bytes(), edits_bytes)
+        self.assertEqual(legacy.read_bytes(), stale)
+        self.assertEqual(result["parked"], [auto_backup.name, edits_backup.name])
+        self.assertEqual(output.read_bytes(), b"[00:01.00]one\n[00:02.50]two\n")
+
     def test_rollback_failure_at_sidecar_move_restores_every_file(self) -> None:
         audio = self.flac("A", "song", LRC_TEXT)
         report, output = self.report_for(audio, "song", b"[00:01.00]old\n")
         auto, edits = review_server.review_artifact_paths(report)
-        auto.write_bytes(b"old auto")
-        edits.write_bytes(b"old edits")
-        before = {path: path.read_bytes() for path in (output, auto, edits)}
+        auto_bytes = b"old auto"
+        edits_bytes = b"old edits"
+        auto.write_bytes(auto_bytes)
+        edits.write_bytes(edits_bytes)
+        legacy = auto.with_name(auto.name + ".pre-rollback-" + hashlib.sha256(auto_bytes).hexdigest()[:8] + ".bak")
+        stale = b"stale legacy sidecar backup"
+        legacy.write_bytes(stale)
+        before = {path: path.read_bytes() for path in (output, auto, edits, legacy)}
+        auto_full_backup = auto.with_name(auto.name + ".pre-rollback-" + hashlib.sha256(auto_bytes).hexdigest() + ".bak")
+        lrc_backup = output.with_name(output.name + ".pre-rollback-" + hashlib.sha256(before[output]).hexdigest() + ".bak")
         self.serve(self.store())
         original = review_server._park_sidecar
         calls = 0
@@ -218,8 +252,12 @@ class RollbackTests(RollbackBase):
         self.assertEqual(status, 500)
         self.assertIn("nothing changed", result["error"])
         self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertEqual(legacy.read_bytes(), stale)
+        self.assertFalse(auto_full_backup.exists(), "the newly created sidecar backup is consumed during compensation")
+        self.assertFalse(lrc_backup.exists(), "the newly created LRC backup is removed during compensation")
         self.assertFalse(review_server._rereview_path(report).exists())
         self.assertFalse(list(output.parent.glob("*.stage")))
+        self.assertFalse(list(report.parent.glob("*.stage")))
 
     def test_rollback_marker_write_failure_changes_nothing(self) -> None:
         audio = self.flac("A", "song", LRC_TEXT)
