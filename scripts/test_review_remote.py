@@ -648,6 +648,526 @@ class LookupTests(RemoteServerBase):
         self.assertEqual((status, json.loads(data)["code"]), (404, "lrc_missing"))
 
 
+class BenchmarkLeakTests(RemoteServerBase):
+    """A report whose LRC is a test/benchmark artifact away from its audio must not be served as the song's lyrics (REVIEW-BENCHLEAK)."""
+
+    def make_song(self, name, output_folder="scripts", sidecar=None):
+        music = self.root / "Music" / "TUYU"
+        music.mkdir(parents=True, exist_ok=True)
+        folder = self.root / output_folder
+        folder.mkdir(parents=True, exist_ok=True)
+        audio = music / f"{name}.flac"
+        audio.write_bytes(b"0123456789")
+        leaked = folder / "rain_auto_selection_benchmark.lrc"
+        leaked.write_bytes(b"[00:01.00]leaked benchmark line\n[00:02.00]second\n")
+        if sidecar is not None:
+            (music / f"{name}.lrc").write_bytes(sidecar)
+        assignments = [{"entry": n, "lrc_tag": f"[00:0{n}.00]", "review_required": True, "verification_status": "review-required",
+                        "candidates": [{"time": n + 0.4, "source": "ctc", "score": .9}]} for n in (1, 2)]
+        report = self.root / f"{name}.align-report.json"
+        report.write_text(json.dumps({"audio_path": str(audio), "ctc_audio_path": str(audio), "output_path": str(leaked), "display_lines": 2,
+                                      "timing_entries": 2, "duration_seconds": 10.0, "assignments": assignments}), encoding="utf-8")
+        self.server.store = review_server.ReviewStore(self.root, [report])
+        return audio, leaked, report
+
+    def lookup(self, name):
+        return self.request("GET", "/api/remote/lookup?file=" + name.replace(" ", "%20") + ".flac", host=REMOTE, token=self.server.remote_token, headers=PROXY)
+
+    def test_benchmark_output_without_a_sidecar_is_not_served(self) -> None:
+        _audio, leaked, _report = self.make_song("01. rain")
+        before = leaked.read_bytes()
+        status, _h, data = self.lookup("01. rain")
+        self.assertEqual((status, json.loads(data)["code"]), (404, "lrc_missing"))
+        detail = json.loads(self.as_local("GET", "/api/song/0")[2])
+        self.assertEqual((detail["output_path"], detail["read_only"]), ("", True))
+        self.assertEqual(leaked.read_bytes(), before, "the benchmark file is never touched")
+
+    def test_a_sidecar_beside_the_audio_wins_over_a_foreign_output(self) -> None:
+        sidecar = b"[00:01.00]reviewed one\n[00:02.00]reviewed two\n"
+        audio, leaked, _report = self.make_song("01. rain", sidecar=sidecar)
+        status, _h, data = self.lookup("01. rain")
+        self.assertEqual(status, 200)
+        self.assertIn("reviewed one", json.loads(data)["lrc_text"])
+        self.assertNotIn("leaked", json.loads(data)["lrc_text"])
+        self.assertEqual(Path(json.loads(self.as_local("GET", "/api/song/0")[2])["output_path"]), audio.with_suffix(".lrc"))
+
+    def test_relocated_rule(self) -> None:
+        audio = self.root / "Music" / "a.flac"
+        foreign = self.root / "scripts" / "bench.lrc"
+        foreign.parent.mkdir()
+        audio.parent.mkdir()
+        audio.write_bytes(b"x")
+        foreign.write_bytes(b"[00:01.00]x\n")
+        report = {"audio_path": str(audio), "output_path": str(foreign)}
+        self.assertEqual(review_server._relocated(report)["output_path"], "")
+        self.assertEqual(review_server._relocated(report)["review_output_rejected"], str(foreign))
+        self.assertEqual(review_server._relocated(report, self.root / "scripts")["output_path"], str(foreign), "the folder the user opened keeps its LRC")
+        beside = audio.with_suffix(".lrc")
+        beside.write_bytes(b"[00:01.00]y\n")
+        self.assertEqual(review_server._relocated(report)["output_path"], str(beside))
+        same = {"audio_path": str(audio), "output_path": str(beside)}
+        self.assertIs(review_server._relocated(same), same, "an LRC beside its audio is left alone")
+
+    def make_report(self, audio, output, name="song"):
+        assignments = [{"entry": n, "lrc_tag": f"[00:0{n}.00]", "review_required": True, "verification_status": "review-required",
+                        "candidates": [{"time": n + 0.4, "source": "ctc", "score": .9}]} for n in (1, 2)]
+        report = self.root / f"{name}.align-report.json"
+        report.write_text(json.dumps({"audio_path": str(audio), "ctc_audio_path": str(audio), "output_path": str(output), "display_lines": 2,
+                                      "timing_entries": 2, "duration_seconds": 10.0, "assignments": assignments}), encoding="utf-8")
+        return report
+
+    def test_an_lrc_bk_output_stays_excluded_when_a_sidecar_replaces_it(self) -> None:
+        music = self.root / "Music" / "Album"
+        backup = music / "LRC bk"
+        backup.mkdir(parents=True)
+        audio = music / "song.flac"
+        audio.write_bytes(b"0123456789")
+        (music / "song.lrc").write_bytes(b"[00:01.00]real\n[00:02.00]two\n")
+        (backup / "song.lrc").write_bytes(b"[00:01.00]old\n[00:02.00]two\n")
+        reports = self.root / "excluded-reports"
+        reports.mkdir()
+        report = reports / "song.align-report.json"
+        report.write_text(json.dumps({"audio_path": str(audio), "output_path": str(backup / "song.lrc")}), encoding="utf-8")
+        found, excluded = review_server._report_files([], reports, anchors={})
+        self.assertEqual(([item.name for item in found], [item.name for item in excluded]), ([], [report.name]))
+
+    def test_a_benchmark_report_is_not_a_second_song_beside_the_real_report_of_the_same_audio(self) -> None:
+        music = self.root / "Music"
+        bench = self.root / "scripts"
+        music.mkdir()
+        bench.mkdir()
+        audio = music / "a.flac"
+        audio.write_bytes(b"0123456789")
+        sidecar = music / "a.lrc"
+        sidecar.write_bytes(b"[00:01.00]one\n[00:02.00]two\n")
+        foreign = bench / "a_benchmark.lrc"
+        foreign.write_bytes(b"[00:01.00]one\n[00:02.00]two\n")
+        reports = self.root / "dup-reports"
+        reports.mkdir()
+        for name, output in (("a--bench", foreign), ("a--real", sidecar)):
+            (reports / f"{name}.align-report.json").write_text(json.dumps({"audio_path": str(audio), "output_path": str(output)}), encoding="utf-8")
+        anchors = {}
+        found, excluded = review_server._report_files([], reports, anchors=anchors)
+        self.assertEqual(([item.name for item in found], excluded), (["a--real.align-report.json"], []))
+        # the benchmark report alone keeps the current behaviour: the sidecar when there is one, else lrc_missing
+        only = self.root / "only-reports"
+        only.mkdir()
+        (only / "a--bench.align-report.json").write_text(json.dumps({"audio_path": str(audio), "output_path": str(foreign)}), encoding="utf-8")
+        found, _excluded = review_server._report_files([], only)
+        self.assertEqual([item.name for item in found], ["a--bench.align-report.json"])
+        store = review_server.ReviewStore(only, [], scan_report_dir=True)
+        self.assertEqual(Path(store.song(0)["output_path"]).resolve(), sidecar.resolve())
+        sidecar.unlink()
+        store = review_server.ReviewStore(only, [], scan_report_dir=True)
+        self.assertEqual(store.song(0)["output_path"], "")
+
+    def make_bench_and_real(self, with_real=True):
+        music = self.root / "Music"
+        bench = self.root / "scripts"
+        music.mkdir()
+        bench.mkdir()
+        audio = music / "a.flac"
+        audio.write_bytes(b"0123456789")
+        sidecar = music / "a.lrc"
+        sidecar.write_bytes(b"[00:01.00]one\n[00:02.00]two\n")
+        foreign = bench / "a_benchmark.lrc"
+        foreign.write_bytes(b"[00:01.00]bench\n[00:02.00]bench\n")
+        reports = self.root / "pair-reports"
+        reports.mkdir()
+        for name, output in (("a--bench", foreign), ("a--real", sidecar)):
+            if name == "a--real" and not with_real:
+                continue
+            (reports / f"{name}.align-report.json").write_text(
+                json.dumps({"audio_path": str(audio), "output_path": str(output), "assignments": []}), encoding="utf-8")
+        return audio, sidecar, music, reports
+
+    def test_a_foreign_output_report_is_never_a_second_song_in_any_open_mode(self) -> None:
+        audio, sidecar, music, reports = self.make_bench_and_real()
+        modes = {"scan": [], "flac": [audio], "sidecar": [sidecar], "folder": [music]}
+        for mode, targets in modes.items():
+            with self.subTest(mode=mode):
+                found, _excluded = review_server._report_files(targets, reports, scan_report_dir=not targets, anchors={})
+                self.assertEqual([item.name for item in found], ["a--real.align-report.json"])
+                store = review_server.ReviewStore(reports, targets, scan_report_dir=not targets)
+                pool, _numbers = store.lookup_pool()
+                self.assertEqual([Path(song["report"]).name for song in pool], ["a--real.align-report.json"])
+                self.assertEqual(Path(pool[0]["output_path"]).resolve(), sidecar.resolve())
+        # the remote lookup sees exactly one song, the real one
+        self.server.store = review_server.ReviewStore(reports, [audio], scan_report_dir=False)
+        status, _h, data = self.lookup("a")
+        self.assertEqual(status, 200)
+        self.assertIn("one", json.loads(data)["lrc_text"])
+        self.assertNotIn("bench", json.loads(data)["lrc_text"])
+
+    def test_a_foreign_output_report_alone_keeps_the_current_behaviour_in_every_open_mode(self) -> None:
+        audio, sidecar, music, reports = self.make_bench_and_real(with_real=False)
+        for mode, targets in {"scan": [], "flac": [audio], "sidecar": [sidecar], "folder": [music]}.items():
+            with self.subTest(mode=mode):
+                found, _excluded = review_server._report_files(targets, reports, scan_report_dir=not targets, anchors={})
+                self.assertEqual([item.name for item in found], ["a--bench.align-report.json"])
+                store = review_server.ReviewStore(reports, targets, scan_report_dir=not targets)
+                self.assertEqual(Path(store.song(0)["output_path"]).resolve(), sidecar.resolve())
+
+    def write_report(self, reports, name, audio, output, mtime=None, duration=10.0):
+        path = reports / f"{name}.align-report.json"
+        data = {"audio_path": str(audio), "output_path": output if isinstance(output, str) else str(output), "assignments": []}
+        if duration is not None:  # None: an old report with no duration at all
+            data["duration_seconds"] = duration
+        path.write_text(json.dumps(data), encoding="utf-8")
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def open_modes(self, audio, sidecar, music):
+        return {"scan": [], "flac": [audio], "sidecar": [sidecar], "folder": [music]}
+
+    def listed(self, targets, reports):
+        found, _excluded = review_server._report_files(targets, reports, scan_report_dir=not targets, anchors={})
+        store = review_server.ReviewStore(reports, targets, scan_report_dir=not targets)
+        pool, _numbers = store.lookup_pool()
+        return [item.name for item in found], pool
+
+    def lookup_serves(self, reports, targets, stem, duration_ms=10000):
+        """(status, code | served lrc text) of the phone lookup over a store opened like this; the phone sends its duration unless duration_ms is None."""
+        self.server.store = review_server.ReviewStore(reports, targets, scan_report_dir=not targets)
+        status, _h, data = self.request("GET", "/api/remote/lookup?file=" + stem.replace(" ", "%20") + ".flac" + (f"&duration_ms={duration_ms}" if duration_ms is not None else ""),
+                                        host=REMOTE, token=self.server.remote_token, headers=PROXY)
+        payload = json.loads(data)
+        return status, payload.get("code") or payload["lrc_text"]
+
+    def test_f_a_moved_librarys_benchmark_report_is_the_anchored_files_own_report(self) -> None:
+        # claude-22-F1 / FIX6b (a): a report whose audio is gone reaches a current audio only through the opened file / sidecar / folder, and never onto a file
+        # another (benchmark) report names as its own audio; this shape (Old gone, bench = the current file) is the same one as two albums sharing a track name.
+        music = self.root.resolve() / "Music"
+        bench = self.root.resolve() / "scripts"
+        old = self.root.resolve() / "Old"
+        music.mkdir()
+        bench.mkdir()
+        audio = music / "a.flac"
+        audio.write_bytes(b"0123456789")
+        sidecar = music / "a.lrc"
+        sidecar.write_bytes(b"[00:01.00]one\n[00:02.00]two\n")
+        foreign = bench / "a_benchmark.lrc"
+        foreign.write_bytes(b"[00:01.00]bench\n")
+        reports = self.root.resolve() / "moved-reports"
+        reports.mkdir()
+        # aligned where the library used to be (Old no longer exists), then a benchmark run on the current file
+        self.write_report(reports, "a--real", old / "a.flac", old / "a.lrc", duration=200.0)  # FIX8: the gone track is another length, or the duration proves nothing
+        self.write_report(reports, "a--bench", audio, foreign)
+        for mode, targets in self.open_modes(audio, sidecar, music).items():
+            with self.subTest(mode=mode):
+                names, pool = self.listed(targets, reports)
+                served = {Path(song["report"]).name: song for song in pool}
+                if targets:  # the anchored file's own report only, bound to the sidecar and editable; the name-only report is never bound to it
+                    self.assertEqual(names, ["a--bench.align-report.json"])
+                    self.assertEqual(sorted(served), names)
+                else:  # scan mode: no anchor, so a moved report stays where it was aligned (unresolved), a lone benchmark report is bound to its sidecar
+                    self.assertEqual(names, ["a--bench.align-report.json", "a--real.align-report.json"])
+                    self.assertFalse(Path(served["a--real.align-report.json"]["output_path"]).is_file())
+                    self.assertEqual(served["a--real.align-report.json"]["read_only_reason"], "lrc-missing")
+                self.assertEqual(Path(served["a--bench.align-report.json"]["output_path"]).resolve(), sidecar.resolve())
+                self.assertNotEqual(Path(served["a--bench.align-report.json"]["output_path"]).resolve(), foreign.resolve())
+                self.assertEqual(self.lookup_serves(reports, targets, "a"), (200, "[00:01.00]one\n[00:02.00]two\n"))
+                if not targets:  # scan mode ties on the stem: only a matching duration narrows it to the alive song
+                    self.assertEqual(self.lookup_serves(reports, targets, "a", duration_ms=None), (409, "ambiguous"))
+                    self.assertEqual(self.lookup_serves(reports, targets, "a", duration_ms=60000), (409, "ambiguous"))
+
+    def test_i_an_owner_in_a_reports_subfolder_counts_in_every_open_mode(self) -> None:
+        # claude-27-F1: the owner set is the report set the listing is made from (subfolders, a dragged reports folder), not the top level of report_dir
+        audio, sidecar, music, reports = self.make_bench_and_real(with_real=False)
+        nested = self.root.resolve() / "pair-reports" / "lyricsee_20261007_traditional"
+        nested.mkdir()
+        self.write_report(nested, "a--real", audio, sidecar)
+        copied = self.root.resolve() / "other-reports"
+        copied.mkdir()
+        for mode, targets in self.open_modes(audio, sidecar, music).items():
+            with self.subTest(mode=mode):
+                names, pool = self.listed(targets, reports)
+                self.assertEqual(names, ["a--real.align-report.json"])
+                self.assertEqual([Path(song["report"]).name for song in pool], names)
+                self.assertEqual(self.lookup_serves(reports, targets, "a"), (200, "[00:01.00]one\n[00:02.00]two\n"))
+        # the reports folder is dragged and is not the server's report_dir
+        found, _excluded = review_server._report_files([reports], copied, scan_report_dir=False, anchors={})
+        self.assertEqual([item.name for item in found], ["a--real.align-report.json"])
+
+    def test_j_two_albums_with_one_track_name_never_share_a_report(self) -> None:
+        # claude-22-F1: album A (moved away, its audio and output gone) must not own or bind to album B's file of the same name
+        first = self.root.resolve() / "AlbumA_old"
+        second = self.root.resolve() / "AlbumB"
+        bench = self.root.resolve() / "scripts"
+        second.mkdir()
+        bench.mkdir()
+        audio = second / "01. Intro.flac"
+        audio.write_bytes(b"0123456789")
+        sidecar = second / "01. Intro.lrc"
+        sidecar.write_bytes(b"[00:01.00]B\n")
+        foreign = bench / "intro_bench.lrc"
+        foreign.write_bytes(b"[00:01.00]bench\n")
+        reports = self.root.resolve() / "albums-reports"
+        reports.mkdir()
+        self.write_report(reports, "intro--A-real", first / "01. Intro.flac", first / "01. Intro.lrc", duration=200.0)  # FIX8: the gone track is another length
+        self.write_report(reports, "intro--B-bench", audio, foreign)
+        for mode, targets in self.open_modes(audio, sidecar, second).items():
+            with self.subTest(mode=mode):
+                names, pool = self.listed(targets, reports)
+                served = {Path(song["report"]).name: song for song in pool}
+                self.assertIn("intro--B-bench.align-report.json", names)
+                self.assertEqual(Path(served["intro--B-bench.align-report.json"]["output_path"]).resolve(), sidecar.resolve())
+                if "intro--A-real.align-report.json" in served:
+                    self.assertNotEqual(Path(served["intro--A-real.align-report.json"]["output_path"] or ".").resolve(), sidecar.resolve())
+                if targets:
+                    self.assertEqual(names, ["intro--B-bench.align-report.json"])
+                self.assertEqual(self.lookup_serves(reports, targets, "01. Intro"), (200, "[00:01.00]B\n"))
+
+    def test_k_a_stale_path_benchmark_report_beside_a_current_owner_lists_only_the_owner(self) -> None:
+        # claude-27-F2: a benchmark report whose audio path is stale resolves (through the opened file / folder) to the owner's audio and is dropped
+        root = self.root.resolve()
+        music, scripts, reports = root / "Music", root / "scripts", root / "stale-reports"
+        for folder in (music, scripts, reports):
+            folder.mkdir()
+        audio, sidecar, bench = music / "a.flac", music / "a.lrc", scripts / "a_benchmark.lrc"
+        audio.write_bytes(b"0123456789")
+        sidecar.write_bytes(b"[00:01.00]one\n[00:02.00]two\n")
+        bench.write_bytes(b"[00:01.00]bench\n")
+        self.write_report(reports, "a--real", audio, sidecar)
+        self.write_report(reports, "a--bench", root / "Old" / "a.flac", bench, duration=200.0)  # FIX8: the gone track is another length
+        for mode, targets in self.open_modes(audio, sidecar, music).items():
+            with self.subTest(mode=mode):
+                names, pool = self.listed(targets, reports)
+                if targets:
+                    self.assertEqual(names, ["a--real.align-report.json"])
+                else:  # no anchor: the stale report stays where it was aligned, and the phone lookup still finds the one song whose audio exists
+                    self.assertEqual(names, ["a--bench.align-report.json", "a--real.align-report.json"])
+                served = {Path(song["report"]).name: song for song in pool}
+                self.assertEqual(Path(served["a--real.align-report.json"]["output_path"]).resolve(), sidecar.resolve())
+                self.assertEqual(self.lookup_serves(reports, targets, "a"), (200, "[00:01.00]one\n[00:02.00]two\n"))
+                if not targets:
+                    self.assertEqual(self.lookup_serves(reports, targets, "a", duration_ms=None), (409, "ambiguous"))
+
+    def test_m_a_moved_albums_track_never_gets_another_albums_lyrics(self) -> None:
+        # claude-27-F1: album A alive + album C moved (audio gone), one stem; the phone plays C's file: 409, never A's lyrics, unless its duration matches the alive song
+        root = self.root.resolve()
+        first, gone = root / "Music" / "AlbumA", root / "OldLib" / "AlbumC"
+        first.mkdir(parents=True)
+        reports = root / "probe-reports"
+        reports.mkdir()
+        (first / "01. Intro.flac").write_bytes(b"0123456789")
+        (first / "01. Intro.lrc").write_bytes(b"[00:01.00]ALBUM A\n")
+        self.write_report(reports, "intro--A", first / "01. Intro.flac", first / "01. Intro.lrc")
+        self.write_report(reports, "intro--C", gone / "01. Intro.flac", gone / "01. Intro.lrc", duration=200.0)  # FIX8: C is a different length from A
+        self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=None), (409, "ambiguous"))
+        self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=95000), (409, "ambiguous"))
+        self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=10500), (200, "[00:01.00]ALBUM A\n"))
+        self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=200000), (409, "ambiguous"))  # C's length: not A's
+        self.write_report(reports, "intro--C", gone / "01. Intro.flac", gone / "01. Intro.lrc", duration=10.0)  # same length as A: no proof either way
+        self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=10500), (409, "ambiguous"))
+
+    def album_pair(self, alive_duration, gone_duration):
+        """Album A alive + album C moved, one stem `01. Intro`; the reports' durations are the arguments (None: no duration in the report)."""
+        root = self.root.resolve()
+        first, gone = root / "Music" / "AlbumA", root / "OldLib" / "AlbumC"
+        first.mkdir(parents=True)
+        reports = root / "pair-probe-reports"
+        reports.mkdir()
+        (first / "01. Intro.flac").write_bytes(b"0123456789")
+        (first / "01. Intro.lrc").write_bytes(b"[00:01.00]ALBUM A\n")
+        self.write_report(reports, "intro--A", first / "01. Intro.flac", first / "01. Intro.lrc", duration=alive_duration)
+        self.write_report(reports, "intro--C", gone / "01. Intro.flac", gone / "01. Intro.lrc", duration=gone_duration)
+        return reports
+
+    def test_n_no_duration_on_the_alive_song_or_a_junk_request_duration_proves_nothing(self) -> None:
+        # claude-22-F1 / claude-27-F1: a report without (or with 0) duration_seconds never narrows to the alive song, whatever the phone sends
+        for label, alive_duration in (("missing", None), ("zero", 0.0)):
+            reports = self.album_pair(alive_duration, 215.0)
+            for duration_ms in (None, 0, -500, 1500, 215, 215000, "nan", "inf", "abc"):
+                with self.subTest(alive=label, duration_ms=duration_ms):
+                    self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=duration_ms), (409, "ambiguous"))
+            shutil.rmtree(reports.parent)
+
+    def test_o_a_junk_request_duration_never_narrows_even_when_the_alive_song_has_one(self) -> None:
+        # claude-22-F1: wanted_s must be positive; a 1 s alive report is within the tolerance of 0 / -500 ms, still 409; 1000 ms is the proof
+        reports = self.album_pair(1.0, 100.0)
+        for duration_ms in (None, 0, -500, "nan", "inf"):
+            with self.subTest(duration_ms=duration_ms):
+                self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=duration_ms), (409, "ambiguous"))
+        self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=1000), (200, "[00:01.00]ALBUM A\n"))
+
+    def test_p_same_length_tracks_give_no_proof(self) -> None:
+        # claude-27-F2: alive 215 s + gone 215 s (or within the tolerance): the phone's 215000 ms fits both, so 409; a gone track of another length, or with no duration, leaves the proof
+        for gone_duration, expected in ((215.0, (409, "ambiguous")), (216.5, (409, "ambiguous")), (100.0, (200, "[00:01.00]ALBUM A\n")), (None, (200, "[00:01.00]ALBUM A\n"))):
+            reports = self.album_pair(215.0, gone_duration)
+            with self.subTest(gone=gone_duration):
+                self.assertEqual(self.lookup_serves(reports, [], "01. Intro", duration_ms=215000), expected)
+            shutil.rmtree(reports.parent)
+
+    def test_l_the_song_identity_rule(self) -> None:
+        # the single rule behind every listing path: raw audio that exists; else only through an anchor, never onto another report's own audio
+        root = self.root.resolve()
+        music, old = root / "Music", root / "Old"
+        music.mkdir()
+        (music / "a.flac").write_bytes(b"0123456789")
+        (music / "b.flac").write_bytes(b"0123456789")
+        identity = review_server._song_identity
+        gone = {"audio_path": str(old / "a.flac"), "output_path": str(old / "a.lrc")}
+        self.assertEqual(identity({"audio_path": str(music / "a.flac")}, None), (music / "a.flac", "raw"))
+        self.assertEqual(identity(gone, None), (old / "a.flac", "gone"), "a bare name match with no anchor never resolves")
+        self.assertEqual(identity(gone, music, opened=music / "a.flac"), (music / "a.flac", "anchor"))
+        self.assertEqual(identity(gone, music, opened=music / "a.lrc"), (music / "a.flac", "anchor"), "the opened sidecar anchors its audio")
+        self.assertEqual(identity(gone, music, opened=music / "b.flac"), (old / "a.flac", "gone"), "an opened file that is not this audio nor its sidecar")
+        self.assertEqual(identity(gone, music), (music / "a.flac", "anchor"), "an opened folder holding the same-named audio")
+        self.assertEqual(identity(gone, music, claimed={review_server._folder_key(music / "a.flac")}), (old / "a.flac", "blocked"),
+                         "a file that another report names as its own audio is not taken by name")
+
+    def test_g_several_foreign_output_reports_of_one_audio_without_an_owner_list_only_the_newest(self) -> None:
+        music = self.root.resolve() / "Music"
+        bench = self.root.resolve() / "scripts"
+        music.mkdir()
+        bench.mkdir()
+        audio = music / "a.flac"
+        audio.write_bytes(b"0123456789")
+        sidecar = music / "a.lrc"
+        sidecar.write_bytes(b"[00:01.00]one\n")
+        reports = self.root.resolve() / "two-bench-reports"
+        reports.mkdir()
+        for number, name in enumerate(("b1", "b2")):
+            output = bench / f"a_{name}.lrc"
+            output.write_bytes(b"[00:01.00]bench\n")
+            self.write_report(reports, f"a--{name}", audio, output, mtime=1_700_000_000 + (1 - number) * 100)  # b1 is the newer one
+        for mode, targets in self.open_modes(audio, sidecar, music).items():
+            with self.subTest(mode=mode):
+                names, pool = self.listed(targets, reports)
+                self.assertEqual(names, ["a--b1.align-report.json"])
+                self.assertEqual([Path(song["report"]).name for song in pool], ["a--b1.align-report.json"])
+                self.assertEqual(Path(pool[0]["output_path"]).resolve(), sidecar.resolve())
+
+    def test_h_a_report_without_an_output_is_no_owner_and_hides_nothing(self) -> None:
+        music = self.root.resolve() / "Music"
+        bench = self.root.resolve() / "scripts"
+        music.mkdir()
+        bench.mkdir()
+        audio = music / "a.flac"
+        audio.write_bytes(b"0123456789")
+        sidecar = music / "a.lrc"
+        sidecar.write_bytes(b"[00:01.00]one\n")
+        foreign = bench / "a_b1.lrc"
+        foreign.write_bytes(b"[00:01.00]bench\n")
+        for label, empty in (("empty", ""),):
+            reports = self.root.resolve() / f"{label}-reports"
+            reports.mkdir()
+            self.write_report(reports, "a--b1", audio, foreign)
+            self.write_report(reports, "a--empty", audio, empty)
+            both = ["a--b1.align-report.json", "a--empty.align-report.json"]
+            expected = {"scan": both, "flac": both, "folder": both, "sidecar": ["a--b1.align-report.json"]}
+            for mode, targets in self.open_modes(audio, sidecar, music).items():
+                with self.subTest(label=label, mode=mode):
+                    names, pool = self.listed(targets, reports)
+                    self.assertEqual(names, expected[mode])
+                    self.assertEqual(sorted(Path(song["report"]).name for song in pool), expected[mode])
+        # a report with no output key at all is no owner either
+        reports = self.root.resolve() / "nokey-reports"
+        reports.mkdir()
+        self.write_report(reports, "a--b1", audio, foreign)
+        (reports / "a--nokey.align-report.json").write_text(json.dumps({"audio_path": str(audio), "assignments": []}), encoding="utf-8")
+        for mode, targets in self.open_modes(audio, sidecar, music).items():
+            with self.subTest(label="nokey", mode=mode):
+                names, _pool = self.listed(targets, reports)
+                self.assertIn("a--b1.align-report.json", names)
+
+    def test_an_lrc_beside_the_reports_original_audio_is_kept_when_the_audio_is_opened_from_a_copy(self) -> None:
+        original = self.root / "Music" / "Album"
+        copy = self.root / "Copy"
+        original.mkdir(parents=True)
+        copy.mkdir()
+        (original / "song.flac").write_bytes(b"0123456789")
+        (copy / "song.flac").write_bytes(b"0123456789")
+        lrc = original / "song.lrc"
+        lrc.write_bytes(b"[00:01.00]real\n[00:02.00]two\n")
+        moved = review_server._relocated({"audio_path": str(original / "song.flac"), "output_path": str(lrc)}, copy)
+        self.assertEqual(moved["audio_path"], str(copy / "song.flac"))
+        self.assertEqual(moved.get("output_path", str(lrc)), str(lrc))
+        self.assertNotIn("review_output_rejected", moved)
+
+    def test_a_save_keeps_the_lrc_of_the_folder_the_user_opened_editable(self) -> None:
+        music = self.root.resolve() / "Music"
+        lyrics = self.root.resolve() / "Lyrics"
+        music.mkdir()
+        lyrics.mkdir()
+        audio = music / "a.flac"
+        audio.write_bytes(b"0123456789")
+        lrc = lyrics / "a.lrc"
+        lrc.write_bytes(b"[00:01.00]one\n[00:02.00]two\n")
+        self.make_report(audio, lrc, "a")
+        self.server.store = review_server.ReviewStore(self.root, [lrc], scan_report_dir=False)
+        detail = json.loads(self.as_local("GET", "/api/song/0")[2])
+        self.assertEqual((Path(detail["output_path"]), detail["read_only"]), (lrc, False))
+        edits = [{"entry": 1, "cs": 150, "source": "manual", "nudge_cs": 10, "line_key": detail["rows"][0]["line_key"]}]
+        status, _h, data = self.as_local("POST", "/api/song/0/save", {"base_sha256": detail["base_sha256"], "edits": edits})
+        self.assertEqual(status, 200, data)
+        saved = json.loads(data)
+        self.assertEqual((Path(saved["output_path"]), saved["read_only"]), (lrc, False), "the saving page keeps an editable song")
+        self.assertIn(b"[00:01.50]one", lrc.read_bytes())
+
+    def _copy_song(self):
+        """A report aligned beside the original folder, the audio opened from a copy folder: the LRC beside the original audio is the song's own."""
+        original = self.root.resolve() / "Music" / "Album"
+        copy = self.root.resolve() / "Copy"
+        original.mkdir(parents=True)
+        copy.mkdir()
+        (original / "song.flac").write_bytes(b"0123456789")
+        (copy / "song.flac").write_bytes(b"0123456789")
+        lrc = original / "song.lrc"
+        lrc.write_bytes("[00:01.00]\u4f53\u4e00\n[00:02.00]two\n".encode("utf-8"))
+        self.make_report(original / "song.flac", lrc, "song")
+        self.server.store = review_server.ReviewStore(self.root, [copy / "song.flac"], scan_report_dir=False)
+        detail = json.loads(self.as_local("GET", "/api/song/0")[2])
+        self.assertEqual((Path(detail["output_path"]), detail["read_only"]), (lrc, False), "the first load keeps the LRC")
+        return lrc, detail
+
+    def test_a_save_on_a_song_opened_from_a_copy_keeps_the_original_lrc_editable(self) -> None:
+        lrc, detail = self._copy_song()
+        edits = [{"entry": 1, "cs": 150, "source": "manual", "nudge_cs": 10, "line_key": detail["rows"][0]["line_key"]}]
+        status, _h, data = self.as_local("POST", "/api/song/0/save", {"base_sha256": detail["base_sha256"], "edits": edits})
+        self.assertEqual(status, 200, data)
+        saved = json.loads(data)
+        self.assertEqual((Path(saved["output_path"]), saved["read_only"]), (lrc, False))
+        self.assertIn(b"[00:01.50]", lrc.read_bytes())
+        again = json.loads(self.as_local("GET", "/api/song/0")[2])
+        self.assertEqual((Path(again["output_path"]), again["read_only"]), (lrc, False))
+
+    def test_a_convert_on_a_song_opened_from_a_copy_keeps_the_original_lrc_editable(self) -> None:
+        lrc, detail = self._copy_song()
+        status, _h, data = self.as_local("POST", "/api/song/0/convert", {"base_sha256": detail["base_sha256"], "entries": [1], "lines": [], "headers": []})
+        self.assertEqual(status, 200, data)
+        converted = json.loads(data)
+        self.assertEqual((Path(converted["output_path"]), converted["read_only"]), (lrc, False))
+        self.assertIn(("\u9ad4\u4e00").encode("utf-8"), lrc.read_bytes())
+
+    def test_relocated_is_idempotent_for_the_copy_and_benchmark_shapes(self) -> None:
+        original = self.root / "Music" / "Album"
+        copy = self.root / "Copy"
+        scripts = self.root / "scripts"
+        for folder in (original, copy, scripts):
+            folder.mkdir(parents=True)
+        for folder in (original, copy):
+            (folder / "song.flac").write_bytes(b"x")
+        (original / "song.lrc").write_bytes(b"[00:01.00]a\n")
+        (scripts / "bench.lrc").write_bytes(b"[00:01.00]b\n")
+        for report, anchor in (({"audio_path": str(original / "song.flac"), "output_path": str(original / "song.lrc")}, copy),
+                               ({"audio_path": str(original / "song.flac"), "output_path": str(scripts / "bench.lrc")}, None),
+                               ({"audio_path": str(original / "song.flac"), "output_path": str(scripts / "bench.lrc")}, scripts)):
+            once = review_server._relocated(report, anchor)
+            self.assertEqual(review_server._relocated(once, anchor), once)
+            self.assertEqual(review_server._relocated(review_server._relocated(once, anchor), anchor), once)
+
+    def test_a_dragged_sidecar_finds_its_song_when_the_report_names_a_foreign_output(self) -> None:
+        audio, leaked, report = self.make_song("01. rain", sidecar=b"[00:01.00]reviewed one\n[00:02.00]two\n")
+        found, _excluded = review_server._report_files([audio.with_suffix(".lrc")], self.root, scan_report_dir=False)
+        self.assertEqual(found, [report])
+        anchors = {}
+        found, _excluded = review_server._report_files([leaked], self.root, scan_report_dir=False, anchors=anchors)
+        self.assertEqual((found, anchors), ([report], {report: leaked.parent.resolve()}), "a dragged benchmark file is a folder the user opened")
+
+
 class FlagTests(RemoteServerBase):
     def flag(self, body, remote=True, **kwargs):
         if remote:

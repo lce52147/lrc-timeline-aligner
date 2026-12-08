@@ -840,6 +840,27 @@ class BackupTests(unittest.TestCase):
         found = review_backup.collect_sources(self.reports, None, [], [])
         self.assertNotIn("Song L.lrc.orig-1234abcd.bak", {Path(key).name for key in found})
 
+    def test_a_foreign_output_is_backed_up_with_the_sidecar_the_review_page_serves(self) -> None:
+        audio = self.music / "01. rain.flac"
+        audio.write_bytes(b"x")
+        sidecar = self.music / "01. rain.lrc"
+        sidecar.write_bytes(b"[00:01.00]reviewed\n")
+        bench = self.reports.parent / "scripts" / "rain_benchmark.lrc"
+        bench.parent.mkdir()
+        bench.write_bytes(b"[00:01.00]bench\n")
+        bak = sidecar.with_name(sidecar.name + ".orig-1234abcd.bak")
+        bak.write_bytes(b"old")
+        (self.reports / "rain.align-report.json").write_text(json.dumps({"audio_path": str(audio), "output_path": str(bench)}), encoding="utf-8")
+        sources = {Path(key) for key in review_backup.collect_sources(self.reports, None, [], [])}
+        self.assertIn(sidecar, sources)
+        self.assertIn(bak, sources)
+        self.assertIn(bench, sources, "the raw output stays: the page edits it when the user opened its folder")
+        bench_bak = bench.with_name(bench.name + ".pre-s2tw-1234abcd.bak")
+        bench_bak.write_bytes(b"old")
+        sources = {Path(key) for key in review_backup.collect_sources(self.reports, None, [], [])}
+        self.assertIn(bench_bak, sources)
+        self.assertIn(bak, sources)
+
     @staticmethod
     def _long_tree(base: Path) -> Path:
         deep = base

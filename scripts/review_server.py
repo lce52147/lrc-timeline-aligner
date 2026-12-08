@@ -559,12 +559,63 @@ def _find_beside(names, folders):
     return None
 
 
+def _folder_key(path):
+    return os.path.normcase(os.path.normpath(str(path))).casefold()
+
+
+def _foreign_output(audio, output, anchor=None, original_audio=None):
+    """True when the report's LRC is not beside its audio (as opened or as aligned) nor in the folder the user opened: not the song's own lyrics."""
+    # Intended: when the user explicitly opens the benchmark LRC or its folder (the anchor), it counts as the song's own LRC and is editable.
+    folder = _folder_key(output.parent)
+    beside = [audio.parent] + ([original_audio.parent] if original_audio is not None else []) + ([anchor] if anchor is not None else [])
+    return all(folder != _folder_key(item) for item in beside)
+
+
+def _raw_foreign_output(data):
+    """True when the raw report's LRC is not in its audio's folder (a benchmark / test run's output), whatever anchor the user opened."""
+    audio_value = data.get("audio_path") if isinstance(data, dict) else None
+    output_value = data.get("output_path") if isinstance(data, dict) else None
+    if not (isinstance(audio_value, str) and audio_value and isinstance(output_value, str) and output_value):
+        return False
+    return _folder_key(pathlib.Path(output_value).parent) != _folder_key(pathlib.Path(audio_value).parent)
+
+
+def _raw_owner(data):
+    """True when the raw report's LRC is beside its audio and named: the report that owns the song's lyrics. No / empty output is not an owner."""
+    return isinstance(data, dict) and isinstance(data.get("output_path"), str) and bool(data["output_path"]) and not _raw_foreign_output(data) and         isinstance(data.get("audio_path"), str) and bool(data["audio_path"])
+
+
+def _song_identity(data, anchor=None, claimed=frozenset(), opened=None):
+    """``(file, how)``: the audio file a report is about, the same rule for an owner and a foreign-output report.
+
+    ``raw``: its own audio exists, that file. ``anchor``: its audio is gone and the file the user opened (``opened``: the FLAC or its sidecar) or the
+    folder they opened holds the same-named audio, and no foreign-output report names that file as its own audio (``claimed``): that file.
+    ``blocked``: such a file exists but is claimed. ``gone``: nothing found; a bare name match with no anchor never resolves."""
+    value = data.get("audio_path") if isinstance(data, dict) else None
+    if not (isinstance(value, str) and value):
+        return None, "gone"
+    audio = pathlib.Path(value)
+    if _path_is_file(audio):
+        return audio, "raw"
+    if anchor is not None:
+        moved = _relocated(data, anchor).get("audio_path")
+        if isinstance(moved, str) and moved and _folder_key(moved) != _folder_key(audio) and _folder_key(pathlib.Path(moved).parent) == _folder_key(anchor):
+            if opened is not None and _folder_key(pathlib.Path(moved).with_suffix("")) != _folder_key(pathlib.Path(opened).with_suffix("")):
+                return audio, "gone"  # not the opened file nor its sidecar
+            return (audio, "blocked") if _folder_key(moved) in claimed else (pathlib.Path(moved), "anchor")
+    return audio, "gone"
+
+
 def _relocated(report, anchor=None):
     """Bind a report to the FLAC/LRC where the user is reviewing, not where it was aligned.
 
     ``anchor`` is the folder the user opened (dragged folder, or the dragged file's folder);
     files there win. Otherwise a missing FLAC/LRC is looked up beside its partner.
     """
+    origin = report.get("review_relocated_from")
+    if isinstance(origin, dict):  # an already relocated report (save/convert rebuilds): start again from the raw one so the rule is idempotent
+        report = {key: value for key, value in report.items() if key not in ("review_relocated_from", "review_output_rejected")}
+        report.update(origin)
     audio_value = report.get("audio_path")
     output_value = report.get("output_path")
     audio = pathlib.Path(audio_value) if isinstance(audio_value, str) and audio_value else None
@@ -584,11 +635,19 @@ def _relocated(report, anchor=None):
         changed["audio_path"] = str(new_audio)
     if new_output is not None and output is not None and new_output != output:
         changed["output_path"] = str(new_output)
+    final_audio = new_audio or audio
+    final_output = new_output or output
+    if final_audio is not None and final_output is not None and _foreign_output(final_audio, final_output, anchor, audio):
+        # A report whose LRC lives away from its audio (an alignment benchmark / regression script's output, a test folder) is not the
+        # song's lyrics: serve the sidecar beside the audio when there is one, else no LRC (the embedded lyrics / "no PC lyrics" path).
+        sidecar = _find_beside([final_audio.stem + ".lrc"], [final_audio.parent])
+        changed["output_path"] = str(sidecar) if sidecar is not None else ""
+        changed["review_output_rejected"] = str(final_output)
     if not changed:
         return report
     moved = dict(report)
     moved.update(changed)
-    moved["review_relocated_from"] = {key: report.get(key) for key in changed}
+    moved["review_relocated_from"] = {key: report.get(key) for key in changed if key in report}
     return moved
 
 
@@ -634,30 +693,96 @@ class _ReportIndex:
         self.cache = cache if cache is not None else {}
         self._listing = None
         self._keys = {}
+        self._reset()
+
+    def _reset(self):
+        self._owners = None
+        self._claimed = None
+        self._identities = {}
 
     def load(self, report):
         if report not in self.cache:
             self.cache[report] = _load_report(report)
         return self.cache[report]
 
+    @staticmethod
+    def _reports_under(folder):
+        # Archived reports (archive_stale_reports.py) live under _archive/ and must stay hidden.
+        return sorted(
+            item for item in folder.rglob("*.align-report.json")
+            if not any(part.casefold() == "_archive" for part in item.relative_to(folder).parts[:-1])
+        )
+
     def listing(self):
         if self._listing is None:
-            self._listing = list(self.report_dir.glob("*.align-report.json"))
+            self._listing = self._reports_under(self.report_dir)
         return self._listing
 
-    def entries(self):
+    def include(self, reports):
+        """Add the reports of a folder the user opened to the set the owner / claim rules read (the same set the listing is made from)."""
+        known = set(self.listing())
+        added = [item for item in reports if item not in known]
+        if added:
+            self._listing = self._listing + added
+            self._reset()
+
+    def _owner_reports(self):
+        """``(report, parsed)`` of the reports whose LRC is named and beside their audio."""
+        if self._owners is None:
+            loaded = ((report, self.load(report)) for report in self.listing())
+            self._owners = [(report, data) for report, data in loaded if _raw_owner(data)]
+        return self._owners
+
+    def claimed(self):
+        """The audio files (casefolded) that a foreign-output report names as its own and that exist: no other report moves onto them by name."""
+        if self._claimed is None:
+            self._claimed = set()
+            for report in self.listing():
+                data = self.load(report)
+                if _raw_foreign_output(data) and _path_is_file(data["audio_path"]):
+                    self._claimed.add(_folder_key(data["audio_path"]))
+        return self._claimed
+
+    def identity(self, report, data, anchor=None, opened=None):
+        """``_song_identity`` of a listed report under one open target, parsed and checked once."""
+        key = (report, None if anchor is None else _folder_key(anchor), None if opened is None else _folder_key(opened))
+        if key not in self._identities:
+            self._identities[key] = _song_identity(data, anchor, self.claimed(), opened)
+        return self._identities[key]
+
+    def has_owner(self, report, data, anchor=None, opened=None):
+        """True when another report that owns its LRC is the same audio (judged by ``identity``, for both sides)."""
+        target, _how = self.identity(report, data, anchor, opened)
+        if target is None:
+            return False
+        key = _folder_key(target)
+        return any(
+            owner_report != report and _folder_key(self.identity(owner_report, owner, anchor, opened)[0] or "") == key
+            for owner_report, owner in self._owner_reports()
+        )
+
+    def entries(self, anchor=None, opened=None):
         """``(report, data, audio_casefold, output_casefold, names)`` for every parseable report."""
         for report in self.listing():
             data = self.load(report)
             if data is None:
                 yield report, None, None, None, None
                 continue
+            if _raw_foreign_output(data) and self.has_owner(report, data, anchor, opened):
+                continue  # a benchmark/test report of a song whose own report exists is never matched, by any key
             keys = self._keys.get(report)
             if keys is None:
+                output_key = (str(data.get("output_path", "")).casefold(),)
+                names = _names_of(data)
+                served = _relocated(data)
+                if "review_output_rejected" in served:
+                    # The page serves the sidecar, not the foreign output: a dragged sidecar finds the song too (the foreign file still matches as a folder the user opened).
+                    output_key += (str(served.get("output_path", "")).casefold(),)
+                    names |= _names_of(served)
                 keys = (
                     str(data.get("audio_path", "")).casefold(),
-                    str(data.get("output_path", "")).casefold(),
-                    _names_of(data),
+                    output_key,
+                    names,
                 )
                 self._keys[report] = keys
             yield (report, data) + keys
@@ -666,13 +791,20 @@ class _ReportIndex:
 def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, cache=None):
     found = []
     excluded = []
+    rejected = {}
+    owned = {}
+    served = {}
     index = _ReportIndex(report_dir, cache)
     targets = list(targets or [])
     if not targets and scan_report_dir:
         targets = [report_dir]
-    for raw in targets:
-        path = pathlib.Path(raw).expanduser().resolve()
+    resolved = [pathlib.Path(raw).expanduser().resolve() for raw in targets]
+    for path in resolved:
+        if path.is_dir():
+            index.include(index._reports_under(path))  # the owner / claim rules read every report the listing is made from
+    for path in resolved:
         anchor = None
+        opened = None
         if path.is_file() and path.name.endswith(".align-report.json"):
             candidates = [path]
         elif path.is_file():
@@ -680,34 +812,33 @@ def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, ca
             by_name = []
             target = str(path).casefold()
             target_name = path.name.casefold()
-            for report, data, audio_key, output_key, names in index.entries():
+            anchor = path.parent
+            opened = path
+            for report, data, audio_key, output_key, names in index.entries(anchor, opened):
                 if data is None:
                     if report not in excluded:
                         excluded.append(report)
                     continue
-                if target in (audio_key, output_key):
+                if target in (audio_key, *output_key):
                     candidates.append(report)
-                elif target_name in names:
+                elif target_name in names and index.identity(report, data, anchor, opened)[1] != "blocked":
                     by_name.append(report)
-            # A song moved after alignment is still the same song: match it by file name.
+            # A song moved after alignment is still the same song: match it by file name (never onto a file another report names as its own audio).
             candidates = candidates or _newest(by_name)
-            anchor = path.parent
         elif path.is_dir():
-            # Archived reports (archive_stale_reports.py) live under _archive/ and must stay hidden.
-            local_reports = sorted(
-                item for item in path.rglob("*.align-report.json")
-                if not any(part.casefold() == "_archive" for part in item.relative_to(path).parts[:-1])
-            )
+            local_reports = index._reports_under(path)
             anchor = None
             if local_reports:
-                candidates = local_reports
+                # the report-dir scan: a benchmark/test report of a song whose own report exists is not listed (judged by the same identity, no anchor)
+                candidates = [item for item in local_reports
+                              if not (_raw_foreign_output(index.load(item)) and index.has_owner(item, index.load(item)))]
             else:
                 anchor = path
                 prefix = str(path).casefold().rstrip("\\/") + "\\"
                 here = {item.name.casefold() for item in path.iterdir() if item.is_file()}
                 candidates = []
                 by_name = {}
-                for report, data, audio_key, _output_key, _names in index.entries():
+                for report, data, audio_key, _output_key, _names in index.entries(anchor):
                     if data is None:
                         if report not in excluded:
                             excluded.append(report)
@@ -718,7 +849,7 @@ def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, ca
                         # Songs moved into this folder after alignment: match by file name.
                         audio_value = data.get("audio_path")
                         audio_name = pathlib.PureWindowsPath(audio_value).name.casefold() if isinstance(audio_value, str) else ""
-                        if audio_name and audio_name in here:
+                        if audio_name and audio_name in here and index.identity(report, data, anchor)[1] != "blocked":
                             by_name.setdefault(audio_name, []).append(report)
                 for group in by_name.values():
                     candidates.extend(_newest(group))
@@ -737,8 +868,12 @@ def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, ca
                 if report not in excluded:
                     excluded.append(report)
                 continue
-            data = _relocated(data, anchor)
-            paths = (report, data.get("audio_path", ""), data.get("output_path", ""))
+            foreign = _raw_foreign_output(data)
+            owner = _raw_owner(data)
+            identity, how = index.identity(report, data, anchor, opened)
+            audio_key = _folder_key(identity) if identity is not None else ""
+            data = _relocated(data, None if how == "blocked" else anchor)
+            paths = (report, data.get("audio_path", ""), data.get("output_path", ""), data.get("review_output_rejected", ""))
             if not report.is_file():
                 continue
             if any(_path_is_excluded(item) for item in paths):
@@ -746,8 +881,39 @@ def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, ca
                     excluded.append(report)
             elif report not in found:
                 found.append(report)
-                if anchors is not None and anchor is not None:
+                if foreign or owner:
+                    (rejected if foreign else owned).setdefault(audio_key, []).append(report)
+                    if isinstance(data.get("output_path"), str) and data["output_path"]:
+                        served[report] = (foreign, _folder_key(data["output_path"]))
+                if anchors is not None and anchor is not None and how != "blocked":
                     anchors[report] = anchor
+    # A report whose raw output lies away from its audio (benchmark/test run) is not a second song when another report of the same audio owns its LRC
+    # (named output beside the audio), with or without an anchor: listed, it would be bound to that report's sidecar and edits through it would rewrite the
+    # real LRC. Several such reports and no owner: the newest one only. A report with no output owns nothing and hides nothing.
+    def drop(report):
+        found.remove(report)
+        if anchors is not None:
+            anchors.pop(report, None)
+
+    for audio_key, duplicates in rejected.items():
+        keep = [] if audio_key in owned else _newest(duplicates)
+        for report in duplicates:
+            if report not in keep:
+                drop(report)
+    # Whatever the audio keys said (a moved library keys one song twice): a foreign-output report is never listed on a sidecar another listed report serves.
+    taken = {key for report, (foreign, key) in served.items() if not foreign and report in found}
+    sharing = {}
+    for report, (foreign, key) in served.items():
+        if foreign and report in found:
+            if key in taken:
+                drop(report)
+            else:
+                sharing.setdefault(key, []).append(report)
+    for duplicates in sharing.values():
+        keep = _newest(duplicates)
+        for report in duplicates:
+            if report not in keep:
+                drop(report)
     return sorted(found, key=lambda item: item.name.casefold()), sorted(excluded, key=lambda item: item.name.casefold())
 
 
@@ -1993,7 +2159,7 @@ def _save_song(song, body):
         for edit in sorted(requested, key=lambda item: item["entry"]) if edit["cs"] != before[edit["entry"]]
     ]
     if not edits and not deleted:
-        unchanged = _song_payload(pathlib.Path(song["report"]), song["report_data"])
+        unchanged = _song_payload(pathlib.Path(song["report"]), song["report_data"], song.get("anchor"))
         if adjusted:
             unchanged["adjusted_cs"] = adjusted
         return 200, unchanged
@@ -2130,7 +2296,7 @@ def _save_song(song, body):
     if deleted:
         # The rows after a delete can group differently (equal-time neighbours merge in LRC mode): follow each survivor by its line index.
         firsts = [int(str(row["line_key"]).split(":", 1)[0]) for row in
-                  _song_payload(pathlib.Path(song["report"]), song["report_data"]).get("rows") or []]
+                  _song_payload(pathlib.Path(song["report"]), song["report_data"], song.get("anchor")).get("rows") or []]
         removed_sorted = sorted(removed_indexes)
         entry_map = {}
         taken = set()
@@ -2155,7 +2321,7 @@ def _save_song(song, body):
             shift = sum(1 for index in removed_sorted if index < group[0])
             key_map[old_key] = None if position in deleted else f"{group[0] - shift}:{old_key.split(':', 1)[1]}"
     _record_rebind(song, _sha256_bytes(current), after_sha, key_map)   # before the payload, so the returned rows bind the phone flags to the new file
-    result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
+    result = _song_payload(pathlib.Path(song["report"]), song["report_data"], song.get("anchor"))
     if adjusted:
         result["adjusted_cs"] = adjusted
     if key_map is not None:
@@ -2268,7 +2434,7 @@ def _convert_song(song, body):
     original_lines = list(lines)
     converted = _convert_lines(lines, indexes) + _convert_header_lines(lines, header_indexes)
     if not converted:
-        result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
+        result = _song_payload(pathlib.Path(song["report"]), song["report_data"], song.get("anchor"))
         result["converted"] = 0
         return 200, result
     updated = _join_lrc(bom, trailing, lines)
@@ -2350,7 +2516,7 @@ def _convert_song(song, body):
         for group in mapping if _line_key(original_lines, group) != _line_key(lines, group)
     }
     _record_rebind(song, _sha256_bytes(current), _sha256_bytes(updated), key_map)
-    result = _song_payload(pathlib.Path(song["report"]), song["report_data"])
+    result = _song_payload(pathlib.Path(song["report"]), song["report_data"], song.get("anchor"))
     result["converted"] = converted
     result["line_key_map"] = key_map
     return 200, result
@@ -3675,6 +3841,17 @@ class ReviewHandler(http.server.BaseHTTPRequestHandler):
         with store.lock:
             songs, numbers = store.lookup_pool()  # every song, the ones the checklist hides included: a phone wants the finished lyrics too
             index, candidates = review_remote.stem_match(songs, field("file"))
+            if candidates:  # one stem on several songs: narrowed to the one whose audio exists only when the phone's duration matches that song; a gone audio alone is no proof (another album's track)
+                alive = [item for item in candidates if _path_is_file(songs[item["index"]]["audio_path"])]
+                try:
+                    wanted_s = float(field("duration_ms")) / 1000.0 if field("duration_ms") else None
+                except ValueError:
+                    wanted_s = None
+                def near(item):  # a real (positive) duration within the tolerance of the phone's; a missing or zero one proves nothing
+                    seconds = songs[item["index"]].get("duration_seconds") or 0.0
+                    return seconds > 0 and abs(seconds - wanted_s) <= review_remote.DURATION_TOLERANCE_S
+                if len(alive) == 1 and wanted_s is not None and wanted_s > 0 and near(alive[0]) and not any(near(item) for item in candidates if item is not alive[0]):  # same-length tracks give no proof
+                    index, candidates = alive[0]["index"], None
             snapshot = review_remote.tag_snapshot(songs, field("duration_ms") or None) if index is None and not candidates else None
             if index is not None:
                 index = numbers[index]

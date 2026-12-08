@@ -132,15 +132,27 @@ def collect_sources(report_dir, reading_dict, warnings, errors):
             warnings.append(f"{report.name}: no output_path")
             continue
         output = pathlib.Path(value)
+        extras = []
+        audio_value = data.get("audio_path")
+        if isinstance(audio_value, str) and audio_value:
+            audio = pathlib.Path(audio_value)
+            sidecar = audio.with_suffix(".lrc")
+            if (os.path.normcase(os.path.normpath(str(output.parent))).casefold() != os.path.normcase(os.path.normpath(str(audio.parent))).casefold()
+                    and sidecar.is_file()):
+                extras.append(sidecar)   # the Review page serves the sidecar beside the audio; the raw output stays too (the page edits it when the user opened its folder)
         if not add(output):
             beside = report.with_name(output.name)  # a report that was copied or moved with its LRC
             if not add(beside):
-                warnings.append(f"{report.name}: LRC not found ({value})")
-                continue
-            output = beside
-        for pattern in (glob.escape(output.name) + ".orig-*.bak", glob.escape(output.name) + ".pre-s2tw-*.bak"):  # [Live] is a name, not a character class
-            for backup in sorted(output.parent.glob(pattern)):
-                add(backup)
+                if not extras:
+                    warnings.append(f"{report.name}: LRC not found ({value})")
+                    continue
+            else:
+                output = beside
+        for lrc in [output] + extras:
+            add(lrc)
+            for pattern in (glob.escape(lrc.name) + ".orig-*.bak", glob.escape(lrc.name) + ".pre-s2tw-*.bak"):  # [Live] is a name, not a character class
+                for backup in sorted(lrc.parent.glob(pattern)):
+                    add(backup)
     if reading_dict is not None:
         reading_dict = pathlib.Path(reading_dict)
         if reading_dict.is_file():
