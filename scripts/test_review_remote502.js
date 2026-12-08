@@ -25,16 +25,16 @@ const rowOf = entry => ({entry, current_cs: 100, auto_cs: 100, review: 'REVIEW',
 // plan(index, attempt) -> undefined (answer normally) | 'network' | status number
 async function boot(count, plan = () => undefined) {
   const elements = new Map(), storage = new Map(), timers = [];
-  const server = {attempts: new Map(), inflight: 0, maxInflight: 0, calls: [], urls: [], songs: Array.from({length: count}, (_, index) => ({index, name: 's' + index, report: 'R' + index, readOnly: false})), find: [], rollbackFail: null, generation: 0};
+  const server = {attempts: new Map(), inflight: 0, maxInflight: 0, calls: [], urls: [], songs: Array.from({length: count}, (_, index) => ({index, name: 's' + index, report: 'R' + index, readOnly: false})), find: [], rollbackFail: null, generation: 0, listFailures: 0};
   const doc = {querySelector() { throw Error('no element'); }, getElementById(id) { if (!elements.has(id)) elements.set(id, element(id)); return elements.get(id); }, createElement() { return element(); },
     addEventListener() {}, visibilityState: 'visible'};
   const context = {console, document: doc, localStorage: {getItem: key => storage.has(key) ? storage.get(key) : null, setItem: (key, value) => { storage.set(key, String(value)); }, removeItem: key => { storage.delete(key); }},
     location: {search: '?t=test', hash: '', origin: 'http://test', hostname: '127.0.0.1', reload() {}}, addEventListener() {},
     URLSearchParams, queueMicrotask, encodeURIComponent, Map, Set, Number, String, Math, JSON, Object, Error, RegExp, Date, Promise, Array, TypeError,
-    setTimeout(fn, ms) { if (ms !== 3000) setImmediate(fn); return 0; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    setTimeout(fn, ms) { if (ms === 3000) timers.push({fn, ms}); else setImmediate(fn); return timers.length; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
     fetch: async (url, options = {}) => {
       server.urls.push(url);
-      if (url === '/api/songs') return response(true, 200, server.songs.map(song => ({index: song.index, song: song.name, report: song.report, read_only: song.readOnly, has_flac: true, has_stem: false})));
+      if (url === '/api/songs') { if (server.listFailures > 0) { server.listFailures--; throw new TypeError('connection refused'); } return response(true, 200, server.songs.map(song => ({index: song.index, song: song.name, report: song.report, read_only: song.readOnly, has_flac: true, has_stem: false}))); }
       let m = /^\/api\/song\/(\d+)\/rollback$/.exec(url);
       if (m) {
         const body = JSON.parse(options.body);
@@ -68,7 +68,7 @@ async function boot(count, plan = () => undefined) {
   vm.createContext(context);
   vm.runInContext(source, context);
   await settle();
-  return {t: context.__t, server, elements, storage, context};
+  return {t: context.__t, server, elements, storage, context, timers};
 }
 
 const tabs = h => (h.elements.get('rail').children || []).filter(child => /^song-tab/.test(child.className) && !/group/.test(child.className));
@@ -118,10 +118,26 @@ const options = h => h.elements.get('song-picker').children || [];
   // 3b. a complete detail outage is bounded to one three-attempt cycle and stays manually retryable
   {
     const h = await boot(4, () => 502);
+    const timersBefore = h.timers.length;
     assert.equal(h.server.urls.filter(url => /^\/api\/songs$/.test(url)).length, 1, 'the page list is not reloaded in a loop');
     assert.equal(h.server.urls.filter(url => /^\/api\/song\/\d+$/.test(url)).length, 4 * h.t.DETAIL_TRIES, 'only the bounded per-song attempts ran');
     assert.ok(h.t.state.songs.every(song => song.detail.load_failed), 'all failures remain visible for a per-song retry');
+    assert.equal(h.timers.slice(timersBefore).filter(timer => timer.ms === 3000).length, 0, 'detail failures do not schedule a full-page retry');
     console.log('remote502 all-details-fail requests bounded: PASS');
+  }
+  // 3c. a failed song-list request retries after 3 seconds, but a successful list ends the retry chain even if details fail
+  {
+    const h = await boot(2, () => 502), timersBefore = h.timers.length, detailsBefore = h.server.urls.filter(url => /^\/api\/song\/\d+$/.test(url)).length;
+    h.server.listFailures = 1;
+    await h.t.load();
+    const retry = h.timers.slice(timersBefore).filter(timer => timer.ms === 3000);
+    assert.equal(retry.length, 1, 'a failed song-list request schedules one 3-second retry');
+    retry[0].fn(); await settle();
+    assert.equal(h.server.urls.filter(url => /^\/api\/songs$/.test(url)).length, 3, 'the retry re-fetches the list once');
+    assert.equal(h.server.urls.filter(url => /^\/api\/song\/\d+$/.test(url)).length - detailsBefore, 2 * h.t.DETAIL_TRIES, 'details get only their bounded attempts');
+    assert.ok(h.t.state.songs.every(song => song.detail.load_failed), 'detail failures remain visible');
+    assert.equal(h.timers.filter(timer => timer.ms === 3000).length, 2, 'the successful list does not schedule another full-page retry');
+    console.log('remote502 list-down retry and detail-stop: PASS');
   }
   // 4. a 404 is a real answer: not retried
   {
