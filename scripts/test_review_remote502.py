@@ -184,6 +184,87 @@ class RollbackTests(RollbackBase):
         self.assertFalse(marker.exists(), "successful export clears the re-review marker")
         self.assertFalse(self.call("GET", "/api/song/0")[1]["review_all_pending"])
 
+    def test_rollback_marker_follows_audio_when_report_is_renamed(self) -> None:
+        audio = self.flac("A", "song", LRC_TEXT)
+        report, _output = self.report_for(audio, "song")
+        self.serve(self.store())
+        self.assertEqual(self.rollback()[0], 200)
+        marker = review_server._rereview_path(report)
+        renamed = report.with_name("regenerated.align-report.json")
+        report.rename(renamed)
+        restarted = review_server.ReviewStore(self.reports, [], checklist=self.checklist)
+        self.assertTrue(restarted.songs[0]["review_all_pending"])
+        self.assertTrue(review_server._rereview_path(renamed).is_file(), "the identity marker migrates beside the new report name")
+        self.assertFalse(marker.exists())
+
+    def test_rollback_failure_at_sidecar_move_restores_every_file(self) -> None:
+        audio = self.flac("A", "song", LRC_TEXT)
+        report, output = self.report_for(audio, "song", b"[00:01.00]old\n")
+        auto, edits = review_server.review_artifact_paths(report)
+        auto.write_bytes(b"old auto")
+        edits.write_bytes(b"old edits")
+        before = {path: path.read_bytes() for path in (output, auto, edits)}
+        self.serve(self.store())
+        original = review_server._park_sidecar
+        calls = 0
+        def fail_edits(path):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("injected sidecar move failure")
+            return original(path)
+        with mock.patch.object(review_server, "_park_sidecar", side_effect=fail_edits):
+            status, result = self.rollback()
+        self.assertEqual(status, 500)
+        self.assertIn("nothing changed", result["error"])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse(review_server._rereview_path(report).exists())
+        self.assertFalse(list(output.parent.glob("*.stage")))
+
+    def test_rollback_marker_write_failure_changes_nothing(self) -> None:
+        audio = self.flac("A", "song", LRC_TEXT)
+        report, output = self.report_for(audio, "song", b"[00:01.00]old\n")
+        auto, edits = review_server.review_artifact_paths(report)
+        auto.write_bytes(b"old auto")
+        edits.write_bytes(b"old edits")
+        before = {path: path.read_bytes() for path in (output, auto, edits)}
+        self.serve(self.store())
+        original = review_server._stage_bytes
+        def fail_marker(path, data):
+            if path.name.casefold().endswith(".review-rereview.json"):
+                raise OSError("injected marker write failure")
+            return original(path, data)
+        with mock.patch.object(review_server, "_stage_bytes", side_effect=fail_marker):
+            status, result = self.rollback()
+        self.assertEqual(status, 500)
+        self.assertIn("nothing changed", result["error"])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse(review_server._rereview_path(report).exists())
+        self.assertFalse(list(output.parent.glob("*.stage")))
+
+    def test_export_succeeds_when_marker_unlink_fails_and_rebuild_clears_stale_marker(self) -> None:
+        audio = self.flac("A", "song", LRC_TEXT)
+        report, _output = self.report_for(audio, "song")
+        self.serve(self.store())
+        self.assertEqual(self.rollback()[0], 200)
+        marker = review_server._rereview_path(report)
+        original = Path.unlink
+        cleanup_attempts = 0
+        def fail_marker(path, *args, **kwargs):
+            nonlocal cleanup_attempts
+            if path.name.casefold().endswith(".review-rereview.json"):
+                cleanup_attempts += 1
+                raise PermissionError("injected marker unlink failure")
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, "unlink", fail_marker):
+            status, result = self.call("POST", "/api/song/0/export", {"song_id": self.store.cached_song(0)["report"], "audio": audio.name})
+        self.assertEqual(status, 200, result)
+        self.assertGreaterEqual(cleanup_attempts, 3, "marker cleanup made its bounded retries")
+        self.assertTrue(marker.exists(), "the failed cleanup leaves the marker for the next rebuild")
+        self.store.reload()
+        self.assertFalse(marker.exists(), "the export timestamp makes the marker stale")
+        self.assertFalse(self.store.songs[0]["review_all_pending"])
+
     def test_review_sidecars_are_parked_not_deleted(self) -> None:
         audio = self.flac("A", "song", LRC_TEXT)
         report, output = self.report_for(audio, "song", b"[00:01.00]one\n[00:02.50]two\n")
@@ -256,6 +337,9 @@ class RollbackTests(RollbackBase):
         self.store.reload()   # a rebuild keeps it: pinned for the server's lifetime
         self.assertEqual(sorted(song["song"] for song in self.store.songs), ["done song", "shown"])
         self.assertEqual(self.store.hidden_count(), 0)
+        restarted = review_server.ReviewStore(self.reports, [], checklist=self.checklist)
+        self.assertEqual(sorted(song["song"] for song in restarted.songs), ["done song", "shown"], "marker is a persisted checklist pin")
+        self.assertTrue(next(song for song in restarted.songs if song["song"] == "done song")["review_all_pending"])
 
 
 if __name__ == "__main__":

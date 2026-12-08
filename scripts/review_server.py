@@ -43,6 +43,7 @@ _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _MAX_BODY = 256 * 1024
 _PEAK_CACHE = OrderedDict()
 _PEAK_CACHE_LOCK = threading.Lock()
+_REREVIEW_MARKERS = threading.local()
 _PEAK_CACHE_LIMIT = 256
 
 
@@ -1535,6 +1536,42 @@ def _apply_romaji(song):
                 row["romaji_asr"] = {"heard": str(flag.get("heard") or ""), "suggest": str(flag.get("suggest") or "")}
 
 
+def _rereview_identity(audio_path, report_dir):
+    key = review_checklist.audio_key(audio_path)
+    if key is None:
+        return None
+    try:
+        relative = os.path.relpath(pathlib.Path(audio_path).expanduser().resolve(), pathlib.Path(report_dir).resolve())
+    except (OSError, ValueError):
+        relative = str(audio_path)
+    return (relative.replace("\\", "/").casefold(), tuple(key))
+
+
+def _rereview_marker_index(report_dir):
+    """Valid persisted markers keyed by relative audio identity; prune markers older than an exported audio file."""
+    report_dir = pathlib.Path(report_dir)
+    found = {}
+    for marker in report_dir.glob("*.review-rereview.json"):
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            relative = data.get("audio_path_relative")
+            report_key = data.get("report_key")
+            created = datetime.fromisoformat(data.get("created", "").replace("Z", "+00:00"))
+            if data.get("reason") != "embedded-lyrics-rollback" or not isinstance(relative, str) or not isinstance(report_key, list) or len(report_key) != 2:
+                continue
+            audio = (report_dir / pathlib.Path(relative)).resolve()
+            try:
+                if audio.stat().st_mtime_ns > int(created.timestamp() * 1_000_000_000):
+                    marker.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            found[(relative.replace("\\", "/").casefold(), tuple(report_key))] = marker
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return found
+
+
 def _song_payload(report_path, report, anchor=None):
     report = _relocated(report, anchor)
     assignments = report.get("assignments") if isinstance(report.get("assignments"), list) else []
@@ -1692,6 +1729,23 @@ def _song_payload(report_path, report, anchor=None):
             }
             rows.append(row)
     rereview_path = _rereview_path(report_path)
+    identity = _rereview_identity(report.get("audio_path"), report_path.parent)
+    marker_index = getattr(_REREVIEW_MARKERS, "by_dir", {}).get(report_path.parent)
+    if marker_index is None:
+        marker_index = _rereview_marker_index(report_path.parent)
+    marker = marker_index.get(identity) if identity is not None else None
+    if marker is not None and marker != rereview_path:
+        try:
+            os.replace(marker, rereview_path)
+        except OSError:
+            rereview_path = marker
+    elif rereview_path.is_file() and identity is not None:
+        try:
+            marker_data = json.loads(rereview_path.read_text(encoding="utf-8"))
+            if "audio_path_relative" in marker_data and identity not in marker_index:
+                rereview_path.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            pass  # legacy marker: keep its original report-path behavior
     payload = {
         "report": str(report_path),
         "review_all_pending": rereview_path.is_file(),
@@ -1737,6 +1791,19 @@ def _rereview_path(report_path):
     """Server-side per-report marker that makes every line pending after an embedded-lyrics rollback."""
     report_path = pathlib.Path(report_path)
     return report_path.with_name(report_path.name[:-len(".align-report.json")] + ".review-rereview.json") if report_path.name.endswith(".align-report.json") else report_path.with_suffix(report_path.suffix + ".review-rereview.json")
+
+
+def _clear_rereview_marker(path):
+    last_error = None
+    for attempt in range(3):
+        try:
+            path.unlink(missing_ok=True)
+            return None
+        except OSError as exc:
+            last_error = exc
+            if attempt < 2:
+                threading.Event().wait(0.1)
+    return last_error
 
 
 def _apply_flags(song):
@@ -1996,7 +2063,10 @@ def _export_song(song, body, report_dir, store=None):
             step = time.perf_counter()
             publish(step="archive")
             archive = result["archive"] = lyrics_tag_export.archive_lrc(output, work_dir, chosen.name)
-            _rereview_path(pathlib.Path(song["report"])).unlink(missing_ok=True)
+            marker = _rereview_path(pathlib.Path(song["report"]))
+            cleanup_error = _clear_rereview_marker(marker)
+            if cleanup_error is not None:
+                _export_log(work_dir, song.get("song"), "marker-cleanup-retry-exhausted", {"marker": str(marker)}, str(cleanup_error), timings, started)
             timings["archive"] = round((time.perf_counter() - step) * 1000)
             result["timings"] = timings
             result["_log"] = (work_dir, song.get("song"), archive)
@@ -2092,40 +2162,87 @@ def _rollback_song(song, body, report_dir, store=None):
     started = time.monotonic()
     timings = {}
     archive = {"mode": "rollback", "to": str(output)}
+    marker = _rereview_path(pathlib.Path(song["report"]))
+    identity = _rereview_identity(audio_value, pathlib.Path(song["report"]).parent)
+    marker_data = {"reason": "embedded-lyrics-rollback", "created": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                   "audio_path_relative": identity[0] if identity else str(audio_value), "report_key": list(identity[1]) if identity else []}
+    changes_started = False
     try:
+        marker_original = marker.read_bytes() if marker.is_file() else None
+        marker_stage = _stage_bytes(marker, (json.dumps(marker_data, ensure_ascii=False) + "\n").encode("utf-8"))
+        output_stage = _stage_bytes(output, data) if existing != data else None
+        backup = None
+        backup_stage = None
+        backup_created = False
         if existing is not None and existing != data:
             backup = output.with_name(output.name + ".pre-rollback-" + _sha256_bytes(existing)[:8] + ".bak")
             if not backup.exists():
-                stage = _stage_bytes(backup, existing)
-                os.replace(stage, backup)
+                backup_stage = _stage_bytes(backup, existing)
             archive["backup"] = str(backup)
-        if existing != data:
-            stage = _stage_bytes(output, data)
-            for attempt in range(3):
+        parked = []
+        try:
+            changes_started = True
+            if backup_stage is not None:
+                os.replace(backup_stage, backup)
+                backup_stage = None
+                backup_created = True
+            os.replace(marker_stage, marker)
+            marker_stage = None
+            if output_stage is not None:
+                os.replace(output_stage, output)
+                output_stage = None
+            for sidecar in review_artifact_paths(pathlib.Path(song["report"])):
+                if not sidecar.is_file():
+                    continue
+                target = sidecar.with_name(sidecar.name + ".pre-rollback-" + _sha256_bytes(sidecar.read_bytes())[:8] + ".bak")
+                existed = target.exists()
+                if _park_sidecar(sidecar):
+                    parked.append((sidecar, target, not existed))
+        except Exception:
+            restored = True
+            for sidecar, target, target_created in reversed(parked):
                 try:
-                    os.replace(stage, output)
-                    stage = None
-                    break
-                except PermissionError:
-                    if attempt < 2:
-                        threading.Event().wait(0.2)
+                    if target_created:
+                        os.replace(target, sidecar)
+                    else:
+                        sidecar_stage = _stage_bytes(sidecar, target.read_bytes())
+                        os.replace(sidecar_stage, sidecar)
+                except OSError:
+                    restored = False
+            try:
+                if existing is None:
+                    output.unlink(missing_ok=True)
+                elif output.read_bytes() != existing and not _restore_lrc(output, existing):
+                    restored = False
+                if marker_original is None:
+                    marker.unlink(missing_ok=True)
+                elif marker.read_bytes() != marker_original:
+                    marker_restore = _stage_bytes(marker, marker_original)
+                    os.replace(marker_restore, marker)
+            except OSError:
+                restored = False
+            if backup_created:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    restored = False
+            if output_stage is not None:
+                output_stage.unlink(missing_ok=True)
+            if backup_stage is not None:
+                backup_stage.unlink(missing_ok=True)
+            if marker_stage is not None:
+                marker_stage.unlink(missing_ok=True)
+            raise RuntimeError("rollback restored all files; nothing changed") if restored else RuntimeError("rollback recovery incomplete; inspect the affected files")
+    except Exception as exc:
+        for stage in (locals().get("marker_stage"), locals().get("output_stage"), locals().get("backup_stage")):
             if stage is not None:
                 stage.unlink(missing_ok=True)
-                _export_log(work_dir, song.get("song"), "rollback-failed", archive, "LRC locked", timings, started)
-                return 423, {"error": "LRC 檔案被其他程式鎖住（請關閉播放器）再試一次 (LRC file is locked; close the player, then try again)"}
-        parked = []
-        for sidecar in review_artifact_paths(pathlib.Path(song["report"])):
-            name = _park_sidecar(sidecar)
-            if name:
-                parked.append(name)
-        marker = _rereview_path(pathlib.Path(song["report"]))
-        marker.write_text(json.dumps({"reason": "embedded-lyrics-rollback", "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n", encoding="utf-8")
-    except OSError as exc:
+        message = f"rollback failed: {exc}" if changes_started else f"rollback failed; nothing changed: {exc}"
         _export_log(work_dir, song.get("song"), "rollback-failed", archive, f"{type(exc).__name__}: {exc}", timings, started)
-        return 500, {"error": f"還原失敗：{exc}"}
+        return 500, {"error": message}
     timings["write"] = round((time.monotonic() - started) * 1000)
     result = {"audio": chosen.name, "lines": lines, "unchanged": existing == data, "lrc_name": output.name, "backup": pathlib.Path(archive["backup"]).name if archive.get("backup") else None,
-              "parked": parked, "timings": timings, "_log": (work_dir, song.get("song"), archive)}
+              "parked": [target.name for _sidecar, target, _created in parked], "timings": timings, "_log": (work_dir, song.get("song"), archive)}
     return 200, result
 
 
@@ -3464,6 +3581,12 @@ class ReviewStore:
         ``(kept, hidden, notice)``: the banner state is returned with the list it describes, never stored here (a scan that is dropped must not touch the banner)."""
         if not self._checklist_active():
             return reports, [], _Notice(None, [], "", None)
+        rereview_keys = set()
+        rereview_markers = getattr(_REREVIEW_MARKERS, "by_dir", None)
+        if rereview_markers is None:
+            rereview_markers = {report_dir: _rereview_marker_index(report_dir) for report_dir in {path.parent for path in reports}}
+        for markers in rereview_markers.values():
+            rereview_keys.update(identity[1] for identity in markers)
         names = "/".join(self.checklist_statuses)
         failed = set()
         info = review_checklist.load(self.checklist_path, self.checklist_statuses)
@@ -3489,7 +3612,7 @@ class ReviewStore:
             reports_per_key[key] = reports_per_key.get(key, 0) + 1
             if key in focus:  # tonight's fixes: listed whatever the checklist says, and named
                 focused.append(pathlib.PureWindowsPath(data["audio_path"]).stem)
-            if key in info["shown"] or key in self._pinned or key in focus:
+            if key in info["shown"] or key in self._pinned or key in rereview_keys or key in focus:
                 kept.append(path)
                 continue
             hidden.append(path)
@@ -3558,28 +3681,37 @@ class ReviewStore:
         reports, excluded = _report_files(
             self.targets, self.report_dir, scan_report_dir=self.scan_report_dir, anchors=anchors, cache=parsed
         )
-        reports, hidden, notice = self._apply_checklist(reports, parsed)
-        self.reload_progress["total"] = len(reports) + len(hidden)
+        marker_indexes = {report_dir: _rereview_marker_index(report_dir) for report_dir in {path.parent for path in reports}}
+        previous_markers = getattr(_REREVIEW_MARKERS, "by_dir", None)
+        _REREVIEW_MARKERS.by_dir = marker_indexes
+        try:
+            reports, hidden, notice = self._apply_checklist(reports, parsed)
+            self.reload_progress["total"] = len(reports) + len(hidden)
 
-        def load(paths, into):
-            for path in paths:
-                self._step_aside()
-                try:
-                    # Discovery already parsed this report; only re-read it if that parse failed.
-                    report = parsed.get(path)
-                    if not isinstance(report, dict):
-                        report = json.loads(path.read_text(encoding="utf-8-sig"))
-                    if isinstance(report, dict):
-                        into.append(_song_payload(path, report, anchors.get(path)))
-                    else:
-                        raise ValueError("report must be a JSON object")
-                except Exception as exc:
-                    into.append(_song_stub(path, exc))
-                self.reload_progress["done"] = len(songs) + len(hidden_songs)
+            def load(paths, into):
+                for path in paths:
+                    self._step_aside()
+                    try:
+                        # Discovery already parsed this report; only re-read it if that parse failed.
+                        report = parsed.get(path)
+                        if not isinstance(report, dict):
+                            report = json.loads(path.read_text(encoding="utf-8-sig"))
+                        if isinstance(report, dict):
+                            into.append(_song_payload(path, report, anchors.get(path)))
+                        else:
+                            raise ValueError("report must be a JSON object")
+                    except Exception as exc:
+                        into.append(_song_stub(path, exc))
+                    self.reload_progress["done"] = len(songs) + len(hidden_songs)
 
-        hidden_songs = []
-        load(reports, songs)
-        load(hidden, hidden_songs)  # kept out of the listed songs; the phone lookup still finds them
+            hidden_songs = []
+            load(reports, songs)
+            load(hidden, hidden_songs)  # kept out of the listed songs; the phone lookup still finds them
+        finally:
+            if previous_markers is None:
+                del _REREVIEW_MARKERS.by_dir
+            else:
+                _REREVIEW_MARKERS.by_dir = previous_markers
         flagged = [song for song in hidden_songs if (song.get("flags") or {}).get("active")]
         if flagged:  # a phone flag is a line waiting for the reviewer: that song is listed until the flags are resolved
             hidden_songs = [song for song in hidden_songs if song not in flagged]

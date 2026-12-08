@@ -115,6 +115,14 @@ const options = h => h.elements.get('song-picker').children || [];
     assert.ok(!tabs(h).some(child => /載入失敗/.test(child.innerHTML)), 'no failed tab left');
     console.log('remote502 load-failed state and retry: PASS');
   }
+  // 3b. a complete detail outage is bounded to one three-attempt cycle and stays manually retryable
+  {
+    const h = await boot(4, () => 502);
+    assert.equal(h.server.urls.filter(url => /^\/api\/songs$/.test(url)).length, 1, 'the page list is not reloaded in a loop');
+    assert.equal(h.server.urls.filter(url => /^\/api\/song\/\d+$/.test(url)).length, 4 * h.t.DETAIL_TRIES, 'only the bounded per-song attempts ran');
+    assert.ok(h.t.state.songs.every(song => song.detail.load_failed), 'all failures remain visible for a per-song retry');
+    console.log('remote502 all-details-fail requests bounded: PASS');
+  }
   // 4. a 404 is a real answer: not retried
   {
     const h = await boot(3, index => (index === 1 ? 404 : undefined));

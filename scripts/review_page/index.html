@@ -1650,9 +1650,7 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
   const failedDetail = (song, error) => Object.assign({}, song, {rows:[], load_error:error.message, load_failed:true, read_only:true});
   const loadFailed = song => !!song.detail?.load_failed;
   let portChecked = false;
-  let loadRetry = null;
   async function load() {
-    if (loadRetry != null) { clearTimeout(loadRetry); loadRetry = null; }
     busy.begin('load', '載入中…');
     try {
       flushDraft();
@@ -1686,7 +1684,6 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
         catch (error) { failedDetails++; return failedDetail(song, error); }
         finally { fetched++; busy.update('load', '載入中… ' + fetched + '/' + list.length + ' 首'); }
       }));
-      if (list.length && failedDetails === list.length) throw Error('伺服器沒有回應');
       state.songs = list.map((song,i) => Object.assign({}, song, {has_flac:details[i].has_flac, has_stem:details[i].has_stem, has_harmony:!!details[i].has_harmony, detail:details[i]}));
       state.rows = [];
       state.songs.forEach(song => (song.detail.rows || []).forEach(row => state.rows.push({song,row})));
@@ -1694,13 +1691,12 @@ details.more{font-size:12px;color:var(--fg-2)}details.more summary{cursor:pointe
       const dropped = reconcileCarried();
       restoreDrafts();
       setDirty();
-      state.error = dropped ? dropped + ' dropped staged edit' + (dropped === 1 ? '' : 's') + ' after reload（無法套用：對應的句子已變動）' : '';
+      state.error = failedDetails === list.length && list.length ? '伺服器沒有回應' : dropped ? dropped + ' dropped staged edit' + (dropped === 1 ? '' : 's') + ' after reload（無法套用：對應的句子已變動）' : '';
       render();
-      busy.end('load'); busy.ok('載入完成');
+      busy.end('load'); if (failedDetails) busy.fail('部分歌曲載入失敗；可重試失敗的歌曲'); else busy.ok('載入完成');
     } catch (error) {
       state.error = error.message; render();
-      busy.end('load'); busy.fail('載入失敗：' + error.message + '，3 秒後重試…');
-      loadRetry = setTimeout(() => { loadRetry = null; load(); }, 3000);
+      busy.end('load'); busy.fail('載入失敗：' + error.message + '；請手動重試');
     }
     return state.error;
   }
