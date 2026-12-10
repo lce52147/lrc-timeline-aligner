@@ -8,6 +8,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -341,6 +342,11 @@ class MemoryErrors(Fixture):
         self.store = review_server.ReviewStore(self.reports, [], scan_report_dir=True)
         self.store._rebuild_pending = False
 
+    def other_folder(self):
+        folder = self.root / "Elsewhere"
+        folder.mkdir(exist_ok=True)
+        return folder
+
     def add_song(self, name="fresh"):
         report, *_ = self.song(name)
         return report
@@ -440,13 +446,74 @@ class MemoryErrors(Fixture):
         self.assertIn("fresh", [song["song"] for song in self.store.songs])
 
     def test_import_with_an_adopted_rebuild_bumps_as_before(self) -> None:
+        # behaviour guard of the success path: an owed rebuild is paid by the import, the song is listed, the new baseline covers it
         _report, audio, _lrc = self.song("fresh")
+        self.store._rebuild_pending = True
+        self.store._retry_at = review_server.time.monotonic() + 1000
         generation = self.store.generation
-        self.assertTrue(self.store.reload())
+        self.assertNotIn("fresh", [song["song"] for song in self.store.songs])
         self.store.add_target(str(audio))
         self.assertEqual(self.store.generation, generation + 1)
         self.assertEqual(self.store.changes[-1][1], "full")
         self.assertIn("fresh", [song["song"] for song in self.store.songs])
+        self.assertFalse(self.store._rebuild_pending, "the import's own build paid the owed rebuild")
+        with mock.patch.object(self.store, "_build", side_effect=AssertionError("nothing is left to rebuild")):
+            self.assertEqual(self.store.refresh_if_changed(), generation + 1, "the baseline already covers the imported song")
+
+    def poll_with_import_in_the_middle(self, *, import_fails):
+        """An older poll build finishes its scan, THEN a song is imported (its report is written meanwhile), THEN the poll adopts its result."""
+        self.song("other")  # a new report: the poll has something to rebuild
+        real_build = self.store._build
+        built, proceed = threading.Event(), threading.Event()
+        poller = {}
+
+        def build():
+            result = real_build()
+            if threading.get_ident() == poller.get("id"):
+                built.set()
+                self.assertTrue(proceed.wait(30))
+            return result
+
+        def poll():
+            poller["id"] = threading.get_ident()
+            self.store.refresh_if_changed()
+
+        with mock.patch.object(self.store, "_build", build):
+            thread = threading.Thread(target=poll)
+            thread.start()
+            try:
+                self.assertTrue(built.wait(30))
+                _report, audio, _lrc = self.song("fresh")
+                if import_fails:
+                    patch, _counter = self.failing_read("fresh.align-report.json")
+                    with patch, mock.patch.object(sys, "stderr"):
+                        self.store.add_target(str(audio))
+                else:
+                    self.store.add_target(str(audio))
+            finally:
+                proceed.set()
+                thread.join(30)
+        self.assertFalse(thread.is_alive())
+
+    def test_a_failed_import_is_not_lost_to_an_older_poll_build(self) -> None:
+        generation = self.store.generation
+        self.poll_with_import_in_the_middle(import_fails=True)
+        self.assertEqual(self.store.generation, generation, "the older build was dropped, the abandoned import moved nothing")
+        self.assertTrue(self.store._rebuild_pending, "the owed rebuild was not cleared by the older build")
+        self.store._retry_at = 0.0
+        self.store.refresh_if_changed()
+        names = [song["song"] for song in self.store.songs]
+        self.assertIn("fresh", names)
+        self.assertIn("other", names)
+        self.assertFalse(self.store._rebuild_pending)
+
+    def test_a_successful_import_is_not_lost_to_an_older_poll_build(self) -> None:
+        self.poll_with_import_in_the_middle(import_fails=False)
+        self.assertIn("fresh", [song["song"] for song in self.store.songs])
+        self.store.refresh_if_changed()
+        names = [song["song"] for song in self.store.songs]
+        self.assertIn("fresh", names)
+        self.assertIn("other", names)
 
     def test_while_backing_off_a_change_owned_by_single_songs_still_refreshes_those_songs(self) -> None:
         self.store._rebuild_pending = True
@@ -460,10 +527,32 @@ class MemoryErrors(Fixture):
         self.assertEqual(self.store.changes[-1][2], (1,))
         self.assertTrue(self.store._rebuild_pending, "the full rebuild is still owed")
         generation = self.store.generation
-        self.song("fresh")  # a new report: that one waits for the back-off
+        self.song("fresh", folder=self.other_folder())  # a new report (in a folder no listed song uses): that one waits for the back-off
         with mock.patch.object(self.store, "_build", side_effect=AssertionError("no full rebuild while backing off")):
             self.assertEqual(self.store.refresh_if_changed(), generation)
             self.assertEqual(self.store.refresh_if_changed(), generation)
+        self.store._retry_at = 0.0
+        self.store.refresh_if_changed()
+        self.assertIn("fresh", [song["song"] for song in self.store.songs])
+        self.assertFalse(self.store._rebuild_pending)
+
+    def test_while_backing_off_a_mixed_change_refreshes_the_owned_part_and_keeps_the_rest_owed(self) -> None:
+        self.store._rebuild_pending = True
+        self.store._retry_at = review_server.time.monotonic() + 1000
+        generation = self.store.generation
+        old_payload = self.store.songs[1]
+        report, _audio, _lrc = self.song("fresh", folder=self.other_folder())  # a new report: needs the full rebuild
+        (self.root / "Music" / "Album" / "s1.lrc").write_bytes(b"[00:01.00]one\n[00:02.00]CHANGED\n")  # and an edited LRC of a listed song
+        with mock.patch.object(self.store, "_build", side_effect=AssertionError("no full rebuild while backing off")):
+            self.assertGreater(self.store.refresh_if_changed(), generation)
+            self.assertEqual(self.store.changes[-1][:2], (self.store.generation, "song"))
+            self.assertEqual(self.store.changes[-1][2], (1,))
+            self.assertIsNot(self.store.songs[1], old_payload, "the owned song was re-read")
+            self.assertNotIn(str(report), self.store.file_stats, "the unowned report is still not baselined")
+            self.assertTrue(self.store._rebuild_pending)
+            generation = self.store.generation
+            self.assertEqual(self.store.refresh_if_changed(), generation, "nothing owned is left: the poll waits for the back-off")
+        self.assertNotIn("fresh", [song["song"] for song in self.store.songs])
         self.store._retry_at = 0.0
         self.store.refresh_if_changed()
         self.assertIn("fresh", [song["song"] for song in self.store.songs])
@@ -483,6 +572,33 @@ class MemoryErrors(Fixture):
             again = self.store.song(0)
         self.assertNotIn("load_error", again)
         self.assertEqual(again["song"], current["song"])
+
+    def test_a_song_that_ran_out_of_memory_keeps_its_baseline_and_is_read_again_without_another_disk_edit(self) -> None:
+        old_payload = self.store.songs[1]
+        generation = self.store.generation
+        (self.root / "Music" / "Album" / "s1.lrc").write_bytes(b"[00:01.00]one\n[00:02.00]CHANGED\n")
+        baseline = dict(self.store.file_stats)
+        patch, counter = self.failing_read("s1.align-report.json")
+        with patch:
+            for _attempt in range(3):
+                reads = counter["n"]
+                self.assertEqual(self.store.refresh_if_changed(), generation, "nothing was refreshed, so nothing is announced")
+                self.assertGreater(counter["n"], reads, "every poll reads the failed song again")
+                self.assertIs(self.store.songs[1], old_payload)
+                self.assertEqual(self.store.file_stats, baseline, "the failed song keeps its old baseline")
+        self.assertGreater(self.store.refresh_if_changed(), generation, "memory is back: the next poll refreshes it, no further disk edit needed")
+        self.assertEqual(self.store.changes[-1][:3], (self.store.generation, "song", (1,)))
+        self.assertIsNot(self.store.songs[1], old_payload)
+        self.assertEqual(self.store.refresh_if_changed(), self.store.generation, "and then it is settled")
+
+    def test_reread_song_reports_an_out_of_memory_failure(self) -> None:
+        current = self.store.song(0)
+        patch, _counter = self.failing_read(pathlib.Path(current["report"]).name)
+        with patch:
+            payload, ok = self.store.reread_song(0)
+        self.assertFalse(ok)
+        self.assertIs(payload, current)
+        self.assertTrue(self.store.reread_song(0)[1])
 
     def test_the_first_build_without_memory_serves_an_empty_list_and_retries(self) -> None:
         patch, _counter = self.failing_read("s0.align-report.json")

@@ -3543,6 +3543,7 @@ class ReviewStore:
             key = review_checklist.audio_key(value)
             if key is not None:
                 self._pinned.add(key)  # the checklist must not hide the song that was just aligned or re-aligned
+            self.epoch += 1  # targets/pins moved: an off-lock poll build that started before this adopted the old list and could clear the owed rebuild, even when the reload below is abandoned
             if not self.reload():
                 return  # the rebuild was abandoned (memory): the old list stays, the song is listed by the retry after the back-off, nothing moved
             self._remember()
@@ -3555,6 +3556,17 @@ class ReviewStore:
             for key in _song_files(song):
                 owners.setdefault(key, set()).add(index)
         return owners
+
+    def _adopt_stats(self, keys, stats):
+        """Take the scanned stat of ``keys`` (gone: forgotten) into the baseline and nothing else; caller holds the store lock.
+        What a key outside ``keys`` held before it still holds, so a change nobody refreshed yet is seen again by the next poll."""
+        for key in keys:
+            if key in stats:
+                self.file_stats[key] = stats[key]
+            else:
+                self.file_stats.pop(key, None)
+        self._mark_retry(self.file_stats)
+        self.version = self._digest(self.file_stats)
 
     def _bump(self, kind, songs=(), count=0, changed=(), source="poll"):
         """Move the generation (caller holds the store lock) and remember what it was, for /api/version and review-server.log."""
@@ -3634,13 +3646,16 @@ class ReviewStore:
                     folder = folder_key(key)
                     if folder != report_folder and folder in by_folder:
                         neighbours[key] = by_folder[folder]
-            needs_full = any(key not in owners and key not in neighbours for key in changed)
+            owned = {key for key in changed if key in owners or key in neighbours}  # what moved belongs to single songs
+            needs_full = len(owned) < len(changed)
             backing_off = retry and time.monotonic() < self._retry_at  # no full rebuild (a ~1 GB re-read) on every poll while memory is short
-            if backing_off and not needs_full and changed:
-                retry = False  # what moved belongs to single songs: they are re-read now, only the full rebuild waits
-            if retry or needs_full:
-                if backing_off:
+            if backing_off:
+                # Only the full rebuild waits (``_rebuild_pending`` keeps it owed); the single songs that moved are re-read now and only their files
+                # join the baseline, so whatever needs the full rebuild stays "changed" and is not lost.
+                if not owned:
                     return self.generation
+                retry = needs_full = False
+            if retry or needs_full:
                 _FAULT_STATE.armed = True
                 try:
                     built, excluded = self._build()
@@ -3666,12 +3681,18 @@ class ReviewStore:
             with self.lock:
                 if self.epoch != epoch:
                     return self.generation
-                touched = sorted(set().union(*(owners.get(key) or neighbours[key] for key in changed)))
+                touched = sorted(set().union(*(owners.get(key) or neighbours[key] for key in owned)))
+                failed = {index for index in touched if not self.reread_song(index)[1]}  # out of memory: that song keeps its old payload AND its old baseline, the next poll reads it again
+                touched = [index for index in touched if index not in failed]
+                if not touched:
+                    return self.generation
+                held = {key for key in owned if (owners.get(key) or neighbours[key]) & failed}
+                keys = {key for key in owned if key not in held}
                 for index in touched:
-                    self.song(index)
-                self._remember()
+                    keys.update(key for key in _song_files(self.songs[index]) if key in stats and key not in held)
+                self._adopt_stats(keys, stats)
                 self.epoch += 1
-                return self._bump("song", touched, len(changed), changed)
+                return self._bump("song", touched, len(owned - held), owned - held)
         finally:
             self._refresh_gate.release()
 
@@ -3682,15 +3703,19 @@ class ReviewStore:
         with self.lock:
             own = set(map(str, own_extra))
             own.update(self._own_files(index))
-            self.song(index)
+            held = set()  # files of a song that ran out of memory on its re-read: not adopted, the next poll reads that song again
+            if not self.reread_song(index)[1]:
+                held.update(self._own_files(index))
             own.update(self._own_files(index))
             # Songs sharing any of these files (e.g. one FLAC) see the export too: refresh every owner.
             owners = self._owners()
             co_owners = set().union(*(owners.get(key, set()) for key in own)) - {index}
             for other in sorted(co_owners):
-                self.song(other)
+                if not self.reread_song(other)[1]:
+                    held.update(self._own_files(other))
             for other in co_owners:
                 own.update(self._own_files(other))
+            own -= held
             # The quick stat (no folder listings: that is what made the export wait ~1 s under the lock). A stray file appearing in
             # an audio folder is not seen here; the next /api/version poll finds it against the same baseline.
             stats = self._stats(folders=False)
@@ -3709,13 +3734,15 @@ class ReviewStore:
         """Our own save: re-read this song and adopt the new stats of its own files (LRC, auto snapshot, edits log...) as the baseline,
         stat-ing only those files; the generation moves so other tabs refresh, and the saving page (which gets the number back) does not."""
         with self.lock:
-            current = self.song(index)
+            current, fresh = self.reread_song(index)
             if index >= HIDDEN_INDEX_BASE:
                 if current is not None and (current.get("flags") or {}).get("active"):
                     return self._promote_flagged(index)
                 return self.generation  # a hidden song is in no page list and its files are not in the poll baseline
             own = set(self._own_files(index))
             owners = self._owners()
+            if not fresh:
+                own.clear()  # out of memory on the re-read: the old payload stays, so its files keep their old baseline and the next poll reads the song again
             for other in sorted(set().union(*(owners.get(key, set()) for key in own)) - {index}):
                 self.song(other)
                 own.update(self._own_files(other))
@@ -4029,10 +4056,15 @@ class ReviewStore:
         return (pool, index) if 0 <= index < len(pool) and pool[index] is not None else (None, 0)  # None: out of range, or a tombstone (listed for its flag since)
 
     def song(self, index):
+        return self.reread_song(index)[0]
+
+    def reread_song(self, index):
+        """Read one song again from disk: (payload, ok). ok is False only when memory ran out and the old payload was kept;
+        the caller must then leave that song's files out of the baseline so the next poll reads it again."""
         with self.lock:
             pool, position = self._pool(index)
             if pool is None:
-                return None
+                return None, True
             current = pool[position]
             report_path = pathlib.Path(current["report"])
             try:
@@ -4042,11 +4074,11 @@ class ReviewStore:
                     pool[position] = current
                     self._stamps.pop(str(report_path), None)  # a fresher payload than the one stamped: the next full rebuild reads it again
             except MemoryError:
-                return current  # out of memory is not a broken report: keep the payload we have
+                return current, False  # out of memory is not a broken report: keep the payload we have
             except Exception as exc:
                 current = _song_stub(report_path, exc)
                 pool[position] = current
-            return current
+            return current, True
 
     def cached_song(self, index):
         with self.lock:

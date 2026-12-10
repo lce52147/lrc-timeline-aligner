@@ -1756,8 +1756,9 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
         fake.generation = 0
         fake.epoch = 0
         fake._refresh_gate = threading.Lock()
+        fake.reread_song = mock.Mock(return_value=(None, True))
         review_server.ReviewStore.refresh_if_changed(fake)
-        self.assertEqual(fake.song.mock_calls, [mock.call(0), mock.call(1)])
+        self.assertEqual(fake.reread_song.mock_calls, [mock.call(0), mock.call(1)])
 
     def test_as5_refresh_song_refreshes_co_owners(self) -> None:
         songs = [{"report": "r0", "audio_path": "shared.flac", "output_path": "o0", "ctc_audio_path": ""},
@@ -1771,8 +1772,9 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
         fake._own_files = lambda index: review_server.ReviewStore._own_files(fake, index)
         fake.generation = 0
         fake.epoch = 0
+        fake.reread_song = mock.Mock(return_value=(None, True))
         review_server.ReviewStore.refresh_song(fake, 0)
-        self.assertEqual(fake.song.mock_calls, [mock.call(0), mock.call(1)])
+        self.assertEqual(fake.reread_song.mock_calls, [mock.call(0), mock.call(1)])
         self.assertEqual(fake.file_stats["shared.flac"], (2, 2))
 
     def test_as5_save_never_merges_with_the_neighbour_group(self) -> None:
@@ -1822,6 +1824,7 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
         fake._own_files = lambda index: review_server.ReviewStore._own_files(fake, index)
         fake.generation = 0
         fake.epoch = 0
+        fake.reread_song = mock.Mock(return_value=(None, True))
         fake._stats = mock.Mock(return_value={"o0": (2, 2), "o1": (1, 1)})
         review_server.ReviewStore.refresh_song(fake, 0)
         self.assertFalse(fake.other_changes)
