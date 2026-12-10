@@ -293,24 +293,107 @@ def _mms(row: dict[str, Any], device: str) -> float | None:
         if proc.returncode or not output.is_file():
             # A failed subprocess is not an answer: raise so run_request records the error.
             raise RuntimeError(f"ctc_align exit {proc.returncode}: {(proc.stderr or '')[-300:].strip()}")
-        payload = json.loads(output.read_text(encoding="utf-8"))
-        entries = payload.get("entries")
-        if not isinstance(entries, list) or not entries:
-            return None
-        if row.get("span"):
-            return [
-                round(float(item["start"]), 3)
-                if isinstance(item, dict) and isinstance(item.get("start"), (int, float))
-                else None
-                for item in entries
-            ]
-        value = entries[-1].get("start")
-        return round(float(value), 3) if isinstance(value, (int, float)) else None
+        return _mms_value(json.loads(output.read_text(encoding="utf-8")), row)
+
+
+def _mms_value(payload: dict[str, Any], row: dict[str, Any]) -> float | list[float | None] | None:
+    entries = payload.get("entries")
+    if not isinstance(entries, list) or not entries:
+        return None
+    if row.get("span"):
+        return [
+            round(float(item["start"]), 3)
+            if isinstance(item, dict) and isinstance(item.get("start"), (int, float))
+            else None
+            for item in entries
+        ]
+    value = entries[-1].get("start")
+    return round(float(value), 3) if isinstance(value, (int, float)) else None
+
+
+def _torch_flags() -> dict[str, Any]:
+    return {
+        "matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
+        "cudnn_tf32": torch.backends.cudnn.allow_tf32,
+        "cudnn_benchmark": torch.backends.cudnn.benchmark,
+        "cudnn_deterministic": torch.backends.cudnn.deterministic,
+        "matmul_precision": torch.get_float32_matmul_precision(),
+        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+        "default_dtype": torch.get_default_dtype(),
+    }
+
+
+def _set_torch_flags(flags: dict[str, Any]) -> None:
+    torch.backends.cuda.matmul.allow_tf32 = flags["matmul_tf32"]
+    torch.backends.cudnn.allow_tf32 = flags["cudnn_tf32"]
+    torch.backends.cudnn.benchmark = flags["cudnn_benchmark"]
+    torch.backends.cudnn.deterministic = flags["cudnn_deterministic"]
+    torch.set_float32_matmul_precision(flags["matmul_precision"])
+    torch.use_deterministic_algorithms(flags["deterministic"], warn_only=flags["deterministic_warn_only"])
+    torch.set_default_dtype(flags["default_dtype"])
+
+
+# What a fresh ctc_align.py process starts with (nothing has run yet here).
+_FRESH_TORCH_FLAGS = _torch_flags()
+MMS_SUBPROCESS_ENV = "LRC_MULTIMODEL_MMS_SUBPROCESS"
+
+
+class MmsFA:
+    """MMS_FA loaded once per request; each window runs ctc_align's own code.
+
+    The model lives on this instance only: run_request drops it after the
+    last window, so nothing stays resident across songs.  Inputs go through
+    the same text round trip the per-window ``_mms`` subprocess used (.3f
+    window bounds, JSON transcript), so the output is the same bytes.
+    """
+
+    def __init__(self, device: str) -> None:
+        self.device = device
+        self.loaded: tuple[Any, Any, Any] | None = None
+        self.romanizers: tuple[Any, Any] | None = None
+        self.loads = 0
+
+    def _model(self, device: str) -> tuple[Any, Any, Any]:
+        # Loaded at the point the CLI loads it; a failed load is retried on the
+        # next window, as a new subprocess would.
+        if self.loaded is None:
+            self.loaded = C.load_mms_fa(device)
+            self.loads += 1
+        return self.loaded
+
+    def payload(self, row: dict[str, Any]) -> dict[str, Any]:
+        start, end = _window(row)
+        start, end = float(f"{start:.3f}"), float(f"{end:.3f}")
+        transcript = json.dumps(_lines(row), ensure_ascii=False)
+        transcript.encode("utf-8")  # the subprocess path failed here writing transcript.json
+        lines = json.loads(transcript)
+        previous = _torch_flags()
+        _set_torch_flags(_FRESH_TORCH_FLAGS)
+        try:
+            C.check_window(start, end)
+            lines = C.check_transcript(lines)
+            if self.romanizers is None:
+                self.romanizers = C.build_romanizers("auto")
+            converter, tagger = self.romanizers
+            return C.align_transcript(
+                Path(str(row["stem"])), lines, converter, tagger, self.device, start, end, self._model
+            )
+        except Exception as exc:
+            # Same error the subprocess path raises for its "ERROR: ..." exit 1.
+            raise RuntimeError(f"ctc_align exit 1: {f'ERROR: {exc}'[-300:].strip()}") from exc
+        finally:
+            _set_torch_flags(previous)
+
+    def __call__(self, row: dict[str, Any]) -> float | list[float | None] | None:
+        return _mms_value(self.payload(row), row)
 
 
 def _load(spec: str, device: str) -> Callable[[dict[str, Any]], float | None]:
     if spec == "mms":
-        return lambda row: _mms(row, device)
+        if os.environ.get(MMS_SUBPROCESS_ENV) == "1":
+            return lambda row: _mms(row, device)
+        return MmsFA(device)
     if spec.startswith("mms1b:"):
         _, lang, text_mode = spec.split(":", 2)
         return Mms1b(lang, text_mode, device)
