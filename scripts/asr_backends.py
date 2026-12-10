@@ -110,6 +110,7 @@ def _multimodel_window_identity(
         model_revision=str(model_id.get("model_revision")),
         model_blob_sha256=str(model_id.get("model_blob_sha256")),
         protocol_revision=MULTIMODEL_PROTOCOL_REVISION,
+        span_protocol_revision=SPAN_PROTOCOL_REVISION,
         device=device,
         window={"span": bool(window.get("span")), "start": start, "end": end, "lines": lines},
     )

@@ -54,11 +54,18 @@ class FakeHelper:
         self.loaded: list[str] = []
         self.computed: list[tuple[str, str]] = []
         self.errors: dict[str, str] = {}
+        self.device = "cpu"
 
     @staticmethod
-    def value(spec: str, window: dict[str, object]) -> float:
-        lines = window["texts"][: int(window["target_offset"]) + 1]
-        return round(float(window["start"]) + len("".join(lines)) / 100.0 + len(spec) / 1000.0 + int(spec[1:]), 6)
+    def value(spec: str, window: dict[str, object]):
+        if window.get("span"):
+            lines = window["texts"]
+        else:
+            lines = window["texts"][: int(window["target_offset"]) + 1]
+        base = round(float(window["start"]) + len("".join(lines)) / 100.0 + len(spec) / 1000.0 + int(spec[1:]), 6)
+        if window.get("span"):
+            return [round(base + 0.5 * offset, 6) for offset in range(len(lines))]
+        return base
 
     def __call__(self, request: dict[str, object], *, timeout: float, failed: str) -> dict[str, object]:
         self.calls.append(copy.deepcopy(request))
@@ -78,7 +85,7 @@ class FakeHelper:
                 out[str(window["entry_index"])][spec] = self.value(spec, window)
         return {
             "protocol_revision": asr_backends.MULTIMODEL_PROTOCOL_REVISION,
-            "device": "cpu",
+            "device": self.device,
             "models": list(request["models"]),
             "model_identities": {spec: dict(MODEL_IDS[spec]) for spec in request["models"]},
             "windows": out,
@@ -292,16 +299,156 @@ class WindowCacheTests(unittest.TestCase):
             ],
             "model_windows": {"m2": [2]},
         }
-        with mock.patch.object(multimodel_align, "_load", fake_load), \
-                mock.patch.object(multimodel_align, "_resolve_device", lambda device: "cpu", create=True):
-            try:
-                reply = multimodel_align.run_request(request)
-            except Exception as exc:  # pragma: no cover - environment specific helper internals
-                self.skipTest(f"helper needs real runtime: {exc!r}")
+        with mock.patch.object(multimodel_align, "_load", fake_load):
+            reply = multimodel_align.run_request(request)
         self.assertEqual(loaded, ["m2"])
         self.assertEqual(reply["windows"]["2"]["m2"], 2.0)
         self.assertIsNone(reply["windows"]["1"]["m1"])
         self.assertIsNone(reply["windows"]["2"]["m1"])
+
+    # ---- A2 fix1 ----
+
+    def span_windows(self, texts_by_window):
+        return [
+            {"entry_index": 20 + index, "start": 2.0 + 6 * index, "end": 7.0 + 6 * index,
+             "texts": list(texts), "span": True}
+            for index, texts in enumerate(texts_by_window)
+        ]
+
+    def window_key(self, window, protocol_changes=None):
+        with mock.patch.multiple(asr_backends, **{'SPAN_PROTOCOL_REVISION': asr_backends.SPAN_PROTOCOL_REVISION, **(protocol_changes or {})}):
+            return model_cache.multimodel_window_key(
+                asr_backends._multimodel_window_identity(window, "m1", MODEL_IDS["m1"], STEM_SHA, "auto"))
+
+    def test_span_protocol_revision_is_in_identity(self) -> None:
+        for window in (_windows([["alpha"]])[0], self.span_windows([["alpha", "beta"]])[0]):
+            base = self.window_key(window)
+            self.assertEqual(base, self.window_key(window))
+            self.assertNotEqual(base, self.window_key(window, {"SPAN_PROTOCOL_REVISION": "multimodel-span-vNEXT"}))
+            self.assertNotEqual(base, self.window_key(window, {"MULTIMODEL_PROTOCOL_REVISION": "multimodel-align-vNEXT"}))
+
+    def test_span_revision_bump_misses_stored_span_windows(self) -> None:
+        windows = self.span_windows([["alpha", "beta"], ["gamma"]])
+        self.run_payload(windows, FakeHelper())
+        hit = FakeHelper()
+        self.run_payload(windows, hit, whole_key="again")
+        self.assertEqual(hit.calls, [])
+        bumped = FakeHelper()
+        with mock.patch.object(asr_backends, "SPAN_PROTOCOL_REVISION", "multimodel-span-vNEXT"):
+            self.run_payload(windows, bumped, whole_key="bumped")
+        self.assertEqual(len(bumped.computed), 6)
+
+    def test_span_windows_assemble_byte_identically_and_use_all_lines(self) -> None:
+        base = self.span_windows([["alpha", "beta"], ["gamma", "delta", "eps"]])
+        self.run_payload(base, FakeHelper())
+        changed = self.span_windows([["alpha", "beta"], ["gamma", "delta", "CHANGED"]])
+        helper = FakeHelper()
+        payload, status, stats = self.run_payload(changed, helper, whole_key="span2")
+        self.assertEqual(sorted(helper.computed), sorted((spec, "21") for spec in SPECS))
+        self.assertEqual(stats, {"pairs": 6, "cached": 3, "computed": 3, "models_loaded": 3})
+        self.assertIsInstance(payload["windows"]["20"]["m1"], list)
+        self.assertEqual(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            self.full_recompute_bytes(changed),
+        )
+
+    def test_helper_device_differing_from_cached_recomputes_everything(self) -> None:
+        windows = _windows([["alpha"], ["beta"]])
+        self.run_payload(windows, FakeHelper())  # stored on cpu
+        changed = _windows([["alpha"], ["CHANGED"]])
+        helper = FakeHelper()
+        helper.device = "cuda"
+        payload, status, stats = self.run_payload(changed, helper, whole_key="dev")
+        self.assertEqual(len(helper.calls), 2)
+        self.assertEqual(len(helper.calls[0]["windows"]), 1)  # first try: only the missing window
+        self.assertEqual(len(helper.calls[1]["windows"]), 2)  # retry: everything, nothing mixed
+        self.assertEqual(payload["device"], "cuda")
+        self.assertEqual(stats["cached"], 0)
+        self.assertEqual(stats["computed"], 6)
+        for row in payload["windows"].values():
+            for spec in SPECS:
+                self.assertIsNotNone(row[spec])
+        with mock.patch.dict(os.environ, {"LRC_MODEL_CACHE": "0"}):
+            helper_full = FakeHelper()
+            helper_full.device = "cuda"
+            full, _s, _t = self.run_payload(changed, helper_full, args=SimpleNamespace(model_cache=False))
+        self.assertEqual(json.dumps(payload, sort_keys=True), json.dumps(full, sort_keys=True))
+
+    def test_cached_windows_from_two_devices_are_all_recomputed_on_auto(self) -> None:
+        first = _windows([["alpha"]])
+        second = _windows([["beta"]])
+        second[0]["entry_index"] = 11
+        self.run_payload(first, FakeHelper())
+        cuda = FakeHelper()
+        cuda.device = "cuda"
+        self.run_payload(second, cuda, whole_key="cuda-run")
+        both = first + second
+        helper = FakeHelper()
+        payload, _status, stats = self.run_payload(both, helper, whole_key="both")
+        self.assertEqual(stats["cached"], 0)
+        self.assertEqual(stats["computed"], 6)
+        self.assertEqual(len(helper.calls), 1)
+        self.assertEqual(payload["device"], "cpu")
+
+    def test_all_hit_on_auto_reports_the_stored_device(self) -> None:
+        windows = _windows([["alpha"]])
+        stored = FakeHelper()
+        stored.device = "cuda"
+        self.run_payload(windows, stored)
+        helper = FakeHelper()
+        payload, status, _stats = self.run_payload(windows, helper, whole_key="all-hit")
+        self.assertEqual(status, "window-cache-hit")
+        self.assertEqual(helper.calls, [])
+        self.assertEqual(payload["device"], "cuda")
+
+    def test_mms_subprocess_failure_raises_and_run_request_records_error(self) -> None:
+        window = {"entry_index": 5, "start": 0.0, "end": 2.0, "texts": ["a"], "target_offset": 0,
+                  "stem": str(self.stem)}
+        failed = SimpleNamespace(returncode=3, stdout="", stderr="CUDA out of memory")
+        with mock.patch.object(multimodel_align.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as caught:
+                multimodel_align._mms(window, "cpu")
+            self.assertIn("out of memory", str(caught.exception))
+            with mock.patch.object(multimodel_align, "_load", lambda spec, device: (lambda row: multimodel_align._mms(row, device))):
+                reply = multimodel_align.run_request({
+                    "stem": str(self.stem), "models": ["mms"], "device": "cpu", "windows": [window],
+                })
+        self.assertIsNone(reply["windows"]["5"]["mms"])
+        self.assertIn("mms", reply["errors"])
+        self.assertIn("RuntimeError", reply["errors"]["mms"])
+
+    def test_mms_failure_is_not_cached_and_output_matches_full_recompute(self) -> None:
+        windows = _windows([["alpha"], ["beta"]])
+        failing = {"on": True}
+
+        def helper(request, *, timeout, failed):
+            def load(spec, device):
+                def run(row):
+                    if failing["on"] and spec == "m2":
+                        return multimodel_align._mms(row, device)
+                    return FakeHelper.value(spec, row)
+                return run
+            failed_run = SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            with mock.patch.object(multimodel_align, "_load", load), \
+                    mock.patch.object(multimodel_align.subprocess, "run", return_value=failed_run):
+                reply = multimodel_align.run_request({**request, "device": "cpu"})
+            reply["model_identities"] = {spec: dict(MODEL_IDS[spec]) for spec in request["models"]}
+            return reply
+
+        payload, _status, _stats = self.run_payload(windows, helper)
+        # Same output a full recompute gives: None for the failed model, the error recorded.
+        self.assertTrue(all(row["m2"] is None for row in payload["windows"].values()))
+        self.assertIn("m2", payload["errors"])
+        with mock.patch.dict(os.environ, {"LRC_MODEL_CACHE": "0"}):
+            full, _s, _t = self.run_payload(windows, helper, args=SimpleNamespace(model_cache=False))
+        self.assertEqual(json.dumps(payload["windows"], sort_keys=True), json.dumps(full["windows"], sort_keys=True))
+        # Nothing stored for m2: once the subprocess works again, exactly those pairs are computed.
+        failing["on"] = False
+        later = FakeHelper()
+        later_payload, _s, stats = self.run_payload(windows, later, whole_key="later")
+        self.assertEqual(sorted(later.computed), [("m2", "10"), ("m2", "11")])
+        self.assertTrue(all(row["m2"] is not None for row in later_payload["windows"].values()))
+        self.assertEqual(later_payload["errors"], {})
 
 
 if __name__ == "__main__":

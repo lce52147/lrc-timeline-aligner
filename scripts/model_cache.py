@@ -399,7 +399,7 @@ MULTIMODEL_WINDOW_KIND = "multimodel-window"
 
 def identity_multimodel_window(
     *, stem_sha256: str, model: str, model_revision: str, model_blob_sha256: str,
-    protocol_revision: str, device: str, window: Mapping[str, object],
+    protocol_revision: str, span_protocol_revision: str, device: str, window: Mapping[str, object],
 ) -> dict[str, object]:
     """Everything that decides one model's answer for one window (no path, no entry index)."""
     return {
@@ -408,6 +408,7 @@ def identity_multimodel_window(
         "model_revision": model_revision,
         "model_blob_sha256": model_blob_sha256,
         "helper_protocol_revision": protocol_revision,
+        "span_protocol_revision": span_protocol_revision,
         "device": str(device),
         "window": dict(window),
     }

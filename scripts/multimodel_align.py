@@ -291,7 +291,8 @@ def _mms(row: dict[str, Any], device: str) -> float | None:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode or not output.is_file():
-            return None
+            # A failed subprocess is not an answer: raise so run_request records the error.
+            raise RuntimeError(f"ctc_align exit {proc.returncode}: {(proc.stderr or '')[-300:].strip()}")
         payload = json.loads(output.read_text(encoding="utf-8"))
         entries = payload.get("entries")
         if not isinstance(entries, list) or not entries:
