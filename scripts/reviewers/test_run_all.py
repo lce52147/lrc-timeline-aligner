@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -104,6 +105,58 @@ class RunAllRunnerTests(StubCase):
         self.assertEqual(target.read_text(encoding="utf-8"), f"--x 1 {target}")
 
 
+class StepIsolationTests(StubCase):
+    def load_run_all(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_run_all_under_test", RUN_ALL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_env_is_restored_and_helper_pools_closed_after_each_step(self) -> None:
+        import runtime_base
+        closed: list[str] = []
+
+        class FakePool:
+            def close(self) -> None:
+                closed.append("closed")
+
+        key = ("a", "b", "whisperx", "c")
+        runtime_base.FAKE_POOL_FOR_TEST = FakePool()
+        self.addCleanup(lambda: delattr(runtime_base, "FAKE_POOL_FOR_TEST"))
+        self.addCleanup(runtime_base._PERSISTENT_HELPER_POOLS.pop, key, None)
+        (self.root / "leak.py").write_text(
+            "import os, runtime_base\n"
+            "def main():\n"
+            "    os.environ['HF_HUB_OFFLINE'] = '1'\n"
+            "    runtime_base._PERSISTENT_HELPER_POOLS[('a', 'b', 'whisperx', 'c')] = runtime_base.FAKE_POOL_FOR_TEST\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        run_all = self.load_run_all()
+        cleanup = mock.patch.object(runtime_base, "_cleanup_managed_temp_dirs_since", lambda *a, **k: None)
+        with mock.patch.dict(os.environ, {}, clear=False), cleanup:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+            self.assertEqual(run_all.run_step("WX", str(self.root / "leak.py"), []), 0)
+            self.assertNotIn("HF_HUB_OFFLINE", os.environ)
+            self.assertEqual(closed, ["closed"])
+            self.assertNotIn(key, runtime_base._PERSISTENT_HELPER_POOLS)
+
+    def test_env_is_restored_when_the_step_raises(self) -> None:
+        (self.root / "leakboom.py").write_text(
+            "import os\n"
+            "def main():\n"
+            "    os.environ['LRC_LEAK_TEST'] = '1'\n"
+            "    raise RuntimeError('x')\n",
+            encoding="utf-8",
+        )
+        run_all = self.load_run_all()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LRC_LEAK_TEST", None)
+            self.assertEqual(run_all.run_step("WX", str(self.root / "leakboom.py"), []), 1)
+            self.assertNotIn("LRC_LEAK_TEST", os.environ)
+
+
 class SingleProcessDriverTests(StubCase):
     def drive(self, steps: list[tuple[str, str]], timeout: float | None = 60.0):
         results: list[tuple[str, int, float]] = []
@@ -192,6 +245,20 @@ class AcquireIntegrationTests(StubCase):
             cache_policy=r2_pipeline.model_cache.ModelCachePolicy(enabled=False),
         )
         return summary, work
+
+    def test_exception_path_records_elapsed_seconds(self) -> None:
+        def slow_boom(*args, **kwargs):
+            time.sleep(0.2)
+            raise RuntimeError("driver broke")
+
+        plan = [("WX", self.command("ok"))]
+        with mock.patch.object(r2_pipeline, "run_reviewer_steps_single_process", side_effect=slow_boom):
+            with self.assertRaises(RuntimeError):
+                self.acquire("1", plan)
+        status = json.loads((self.root / "work-1" / "reviewer-status.json").read_text(encoding="utf-8"))
+        entry = status["steps"]["WX"]
+        self.assertEqual(entry["status"], "error:RuntimeError")
+        self.assertGreaterEqual(entry["seconds"], 0.15)
 
     def test_single_process_statuses_equal_per_process_statuses(self) -> None:
         plan = [("HUBP_PLAN", self.command("ret2")), ("HUBP", self.command("ok", "hubp")),

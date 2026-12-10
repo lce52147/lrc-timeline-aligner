@@ -16,6 +16,7 @@ import argparse
 import gc
 import importlib.util
 import json
+import os
 import sys
 import time
 import traceback
@@ -60,10 +61,22 @@ def release_step_memory(module_name: str) -> None:
             pass
 
 
+def close_helper_pools() -> None:
+    """Do what the standalone process's atexit hook did when a step ended."""
+    runtime_base = sys.modules.get("runtime_base")
+    if runtime_base is None:
+        return
+    try:
+        runtime_base._close_persistent_helper_pools()
+    except Exception:  # noqa: BLE001 - cleanup must never change a step's result
+        traceback.print_exc()
+
+
 def run_step(name: str, script: str, argv: list[str]) -> int:
     """Call ``main()`` of ``script`` like ``python script *argv`` would."""
     module_name = f"_reviewer_step_{Path(script).stem}"
     saved_argv = sys.argv
+    saved_environ = dict(os.environ)
     sys.argv = [script, *argv]
     try:
         spec = importlib.util.spec_from_file_location(module_name, script)
@@ -81,6 +94,9 @@ def run_step(name: str, script: str, argv: list[str]) -> int:
         return 1
     finally:
         sys.argv = saved_argv
+        close_helper_pools()
+        os.environ.clear()
+        os.environ.update(saved_environ)
         release_step_memory(module_name)
 
 

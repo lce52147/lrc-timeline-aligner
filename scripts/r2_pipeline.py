@@ -1033,9 +1033,11 @@ def acquire_reviewer_evidence(
         include_hub=include_hub,
     )
     plan_ok = True
+    step_clock = time.perf_counter()
 
     def record_step(name: str, code: int, elapsed: float) -> None:
-        nonlocal plan_ok
+        nonlocal plan_ok, step_clock
+        step_clock = time.perf_counter()
         status_payload: Mapping[str, object] | None = None
         if name == "HUB" and data_path.is_file():
             loaded = json.loads(data_path.read_text(encoding="utf-8-sig"))
@@ -1064,7 +1066,7 @@ def acquire_reviewer_evidence(
                 statuses[pending] = {
                     "status": f"error:{type(exc).__name__}",
                     "exit_code": None,
-                    "seconds": 0.0,
+                    "seconds": round(max(0.0, time.perf_counter() - step_clock), 6),
                 }
             _write_json(status_path, {"schema": 1, "steps": statuses})
             raise
