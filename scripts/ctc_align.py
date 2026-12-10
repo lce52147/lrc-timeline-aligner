@@ -238,27 +238,76 @@ def configure_chunked_feature_extractor(
           file=sys.stderr, flush=True)
 
 
+def load_mms_fa(device: str) -> tuple[torch.nn.Module, object, object]:
+    """Load MMS_FA once: (model, tokenizer, aligner), ready for align_transcript."""
+    bundle = torchaudio.pipelines.MMS_FA
+    model = bundle.get_model(with_star=False).to(device).eval()
+    configure_chunked_feature_extractor(model)
+    return model, bundle.get_tokenizer(), bundle.get_aligner()
+
+
+def check_window(start: float | None, end: float | None) -> None:
+    if start is not None and start < 0:
+        raise RuntimeError("--start must be non-negative")
+    if end is not None and end <= 0:
+        raise RuntimeError("--end must be positive")
+    if start is not None and end is not None and end <= start:
+        raise RuntimeError("--end must be greater than --start")
+
+
+def check_transcript(lines: object) -> list[str]:
+    if not isinstance(lines, list) or not all(isinstance(item, str) for item in lines):
+        raise RuntimeError("--transcript must be a JSON list of strings")
+    return lines
+
+
+def build_romanizers(romanization: str = "auto") -> tuple[object, object | None]:
+    converter = build_romanizer()
+    tagger = build_unidic_tagger() if romanization != "pykakasi" else None
+    if romanization == "unidic" and tagger is None:
+        raise RuntimeError("--romanization unidic requires fugashi with a UniDic dictionary")
+    return converter, tagger
+
+
 def main() -> int:
     args = build_parser().parse_args()
     audio_path = Path(args.audio)
     transcript_path = Path(args.transcript)
     output_path = Path(args.output)
-    if args.start is not None and args.start < 0:
-        raise RuntimeError("--start must be non-negative")
-    if args.end is not None and args.end <= 0:
-        raise RuntimeError("--end must be positive")
-    if args.start is not None and args.end is not None and args.end <= args.start:
-        raise RuntimeError("--end must be greater than --start")
-    time_offset = float(args.start or 0.0)
+    check_window(args.start, args.end)
+    lines = check_transcript(json.loads(transcript_path.read_text(encoding="utf-8")))
+    converter, tagger = build_romanizers(args.romanization)
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device = args.device
+    payload = align_transcript(
+        audio_path, lines, converter, tagger, device, args.start, args.end, load_mms_fa
+    )
+    output_path.write_text(payload_json(payload), encoding="utf-8")
+    return 0
 
-    lines = json.loads(transcript_path.read_text(encoding="utf-8"))
-    if not isinstance(lines, list) or not all(isinstance(item, str) for item in lines):
-        raise RuntimeError("--transcript must be a JSON list of strings")
 
-    converter = build_romanizer()
-    tagger = build_unidic_tagger() if args.romanization != "pykakasi" else None
-    if args.romanization == "unidic" and tagger is None:
-        raise RuntimeError("--romanization unidic requires fugashi with a UniDic dictionary")
+def payload_json(payload: dict[str, object]) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def align_transcript(
+    audio_path: Path,
+    lines: list[str],
+    converter: object,
+    tagger: object | None,
+    device: str,
+    start: float | None,
+    end: float | None,
+    load_model,
+) -> dict[str, object]:
+    """Align one window; ``load_model(device)`` returns (model, tokenizer, aligner).
+
+    The CLI loads MMS_FA per call; multimodel_align passes a loader that keeps
+    one model for a whole request.  Everything else is the same code path.
+    """
+    time_offset = float(start or 0.0)
     pairs = [transcript_romanize(converter, tagger, line) for line in lines]
     romanized = [pair[0] for pair in pairs]
     romanization_sources = [pair[1] for pair in pairs]
@@ -266,18 +315,9 @@ def main() -> int:
         empty = [index + 1 for index, item in enumerate(romanized) if not item]
         raise RuntimeError(f"Could not romanize transcript entries: {empty}")
 
-    bundle = torchaudio.pipelines.MMS_FA
-    if args.device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    else:
-        device = args.device
-
-    waveform = decode_audio(audio_path, args.start, args.end)
+    waveform = decode_audio(audio_path, start, end)
     duration = waveform.shape[1] / SAMPLE_RATE
-    model = bundle.get_model(with_star=False).to(device).eval()
-    configure_chunked_feature_extractor(model)
-    tokenizer = bundle.get_tokenizer()
-    aligner = bundle.get_aligner()
+    model, tokenizer, aligner = load_model(device)
     # FP32 memory-efficient SDPA keeps full-song context while avoiding the
     # quadratic attention matrix allocation on CUDA. Never silently fall back
     # to the high-memory math backend if this kernel is unavailable.
@@ -372,8 +412,7 @@ def main() -> int:
         "emission_frames": int(emission.shape[0]),
         "entries": rows,
     }
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 0
+    return payload
 
 
 if __name__ == "__main__":

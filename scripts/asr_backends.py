@@ -27,8 +27,9 @@ from report_trust import _RUNTIME_WHISPERX_EXECUTION_PROVENANCE_KEY, _backend_pa
 from timing_core import BoundedRetryCapability, CTC_SEVERE_INTERNAL_GAP_SECONDS, FinalTimingState, LocalWhisperCapability, RAW_ORDER_ANCHOR_SOURCE, RecoveryProvenance, TRUSTED_ALIGNMENT_SCORE, TimingCandidate, WhisperXRuntimeProvenance, _RUNTIME_BOUNDED_RETRY_CAPABILITY_KEY, _WHISPERX_HELPER_PROTOCOL_REVISION, _occurrence_binding_has_strong_context, normalize_timing_candidate
 from lyrics_io import AsrSegment, LyricEntry, compact_latin, entry_sung_text, first_forced_char_time, is_instrumental_marker, japanese_romaji, normalize_match_text, ratio_percent, sequence_ratio
 from audio_features import HOP_SECONDS, SAMPLE_RATE, prepare_vocal_ctc_audio, vocal_cache_identity
-from runtime_base import AlignmentEvidenceRejected, LrcError, WhisperXEvidenceBundleError, _bounded_retry_protocol_revision, _canonical_json_digest, _ctc_model_blob_sha256, _managed_temp_dir, _model_cache_key, _model_cache_only, _model_cache_path, _model_cache_read, _model_cache_write, _path_sha256, _remove_stale_output, _run_model_helper_command, _stable_file_sha256, _timing_content_digest, canonicalize_lrc_time, default_ctc_python, default_whisper_cli, default_whisper_model, default_whisperx_python, gpu_compute_phase, progress_log, run_command, whispercpp_gpu_lock
+from runtime_base import AlignmentEvidenceRejected, LrcError, WhisperXEvidenceBundleError, _bounded_retry_protocol_revision, _canonical_json_digest, _ctc_model_blob_sha256, _managed_temp_dir, _model_cache_key, _model_cache_only, _model_cache_policy, _model_cache_path, _model_cache_read, _model_cache_write, _path_sha256, _remove_stale_output, _run_model_helper_command, _stable_file_sha256, _timing_content_digest, canonicalize_lrc_time, default_ctc_python, default_whisper_cli, default_whisper_model, default_whisperx_python, gpu_compute_phase, progress_log, run_command, whispercpp_gpu_lock
 from runtime_base import UnboundNamespace, bind_late_callbacks as _bind_late_callbacks
+from runtime_base import DEFAULT_MODEL_CACHE_DIR
 import lrc_stage_timings
 
 
@@ -52,6 +53,237 @@ _RUNTIME_WHISPERX_ALIGNMENT_METADATA_KEY = "_runtime_whisperx_alignment_provenan
 
 
 _LOCAL_WHISPER_PROTOCOL_REVISION = "whispercpp-large-v3+whisperx-bounded-local-v5-batch-phase-scoped"
+
+
+def _run_multimodel_helper(request: dict[str, object], *, timeout: float, failed: str) -> object:
+    """One multimodel_align.py pass in the CTC python; no console window."""
+    helper = Path(__file__).with_name("multimodel_align.py")
+    proc = subprocess.run(
+        [str(default_ctc_python()), str(helper)],
+        input=json.dumps(request, ensure_ascii=False, sort_keys=True),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise LrcError(f"{failed} failed ({proc.returncode}): {proc.stderr[-1200:]}")
+    return json.loads(proc.stdout)
+
+
+def _multimodel_window_identity(
+    window: Mapping[str, object],
+    spec: str,
+    model_id: Mapping[str, str],
+    stem_sha: str,
+    device: str,
+) -> dict[str, object] | None:
+    """Cache identity of one (model, window), or None when the window cannot be cached.
+
+    A window's answer depends only on the stem audio, the lines the helper
+    actually aligns (the same slice multimodel_align._lines takes), the
+    span flag, the start/end, the model and the device; entry_index only
+    names the slot in the response and is left out.
+    """
+    try:
+        start = float(window["start"])
+        end = float(window["end"])
+        texts = window.get("texts")
+        if not isinstance(texts, list) or not all(isinstance(item, str) for item in texts):
+            return None
+        if window.get("span"):
+            lines = list(texts)
+        else:
+            target = int(window["target_offset"])
+            if not 0 <= target < len(texts):
+                return None
+            lines = texts[:target + 1]
+    except (KeyError, TypeError, ValueError):
+        return None
+    identity = model_cache.identity_multimodel_window(
+        stem_sha256=str(stem_sha),
+        model=spec,
+        model_revision=str(model_id.get("model_revision")),
+        model_blob_sha256=str(model_id.get("model_blob_sha256")),
+        protocol_revision=MULTIMODEL_PROTOCOL_REVISION,
+        span_protocol_revision=SPAN_PROTOCOL_REVISION,
+        device=device,
+        window={"span": bool(window.get("span")), "start": start, "end": end, "lines": lines},
+    )
+    try:
+        model_cache.assert_portable_identity(identity)
+    except model_cache.NonPortableIdentity:
+        return None
+    return identity
+
+
+def _multimodel_window_entry(payload: object) -> tuple[object, str] | None:
+    """(value, resolved device) of a stored window entry; None when it is unusable."""
+    def number(item: object) -> bool:
+        return isinstance(item, (int, float)) and not isinstance(item, bool)
+    if not isinstance(payload, dict) or "value" not in payload or not isinstance(payload.get("device"), str):
+        return None
+    value = payload["value"]
+    if value is None or number(value):
+        return value, payload["device"]
+    if isinstance(value, list) and all(item is None or number(item) for item in value):
+        return value, payload["device"]
+    return None
+
+
+def _multimodel_window_payload(
+    *,
+    cache_request: Mapping[str, object],
+    stem: Path,
+    stem_sha: str,
+    model_specs: list[str],
+    model_ids: Mapping[str, Mapping[str, str]],
+    cache_key: str,
+    cache_identity: dict[str, object],
+    args: argparse.Namespace,
+    timeout: float,
+    messages: tuple[str, str, str],
+    helper_runner=None,
+) -> tuple[dict[str, object], str, dict[str, int] | None]:
+    """The helper payload for ``cache_request``: whole cache, else per-(model, window) cache.
+
+    Only the (model, window) pairs with no stored answer go to the helper, and
+    a model with nothing left to run is not loaded (nothing is started when
+    every pair is stored). The assembled payload is the one a full run returns.
+    ``messages`` = (helper name for a failure, non-object message, revision-mismatch message).
+    """
+    whole_miss: ModelCacheMiss | None = None
+    try:
+        payload = _model_cache_read("multimodel-consensus", cache_key, cache_identity, args)
+    except ModelCacheMiss as exc:
+        payload, whole_miss = None, exc
+    if payload is not None:
+        return payload, "cache-hit", None
+    run_helper = helper_runner or _run_multimodel_helper
+
+    def call(request: dict[str, object]) -> dict[str, object]:
+        reply = run_helper(request, timeout=timeout, failed=messages[0])
+        if not isinstance(reply, dict):
+            raise LrcError(messages[1])
+        if reply.get("protocol_revision") != MULTIMODEL_PROTOCOL_REVISION:
+            raise LrcError(messages[2])
+        return reply
+
+    policy = _model_cache_policy(args)
+    if not policy.enabled:
+        payload = call({**cache_request, "stem": str(stem)})
+        return payload, "cache-filled", None
+
+    windows = list(cache_request["windows"])
+    requested_device = str(cache_request["device"])
+    indexes = [str(int(window["entry_index"])) for window in windows]
+    identities = {
+        (spec, index): _multimodel_window_identity(window, spec, model_ids[spec], stem_sha, requested_device)
+        for spec in model_specs
+        for window, index in zip(windows, indexes)
+    }
+    reader = model_cache.ModelCachePolicy(enabled=True, read_only=False)
+    cached: dict[tuple[str, str], tuple[object, str]] = {}
+    for pair, identity in identities.items():
+        if identity is None:
+            continue
+        entry = _multimodel_window_entry(model_cache.read(
+            model_cache.MULTIMODEL_WINDOW_KIND,
+            model_cache.multimodel_window_key(identity),
+            identity,
+            reader,
+            DEFAULT_MODEL_CACHE_DIR,
+        ))
+        if entry is not None:
+            cached[pair] = entry
+    if requested_device == "auto" and len({device for _, device in cached.values()}) > 1:
+        cached = {}  # stored on different devices: numerics may differ, recompute
+
+    for _attempt in range(2):
+        misses = {
+            spec: [index for index in indexes if (spec, index) not in cached]
+            for spec in model_specs
+        }
+        misses = {spec: found for spec, found in misses.items() if found}
+        if misses and whole_miss is not None:
+            raise whole_miss  # cache-only: a missing window is a cache miss
+        reply: dict[str, object] | None = None
+        if misses:
+            needed = {index for found in misses.values() for index in found}
+            reply = call({
+                **cache_request,
+                "models": [spec for spec in model_specs if spec in misses],
+                "windows": [w for w, index in zip(windows, indexes) if index in needed],
+                "model_windows": misses,
+                "stem": str(stem),
+            })
+            if not isinstance(reply.get("windows"), dict):
+                raise LrcError(messages[1])
+            if cached and {device for _, device in cached.values()} != {reply.get("device")}:
+                cached = {}  # the helper resolved another device than the stored answers
+                continue
+        break
+
+    fresh_windows = reply["windows"] if reply is not None else {}
+    errors = dict(reply.get("errors") or {}) if reply is not None else {}
+    if reply is not None:
+        device = reply.get("device")
+    elif requested_device != "auto":
+        device = requested_device
+    else:
+        device = next(iter({device for _, device in cached.values()}))
+    assembled: dict[str, dict[str, object]] = {}
+    for index in indexes:
+        row: dict[str, object] = {}
+        for spec in model_specs:
+            if (spec, index) in cached:
+                row[spec] = cached[(spec, index)][0]
+            else:
+                row[spec] = (fresh_windows.get(index) or {}).get(spec)
+        assembled[index] = row
+    helper_identities = (reply.get("model_identities") if reply is not None else None) or {}
+    payload = {
+        "protocol_revision": MULTIMODEL_PROTOCOL_REVISION,
+        "device": device,
+        "models": list(model_specs),
+        "model_identities": {
+            spec: helper_identities.get(spec) or dict(model_ids[spec]) for spec in model_specs
+        },
+        "windows": assembled,
+        "errors": errors,
+    }
+    for spec, found in misses.items():
+        for index in found:
+            identity = identities[(spec, index)]
+            value = assembled[index][spec]
+            # A None next to a recorded error may be a failure, not an answer: never store it.
+            if identity is None or (value is None and spec in errors):
+                continue
+            if _multimodel_window_entry({"value": value, "device": str(device)}) is None:
+                continue
+            try:
+                model_cache.write(
+                    model_cache.MULTIMODEL_WINDOW_KIND,
+                    model_cache.multimodel_window_key(identity),
+                    identity,
+                    {"value": value, "device": str(device)},
+                    policy,
+                    DEFAULT_MODEL_CACHE_DIR,
+                )
+            except OSError:
+                pass
+    _model_cache_write("multimodel-consensus", cache_key, cache_identity, payload, args)
+    stats = {
+        "pairs": len(model_specs) * len(windows),
+        "cached": len(cached),
+        "computed": sum(len(found) for found in misses.values()),
+        "models_loaded": len(misses),
+    }
+    return payload, ("cache-filled" if misses else "window-cache-hit"), stats
 
 
 def _apply_multimodel_consensus_runtime(
@@ -142,39 +374,24 @@ def _apply_multimodel_consensus_runtime(
     diagnostic["models"] = model_specs
 
     try:
-        payload = _model_cache_read(
-            "multimodel-consensus", cache_key, cache_identity, args
+        payload, cache_status, window_stats = _multimodel_window_payload(
+            cache_request=cache_request,
+            stem=stem,
+            stem_sha=str(stem_sha),
+            model_specs=model_specs,
+            model_ids=model_ids,
+            cache_key=cache_key,
+            cache_identity=cache_identity,
+            args=args,
+            timeout=max(900.0, float(getattr(args, "crossline_retry_timeout", 180.0))),
+            messages=(
+                "multimodel helper",
+                "multimodel helper returned a non-object",
+                "multimodel helper protocol revision mismatch",
+            ),
         )
-        if payload is not None:
-            cache_status = "cache-hit"
-        else:
-            helper = Path(__file__).with_name("multimodel_align.py")
-            request = {**cache_request, "stem": str(stem)}
-            proc = subprocess.run(
-                [str(default_ctc_python()), str(helper)],
-                input=json.dumps(request, ensure_ascii=False, sort_keys=True),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(900.0, float(getattr(args, "crossline_retry_timeout", 180.0))),
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise LrcError(
-                    f"multimodel helper failed ({proc.returncode}): "
-                    f"{proc.stderr[-1200:]}"
-                )
-            payload = json.loads(proc.stdout)
-            if not isinstance(payload, dict):
-                raise LrcError("multimodel helper returned a non-object")
-            if payload.get("protocol_revision") != MULTIMODEL_PROTOCOL_REVISION:
-                raise LrcError("multimodel helper protocol revision mismatch")
-            _model_cache_write(
-                "multimodel-consensus", cache_key, cache_identity, payload, args
-            )
-            cache_status = "cache-filled"
+        if window_stats is not None:
+            diagnostic["window_cache"] = window_stats
     except ModelCacheMiss:
         raise
     except (LrcError, OSError, ValueError, TypeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
@@ -482,29 +699,24 @@ def _apply_span_rescue_runtime(
     ]
     mark = time.monotonic()
     try:
-        payload = _model_cache_read("multimodel-consensus", cache_key, cache_identity, args)
-        if payload is not None:
-            diagnostic["cache_status"] = "cache-hit"
-        else:
-            helper = Path(__file__).with_name("multimodel_align.py")
-            proc = subprocess.run(
-                [str(default_ctc_python()), str(helper)],
-                input=json.dumps({**cache_request, "stem": str(stem)}, ensure_ascii=False, sort_keys=True),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=SPAN_HELPER_TIMEOUT_SECONDS,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise LrcError(f"span helper failed ({proc.returncode}): {proc.stderr[-1200:]}")
-            payload = json.loads(proc.stdout)
-            if not isinstance(payload, dict) or payload.get("protocol_revision") != MULTIMODEL_PROTOCOL_REVISION:
-                raise LrcError("span helper returned an unexpected payload")
-            _model_cache_write("multimodel-consensus", cache_key, cache_identity, payload, args)
-            diagnostic["cache_status"] = "cache-filled"
+        payload, diagnostic["cache_status"], window_stats = _multimodel_window_payload(
+            cache_request=cache_request,
+            stem=stem,
+            stem_sha=str(stem_sha),
+            model_specs=model_specs,
+            model_ids=model_ids,
+            cache_key=cache_key,
+            cache_identity=cache_identity,
+            args=args,
+            timeout=SPAN_HELPER_TIMEOUT_SECONDS,
+            messages=(
+                "span helper",
+                "span helper returned an unexpected payload",
+                "span helper returned an unexpected payload",
+            ),
+        )
+        if window_stats is not None:
+            diagnostic["window_cache"] = window_stats
     except ModelCacheMiss:
         raise
     except (LrcError, OSError, ValueError, TypeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
