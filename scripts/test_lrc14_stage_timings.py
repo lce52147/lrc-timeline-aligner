@@ -635,5 +635,21 @@ class R2TimingTests(unittest.TestCase):
         self.assertEqual(timings["stages"][1]["status"], "error:RuntimeError")
 
 
+_FALLBACK_ENV = None
+
+
+def setUpModule() -> None:
+    # These tests stub _run_logged, i.e. the one-process-per-step path.
+    global _FALLBACK_ENV
+    from unittest import mock as _mock
+    _FALLBACK_ENV = _mock.patch.dict("os.environ", {"LRC_REVIEWERS_SINGLE_PROCESS": "0"})
+    _FALLBACK_ENV.start()
+
+
+def tearDownModule() -> None:
+    if _FALLBACK_ENV is not None:
+        _FALLBACK_ENV.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
