@@ -288,6 +288,7 @@ def _mms(row: dict[str, Any], device: str) -> float | None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode or not output.is_file():
             return None
@@ -345,16 +346,33 @@ def run_request(request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("window must be an object")
         windows.append({**raw, "stem": str(stem)})
+    # Optional per-model restriction ({spec: [entry_index, ...]}): a model with
+    # nothing to run is never loaded. Absent = every model runs every window.
+    raw_model_windows = request.get("model_windows")
+    model_windows: dict[str, set[str]] | None = None
+    if raw_model_windows is not None:
+        if not isinstance(raw_model_windows, dict):
+            raise ValueError("model_windows must be an object")
+        model_windows = {
+            str(spec): {str(int(index)) for index in indexes}
+            for spec, indexes in raw_model_windows.items()
+        }
     errors: dict[str, str] = {}
     outputs: dict[str, dict[str, float | None]] = {
         str(int(window["entry_index"])): {spec: None for spec in models}
         for window in windows
     }
     for spec in models:
+        wanted = windows
+        if model_windows is not None:
+            allowed = model_windows.get(spec, set())
+            wanted = [w for w in windows if str(int(w["entry_index"])) in allowed]
+            if not wanted:
+                continue
         model: Callable[[dict[str, Any]], float | None] | None = None
         try:
             model = _load(spec, device)
-            for window in windows:
+            for window in wanted:
                 entry_index = str(int(window["entry_index"]))
                 try:
                     outputs[entry_index][spec] = model(window)

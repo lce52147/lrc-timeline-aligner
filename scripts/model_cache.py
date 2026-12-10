@@ -392,6 +392,35 @@ def identity_multimodel_consensus(
     }
 
 
+#: Per-(model, window) multimodel results. Deliberately outside ALL_KINDS: the
+#: key is a digest of the whole identity and the migration tool never sees it.
+MULTIMODEL_WINDOW_KIND = "multimodel-window"
+
+
+def identity_multimodel_window(
+    *, stem_sha256: str, model: str, model_revision: str, model_blob_sha256: str,
+    protocol_revision: str, device: str, window: Mapping[str, object],
+) -> dict[str, object]:
+    """Everything that decides one model's answer for one window (no path, no entry index)."""
+    return {
+        "vocal_stem_sha256": stem_sha256,
+        "model": str(model),
+        "model_revision": model_revision,
+        "model_blob_sha256": model_blob_sha256,
+        "helper_protocol_revision": protocol_revision,
+        "device": str(device),
+        "window": dict(window),
+    }
+
+
+def multimodel_window_key(identity: Mapping[str, object]) -> str:
+    return content_digest({
+        "schema": MODEL_CACHE_KEY_REVISION,
+        "kind": MULTIMODEL_WINDOW_KIND,
+        "identity": dict(identity),
+    })
+
+
 def identity_local_whisper(
     *, audio_sha256: str, whisper_model_sha256: str, protocol_revision: str, request_revision: str,
 ) -> dict[str, object]:
@@ -443,5 +472,6 @@ __all__ = [
     "model_cache_key", "key_from_identity", "cache_path", "assert_portable_identity",
     "read", "write", "write_envelope", "content_digest",
     "IDENTITY_KEYED_KINDS", "EXTERNALLY_KEYED_KINDS", "WHOLE_IDENTITY_KEYED_KINDS", "ALL_KINDS",
-    "PORTABLE_IDENTITY_TEXT_KEYS",
+    "PORTABLE_IDENTITY_TEXT_KEYS", "MULTIMODEL_WINDOW_KIND", "identity_multimodel_window",
+    "multimodel_window_key",
 ]
