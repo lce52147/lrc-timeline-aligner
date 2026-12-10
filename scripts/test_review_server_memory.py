@@ -1,6 +1,8 @@
 """Review server memory behaviour: slim discovery cache, payload reuse across full rebuilds, MemoryError handling (REVIEWOOM)."""
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import pathlib
@@ -265,6 +267,62 @@ class RebuildReuse(Fixture):
             store.reload()
         self.assertEqual(calls["load"], ["s0.align-report.json"])
 
+    def test_a_reused_payload_is_the_same_object_and_is_not_mutated_by_a_rebuild(self) -> None:
+        store = self.make_store()
+        before_objects = list(store.songs)
+        before = [copy.deepcopy(song["rows"]) for song in store.songs]
+        served = [json.dumps(review_server._public_song(song), default=str, sort_keys=True) for song in store.songs]
+        applied = []
+        real = review_server._apply_romaji
+        with mock.patch.object(review_server, "_apply_romaji", lambda song: (applied.append(song["song"]), real(song))[1]):
+            store.reload()
+        self.assertEqual(applied, [], "a reused payload is shared with the live list: nothing touches it off-lock")
+        self.assertTrue(all(new is old for new, old in zip(store.songs, before_objects)))
+        self.assertEqual([song["rows"] for song in store.songs], before)
+        self.assertEqual([json.dumps(review_server._public_song(song), default=str, sort_keys=True) for song in store.songs], served,
+                         "the romaji a client gets is unchanged: _public_song applies it at every serve")
+
+    def test_an_original_path_that_reappears_makes_a_relocated_song_read_again(self) -> None:
+        for name in ("s0", "s1"):
+            self.own_folder(name)
+        away = self.root / "Away"
+        away.mkdir()
+        report, audio, lrc = self.song("moved", folder=self.root / "Lib" / "s1", output=away / "moved.lrc")
+        (audio.parent / "moved.lrc").write_bytes(b"[00:01.00]one\n[00:02.00]two\n")  # the LRC beside the audio: the report's own path (Away) is missing
+        self.age_everything()
+        store = review_server.ReviewStore(self.reports, [], scan_report_dir=True)
+        moved = next(song for song in store.songs if song["song"] == "moved")
+        self.assertEqual(moved["output_path"], str(audio.parent / "moved.lrc"))
+        self.assertEqual(moved["report_data"]["review_relocated_from"], {"output_path": str(away / "moved.lrc")})
+        self.assertIn(str(report), store._stamps)
+        (away / "moved.lrc").write_bytes(b"[00:01.00]one\n[00:02.00]ORIGINAL\n")  # the user restores the original LRC
+        calls, load, payload = self.counted()
+        with load, payload:
+            store.reload()
+        self.assertEqual(calls["payload"], ["moved.align-report.json"])
+
+    def test_a_harmony_stem_that_appears_after_its_sidecar_makes_the_song_read_again(self) -> None:
+        for index in range(2):
+            self.own_folder(f"s{index}")
+        stems = self.root / "Stems"
+        stems.mkdir()
+        stem = stems / "s1.harm.flac"
+        lrc = self.root / "Lib" / "s1" / "s1.lrc"
+        sidecar = self.root / "Lib" / "s1" / ("s1" + review_server.harmony_candidates.SUFFIX)
+        sidecar.write_text(json.dumps({"schema": review_server.harmony_candidates.SCHEMA, "lrc_sha256": hashlib.sha256(lrc.read_bytes()).hexdigest(),
+                                       "lines_total": 2, "harmony_audio": str(stem), "lines": [{"entry": 1, "start_cs": 100}]}), encoding="utf-8")
+        self.age_everything()
+        store = review_server.ReviewStore(self.reports, [], scan_report_dir=True)
+        self.assertFalse(store.songs[1]["has_harmony"], "the stem is not there yet")
+        self.assertIn(str(stem), [item for item, _ in review_server._payload_stamp(store.songs[1])[0]], "its path is stamped although it is absent")
+        stem.write_bytes(b"0123456789")
+        calls, load, payload = self.counted()
+        with load, payload:
+            store.reload()
+        self.assertEqual(calls["payload"], ["s1.align-report.json"])
+        self.assertTrue(store.songs[1]["has_harmony"])
+        self.assertEqual(store.songs[1]["harmony_audio_path"], str(stem))
+
     def test_a_report_that_turns_corrupt_is_excluded_not_reused(self) -> None:
         store = self.make_store(2)
         (self.reports / "s0.align-report.json").write_text("{broken", encoding="utf-8")
@@ -365,6 +423,58 @@ class MemoryErrors(Fixture):
         self.assertEqual(len(self.store.songs), 3)
         self.assertTrue(self.store._rebuild_pending)
         self.assertFalse(any("load_error" in song for song in self.store.songs), "never a stub for an out-of-memory report")
+
+    def test_import_after_an_abandoned_rebuild_does_not_report_the_song_as_imported(self) -> None:
+        report, audio, _lrc = self.song("fresh")
+        before = (self.store.generation, list(self.store.changes), self.store.version, dict(self.store.file_stats), list(self.store.songs))
+        patch, _counter = self.failing_read("fresh.align-report.json")
+        with patch, mock.patch.object(sys, "stderr"):
+            self.assertFalse(self.store.reload(), "reload says the rebuild was abandoned")
+            self.store.add_target(str(audio))
+        self.assertEqual((self.store.generation, list(self.store.changes), self.store.version, dict(self.store.file_stats), list(self.store.songs)), before,
+                         "no bump, no new baseline: the song is not listed yet")
+        self.assertTrue(self.store._rebuild_pending)
+        self.assertIn(review_server.review_checklist.audio_key(str(audio)), self.store._pinned, "the pin stays: the retry lists it")
+        self.store._retry_at = 0.0
+        self.store.refresh_if_changed()
+        self.assertIn("fresh", [song["song"] for song in self.store.songs])
+
+    def test_import_with_an_adopted_rebuild_bumps_as_before(self) -> None:
+        _report, audio, _lrc = self.song("fresh")
+        generation = self.store.generation
+        self.assertTrue(self.store.reload())
+        self.store.add_target(str(audio))
+        self.assertEqual(self.store.generation, generation + 1)
+        self.assertEqual(self.store.changes[-1][1], "full")
+        self.assertIn("fresh", [song["song"] for song in self.store.songs])
+
+    def test_while_backing_off_a_change_owned_by_single_songs_still_refreshes_those_songs(self) -> None:
+        self.store._rebuild_pending = True
+        self.store._retry_at = review_server.time.monotonic() + 1000
+        generation = self.store.generation
+        lrc = self.root / "Music" / "Album" / "s1.lrc"
+        lrc.write_bytes(b"[00:01.00]one\n[00:02.00]CHANGED\n")
+        with mock.patch.object(self.store, "_build", side_effect=AssertionError("no full rebuild while backing off")):
+            self.assertGreater(self.store.refresh_if_changed(), generation)
+        self.assertEqual(self.store.changes[-1][:2], (self.store.generation, "song"))
+        self.assertEqual(self.store.changes[-1][2], (1,))
+        self.assertTrue(self.store._rebuild_pending, "the full rebuild is still owed")
+        generation = self.store.generation
+        self.song("fresh")  # a new report: that one waits for the back-off
+        with mock.patch.object(self.store, "_build", side_effect=AssertionError("no full rebuild while backing off")):
+            self.assertEqual(self.store.refresh_if_changed(), generation)
+            self.assertEqual(self.store.refresh_if_changed(), generation)
+        self.store._retry_at = 0.0
+        self.store.refresh_if_changed()
+        self.assertIn("fresh", [song["song"] for song in self.store.songs])
+        self.assertFalse(self.store._rebuild_pending)
+
+    def test_while_backing_off_with_nothing_changed_nothing_happens(self) -> None:
+        self.store._rebuild_pending = True
+        self.store._retry_at = review_server.time.monotonic() + 1000
+        generation = self.store.generation
+        with mock.patch.object(self.store, "_build", side_effect=AssertionError("no full rebuild while backing off")):
+            self.assertEqual(self.store.refresh_if_changed(), generation)
 
     def test_song_keeps_its_payload_when_memory_runs_out(self) -> None:
         current = self.store.song(0)

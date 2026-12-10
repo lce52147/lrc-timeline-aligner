@@ -3341,6 +3341,18 @@ def _dir_mtime(path):
         return None
 
 
+def _sidecar_stem(sidecar):
+    """The harmony stem a ``.harmony_cands.json`` names (resolved as ``harmony_candidates.load`` does), whether or not that file exists; None when there is no usable name."""
+    try:
+        name = json.loads(pathlib.Path(sidecar).read_text(encoding="utf-8")).get("harmony_audio")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(name, str) or not name:
+        return None
+    stem = pathlib.Path(name)
+    return stem if stem.is_absolute() else pathlib.Path(sidecar).parent / stem
+
+
 def _payload_stamp(song, markers=None):
     """What a built song payload read, as (file stats, folder mtimes, rereview marker): equal stamps = the same inputs, so the same payload.
 
@@ -3355,6 +3367,11 @@ def _payload_stamp(song, markers=None):
         folders.add(str(song["anchor"]))
     if song.get("harmony_audio_path"):
         files.add(str(song["harmony_audio_path"]))
+    origin = song["report_data"].get("review_relocated_from") if isinstance(song.get("report_data"), dict) else None
+    for value in (origin.values() if isinstance(origin, dict) else ()):  # the report's own paths: ``_relocated`` takes them back as soon as they exist again
+        if isinstance(value, str) and value:
+            files.add(value)
+            folders.add(str(pathlib.Path(value).parent))
     if song.get("audio_path"):
         audio = pathlib.Path(song["audio_path"])
         files.update(str(audio.with_name(audio.stem + suffix)) for suffix in paren_flag_marks.LYRIC_SUFFIXES)
@@ -3362,7 +3379,13 @@ def _payload_stamp(song, markers=None):
         if audio.parent.name.casefold() == "txt":
             roots.append(audio.parent.parent)
         files.update(str(root / "report" / f"{audio.stem}.sources.json") for root in roots)
-        files.update(str(root / (audio.stem + harmony_candidates.SUFFIX)) for root in harmony_candidates.sidecar_roots([report.parent]))
+        sidecars = [audio.with_name(audio.stem + harmony_candidates.SUFFIX)]
+        sidecars += [root / (audio.stem + harmony_candidates.SUFFIX) for root in harmony_candidates.sidecar_roots([report.parent])]
+        for sidecar in sidecars:
+            files.add(str(sidecar))
+            stem = _sidecar_stem(sidecar)
+            if stem is not None:
+                files.add(str(stem))  # stamped even when absent: a stem that appears after its sidecar must make the song be read again
         if song.get("read_only_reason") in ("lrc-exported", "lrc-missing"):
             files.update(str(item) for item in lyrics_tag_export.candidates(audio))
     marker = None
@@ -3520,7 +3543,8 @@ class ReviewStore:
             key = review_checklist.audio_key(value)
             if key is not None:
                 self._pinned.add(key)  # the checklist must not hide the song that was just aligned or re-aligned
-            self.reload()
+            if not self.reload():
+                return  # the rebuild was abandoned (memory): the old list stays, the song is listed by the retry after the back-off, nothing moved
             self._remember()
             self._bump("full", changed=[value], source="import")
 
@@ -3610,9 +3634,13 @@ class ReviewStore:
                     folder = folder_key(key)
                     if folder != report_folder and folder in by_folder:
                         neighbours[key] = by_folder[folder]
-            if retry or any(key not in owners and key not in neighbours for key in changed):
-                if retry and time.monotonic() < self._retry_at:
-                    return self.generation  # backing off: no full rebuild (a ~1 GB re-read) on every poll while memory is short
+            needs_full = any(key not in owners and key not in neighbours for key in changed)
+            backing_off = retry and time.monotonic() < self._retry_at  # no full rebuild (a ~1 GB re-read) on every poll while memory is short
+            if backing_off and not needs_full and changed:
+                retry = False  # what moved belongs to single songs: they are re-read now, only the full rebuild waits
+            if retry or needs_full:
+                if backing_off:
+                    return self.generation
                 _FAULT_STATE.armed = True
                 try:
                     built, excluded = self._build()
@@ -3719,15 +3747,17 @@ class ReviewStore:
         return {"export": export, "reload": dict(self.reload_progress), "generation": self.generation, "songs": len(self.songs)}
 
     def reload(self):
+        """Rebuild and adopt the song list; False when the rebuild was abandoned (the previous list stays), else True."""
         try:
             songs, excluded = self._build()
         except _RebuildAbandoned as exc:
             self._note_abandoned(exc)  # the previous list (empty on the very first build) stays; the next poll after the back-off tries again
-            return
+            return False
         self.songs, self.excluded, self.hidden_songs = songs, excluded, getattr(excluded, "hidden_songs", [])
         self._adopt_notice(excluded)
         self._adopt_caches(excluded)
         self.epoch += 1
+        return True
 
     def _adopt_caches(self, excluded):
         """The slim views and payload stamps of a finished build, taken over together with its list; a good build ends a memory back-off."""
@@ -3937,14 +3967,13 @@ class ReviewStore:
 
     @staticmethod
     def _unchanged_payload(record, anchor, markers):
-        """The payload of an earlier build when every input it read is as it was (same stamp, same opened folder), else None. Its romaji is
-        applied again, as every build does, so a dictionary entry added since still reaches it."""
+        """The payload of an earlier build when every input it read is as it was (same stamp, same opened folder), else None. The payload is
+        shared with the live song list, so it is returned untouched: ``_public_song`` applies the romaji again at every serve."""
         if record is None or record[1] != anchor or record[2].get("load_error"):
             return None
         try:
             if _payload_stamp(record[2], markers) != record[0]:
                 return None
-            _apply_romaji(record[2])
         except Exception:
             return None
         return record[2]
