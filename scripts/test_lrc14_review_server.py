@@ -2658,7 +2658,9 @@ const settle = async () => { for (let i=0; i<12; i++) await new Promise(resolve 
             store = review_server.ReviewStore(self.root, songs, scan_report_dir=False)
         reports_in_dir = len(list(self.root.glob("*.align-report.json")))
         self.assertEqual(parses.call_count, reports_in_dir)
-        self.assertEqual(decodes.call_count, reports_in_dir)
+        # Discovery parses every report once (slim view only); the whole report is parsed once more, in the per-song load of each listed song,
+        # so the first build decodes the 13 reports plus the 12 listed songs' own reports (the discovery parse used to be kept: 13).
+        self.assertEqual(decodes.call_count, reports_in_dir + len(store.songs))
         self.assertEqual([song["song"] for song in store.songs], [f"many-{index:02d}" for index in range(12)])
         self.assertEqual(json.dumps(store.songs, default=str, sort_keys=True), json.dumps(expected, default=str, sort_keys=True))
 

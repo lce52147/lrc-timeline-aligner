@@ -539,12 +539,50 @@ def _path_is_excluded(path):
     return any(name in parts for name in _EXCLUDED_DIR_NAMES)
 
 
+class _RebuildAbandoned(Exception):
+    """A full rebuild ran out of memory (twice on one report): the previous song list stays, the next poll tries again after a back-off."""
+
+
+_FAULT_STATE = threading.local()  # armed (by the poll rebuild only) while LRC_REVIEW_FAULT_FILE may inject a MemoryError: a test hook, inert without that env var
+
+
+def _retry_once_on_memory_error(action):
+    """``action()``; a MemoryError is retried once after ``gc.collect()``, a second one propagates."""
+    try:
+        return action()
+    except MemoryError:
+        gc.collect()
+        return action()
+
+
+def _read_report_json(path):
+    """The parsed report (any JSON value); a MemoryError while reading or parsing is retried once after ``gc.collect()``."""
+    def read():
+        fault = os.environ.get("LRC_REVIEW_FAULT_FILE")
+        if fault and getattr(_FAULT_STATE, "armed", False) and os.path.exists(fault):
+            raise MemoryError("injected by LRC_REVIEW_FAULT_FILE")
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        return _retry_once_on_memory_error(read)
+    except MemoryError:
+        raise MemoryError("reading %s" % path.name) from None
+
+
 def _load_report(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = _read_report_json(path)
     except (OSError, ValueError, UnicodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+# The only fields the discovery rules (owner / foreign output / names / relocation / identity / checklist key) read from a report.
+_SLIM_KEYS = ("audio_path", "output_path", "review_relocated_from", "review_output_rejected")
+
+
+def _slim_of(data):
+    """The few fields of a parsed report that discovery reads (same keys, same values); None for an unreadable / non-object report."""
+    return {key: data[key] for key in _SLIM_KEYS if key in data} if isinstance(data, dict) else None
 
 
 def _find_beside(names, folders):
@@ -689,9 +727,11 @@ class _ReportIndex:
     not parse it again) and remembers the casefolded paths and names the matching needs.
     """
 
-    def __init__(self, report_dir, cache=None):
+    def __init__(self, report_dir, cache=None, slim_kept=None, slim_out=None):
         self.report_dir = report_dir
-        self.cache = cache if cache is not None else {}
+        self.cache = cache if cache is not None else {}  # report -> its slim view (``_slim_of``), never the whole report
+        self.slim_kept = slim_kept or {}  # report -> (stat, slim) of earlier builds: a report whose (size, mtime_ns) did not move is not parsed again
+        self.slim_out = slim_out  # filled with this build's (stat, slim) pairs when given: the next build's ``slim_kept``
         self._listing = None
         self._keys = {}
         self._reset()
@@ -703,8 +743,19 @@ class _ReportIndex:
 
     def load(self, report):
         if report not in self.cache:
-            self.cache[report] = _load_report(report)
+            self.cache[report] = self._slim(report)
         return self.cache[report]
+
+    def _slim(self, report):
+        stat = _file_stat(report)  # taken before the read: a report rewritten meanwhile keeps the older stat and is parsed again next time
+        kept = self.slim_kept.get(report)
+        if stat is not None and kept is not None and kept[0] == stat:
+            slim = kept[1]
+        else:
+            slim = _slim_of(_load_report(report))  # the whole report is garbage as soon as this returns
+        if slim is not None and stat is not None and self.slim_out is not None:
+            self.slim_out[report] = (stat, slim)
+        return slim
 
     @staticmethod
     def _reports_under(folder):
@@ -789,13 +840,13 @@ class _ReportIndex:
             yield (report, data) + keys
 
 
-def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, cache=None):
+def _report_files(targets, report_dir, *, scan_report_dir=True, anchors=None, cache=None, slim_kept=None, slim_out=None):
     found = []
     excluded = []
     rejected = {}
     owned = {}
     served = {}
-    index = _ReportIndex(report_dir, cache)
+    index = _ReportIndex(report_dir, cache, slim_kept, slim_out)
     targets = list(targets or [])
     if not targets and scan_report_dir:
         targets = [report_dir]
@@ -3196,7 +3247,7 @@ class JobRunner:
                 if report.stat().st_mtime < started - 5:
                     continue
                 data = _load_report(report)
-            except OSError:
+            except (OSError, MemoryError):  # a report that cannot be read now is not this job's report
                 continue
             if data is not None and str(data.get("audio_path", "")).casefold() == target:
                 if best is None or report.stat().st_mtime > best.stat().st_mtime:
@@ -3282,6 +3333,64 @@ def _file_stat(path):
         return None
 
 
+def _dir_mtime(path):
+    """mtime_ns of a folder (it moves when a file is added, removed or renamed in it), None when unreadable."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def _payload_stamp(song, markers=None):
+    """What a built song payload read, as (file stats, folder mtimes, rereview marker): equal stamps = the same inputs, so the same payload.
+
+    Files: the report, its .review.tsv, every file the song owns (``_song_files``), the romaji overrides, the lyric text beside the audio and the
+    lyricsee / harmony sidecars ``_apply_paren_marks`` / ``_apply_harmony`` look in, the harmony stem, and (an LRC-less song) the audio files whose tags
+    ``_lyrics_embedded`` reads. Folders (a file appearing there changes where ``_relocated`` / the sidecar lookups land): those of the audio, LRC, stem and the opened folder."""
+    report = pathlib.Path(song["report"])
+    files = {str(report), str(report.with_name(report.name.replace(".align-report.json", ".review.tsv"))), str(_romaji_overrides_path(report))}
+    files.update(_song_files(song))
+    folders = {str(pathlib.Path(song[key]).parent) for key in ("audio_path", "output_path", "ctc_audio_path") if song.get(key)}
+    if song.get("anchor"):
+        folders.add(str(song["anchor"]))
+    if song.get("harmony_audio_path"):
+        files.add(str(song["harmony_audio_path"]))
+    if song.get("audio_path"):
+        audio = pathlib.Path(song["audio_path"])
+        files.update(str(audio.with_name(audio.stem + suffix)) for suffix in paren_flag_marks.LYRIC_SUFFIXES)
+        roots = list(paren_flag_marks.output_roots())
+        if audio.parent.name.casefold() == "txt":
+            roots.append(audio.parent.parent)
+        files.update(str(root / "report" / f"{audio.stem}.sources.json") for root in roots)
+        files.update(str(root / (audio.stem + harmony_candidates.SUFFIX)) for root in harmony_candidates.sidecar_roots([report.parent]))
+        if song.get("read_only_reason") in ("lrc-exported", "lrc-missing"):
+            files.update(str(item) for item in lyrics_tag_export.candidates(audio))
+    marker = None
+    if markers is not None:
+        found = markers.get(report.parent, {}).get(_rereview_identity(song.get("audio_path"), report.parent))
+        marker = (str(found), _file_stat(found)) if found is not None else None
+    return (
+        tuple(sorted((item, _file_stat(item)) for item in files)),
+        tuple(sorted((item, _dir_mtime(item)) for item in folders)),
+        marker,
+    )
+
+
+_STAMP_SETTLE_NS = 2_000_000_000  # an input modified within 2 s before the build started may have changed while it was read: such a payload is never reused
+
+
+def _stamp_settled(stamp, started_ns):
+    """True when no input of the stamp was modified after (or within ``_STAMP_SETTLE_NS`` before) the build started."""
+    limit = started_ns - _STAMP_SETTLE_NS
+    files, folders, marker = stamp
+    return (all(info is None or info[1] < limit for _, info in files)
+            and all(mtime is None or mtime < limit for _, mtime in folders)
+            and (marker is None or marker[1] is None or marker[1][1] < limit))
+
+
+REBUILD_BACKOFF_S = 15.0  # after a full rebuild gave up on memory: wait this long (doubling each time, up to the max) before the next poll tries again
+REBUILD_BACKOFF_MAX_S = 300.0
+
 READ_RETRIES = 3  # consecutive builds that mark an unreadable checklist / focus file "retry" before its real stat is adopted
 
 
@@ -3314,6 +3423,11 @@ class ReviewStore:
         self.changes = []  # (generation, kind, song indexes, changed-file count) of the last bumps, so a page can tell whether its open song was touched
         self.epoch = 0  # bumped by every swap of the song list or of the baseline; an off-lock rescan that straddles one is dropped
         self._refresh_gate = threading.Lock()  # one disk poll/rescan at a time; a second /api/version just answers with the current generation
+        self._slim = {}  # report -> (stat, slim view) of the last adopted build: discovery parses only the reports that moved
+        self._stamps = {}  # report path -> (stamp, anchor, payload) of the last adopted build: an unchanged song's payload is kept, not rebuilt
+        self._rebuild_pending = False  # a full rebuild gave up on memory: the next poll after ``_retry_at`` rebuilds even if the disk looks unchanged
+        self._rebuild_failures = 0
+        self._retry_at = 0.0
         self.reload()
         self._remember()
 
@@ -3467,7 +3581,8 @@ class ReviewStore:
             with self.lock:
                 epoch, songs, baseline = self.epoch, self.songs, dict(self.file_stats)
             stats = self._stats(songs)
-            if stats == baseline:
+            retry = self._rebuild_pending is True  # the last full rebuild gave up on memory: rebuild again once the back-off is over, whatever the disk says
+            if stats == baseline and not retry:
                 return self.generation
             changed = {key for key in stats.keys() | baseline.keys() if stats.get(key, "-") != baseline.get(key, "-")}
             owners = self._owners(songs)
@@ -3495,8 +3610,17 @@ class ReviewStore:
                     folder = folder_key(key)
                     if folder != report_folder and folder in by_folder:
                         neighbours[key] = by_folder[folder]
-            if any(key not in owners and key not in neighbours for key in changed):
-                built, excluded = self._build()
+            if retry or any(key not in owners and key not in neighbours for key in changed):
+                if retry and time.monotonic() < self._retry_at:
+                    return self.generation  # backing off: no full rebuild (a ~1 GB re-read) on every poll while memory is short
+                _FAULT_STATE.armed = True
+                try:
+                    built, excluded = self._build()
+                except _RebuildAbandoned as exc:
+                    self._note_abandoned(exc)
+                    return self.generation  # the previous list and baseline stay; the next poll after the back-off tries again
+                finally:
+                    _FAULT_STATE.armed = False
                 fresh = self._stats(built)
                 # A file that moved while we were reading keeps its older stat, so the next poll still sees it.
                 fresh.update({key: value for key, value in stats.items() if key in fresh})
@@ -3506,6 +3630,7 @@ class ReviewStore:
                         return self.generation
                     self.songs, self.excluded, self.hidden_songs = built, excluded, getattr(excluded, "hidden_songs", [])
                     self._adopt_notice(excluded)
+                    self._adopt_caches(excluded)
                     self.file_stats = fresh
                     self.version = self._digest(fresh)
                     self.epoch += 1
@@ -3594,10 +3719,40 @@ class ReviewStore:
         return {"export": export, "reload": dict(self.reload_progress), "generation": self.generation, "songs": len(self.songs)}
 
     def reload(self):
-        songs, excluded = self._build()
+        try:
+            songs, excluded = self._build()
+        except _RebuildAbandoned as exc:
+            self._note_abandoned(exc)  # the previous list (empty on the very first build) stays; the next poll after the back-off tries again
+            return
         self.songs, self.excluded, self.hidden_songs = songs, excluded, getattr(excluded, "hidden_songs", [])
         self._adopt_notice(excluded)
+        self._adopt_caches(excluded)
         self.epoch += 1
+
+    def _adopt_caches(self, excluded):
+        """The slim views and payload stamps of a finished build, taken over together with its list; a good build ends a memory back-off."""
+        self._slim = getattr(excluded, "slim", self._slim)
+        self._stamps = getattr(excluded, "stamps", self._stamps)
+        self._rebuild_pending = False
+        self._rebuild_failures = 0
+
+    def _note_abandoned(self, exc):
+        """A rebuild ran out of memory: keep the previous list, say so once (log + stderr), and back off before the next try."""
+        self._rebuild_failures += 1
+        delay = min(REBUILD_BACKOFF_S * 2 ** (self._rebuild_failures - 1), REBUILD_BACKOFF_MAX_S)
+        self._rebuild_pending = True
+        self._retry_at = time.monotonic() + delay
+        line = "%s rebuild abandoned: %s; keeping the previous list (%d songs), next try in %d s" % (
+            datetime.now(timezone.utc).isoformat(timespec="seconds"), exc, len(self.songs), delay)
+        try:
+            print(line, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(self.report_dir.parent / "review-server.log", "a", encoding="utf-8", newline="\n") as handle:
+                handle.write(line + "\n")
+        except OSError:
+            pass
 
     def _checklist_active(self):
         """The checklist filters only the plain report-folder review: a dragged file or folder shows exactly what was asked for."""
@@ -3709,6 +3864,9 @@ class ReviewStore:
         sys.setswitchinterval(0.0005)
         try:
             return self._reload()
+        except MemoryError as exc:  # a report could not be read twice (or a payload built): abandon the whole rebuild, never adopt half a list
+            gc.collect()
+            raise _RebuildAbandoned("MemoryError (%s)" % (exc or "out of memory")) from None
         finally:
             sys.setswitchinterval(interval)
             self.reload_progress = {"active": False, "done": self.reload_progress["total"], "total": self.reload_progress["total"]}
@@ -3716,9 +3874,11 @@ class ReviewStore:
     def _reload(self):
         songs = []
         anchors = {}
-        parsed = _PausingCache(self._step_aside)
+        parsed = _PausingCache(self._step_aside)  # report -> slim view: discovery never keeps a whole report
+        slim_out, stamps, prior = {}, {}, self._stamps
         reports, excluded = _report_files(
-            self.targets, self.report_dir, scan_report_dir=self.scan_report_dir, anchors=anchors, cache=parsed
+            self.targets, self.report_dir, scan_report_dir=self.scan_report_dir, anchors=anchors, cache=parsed,
+            slim_kept=self._slim, slim_out=slim_out,
         )
         marker_indexes = {report_dir: _rereview_marker_index(report_dir) for report_dir in {path.parent for path in reports}}
         previous_markers = getattr(_REREVIEW_MARKERS, "by_dir", None)
@@ -3731,14 +3891,27 @@ class ReviewStore:
                 for path in paths:
                     self._step_aside()
                     try:
-                        # Discovery already parsed this report; only re-read it if that parse failed.
-                        report = parsed.get(path)
-                        if not isinstance(report, dict):
-                            report = json.loads(path.read_text(encoding="utf-8-sig"))
-                        if isinstance(report, dict):
-                            into.append(_song_payload(path, report, anchors.get(path)))
+                        key, anchor = str(path), anchors.get(path)
+                        payload = self._unchanged_payload(prior.get(key), str(anchor) if anchor else None, marker_indexes)
+                        if payload is not None:
+                            stamps[key] = prior[key]  # none of its inputs moved: no parse, no second copy of the report
                         else:
-                            raise ValueError("report must be a JSON object")
+                            # Discovery kept only a slim view: this is the one place a whole report is parsed, one at a time, and the payload keeps it as report_data.
+                            started = time.time_ns()
+                            report = _read_report_json(path)
+                            if not isinstance(report, dict):
+                                raise ValueError("report must be a JSON object")
+                            payload = _retry_once_on_memory_error(lambda: _song_payload(path, report, anchor))
+                            report = None
+                            try:
+                                stamp = _payload_stamp(payload, marker_indexes)
+                                if _stamp_settled(stamp, started):
+                                    stamps[key] = (stamp, str(anchor) if anchor else None, payload)
+                            except Exception:
+                                pass  # a payload that cannot be stamped is simply rebuilt next time
+                        into.append(payload)
+                    except MemoryError as exc:
+                        raise MemoryError(str(exc) or "building %s" % path.name) from None
                     except Exception as exc:
                         into.append(_song_stub(path, exc))
                     self.reload_progress["done"] = len(songs) + len(hidden_songs)
@@ -3759,7 +3932,22 @@ class ReviewStore:
         excluded = _Excluded(excluded)
         excluded.hidden_songs = hidden_songs  # swapped in with the list, so the two never disagree
         excluded.notice = notice  # the banner and log text of this very list: adopted with it, dropped with it
+        excluded.slim, excluded.stamps = slim_out, stamps  # likewise the caches the next build starts from
         return songs, excluded
+
+    @staticmethod
+    def _unchanged_payload(record, anchor, markers):
+        """The payload of an earlier build when every input it read is as it was (same stamp, same opened folder), else None. Its romaji is
+        applied again, as every build does, so a dictionary entry added since still reaches it."""
+        if record is None or record[1] != anchor or record[2].get("load_error"):
+            return None
+        try:
+            if _payload_stamp(record[2], markers) != record[0]:
+                return None
+            _apply_romaji(record[2])
+        except Exception:
+            return None
+        return record[2]
 
     @staticmethod
     def _title(song):
@@ -3819,10 +4007,13 @@ class ReviewStore:
             current = pool[position]
             report_path = pathlib.Path(current["report"])
             try:
-                report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+                report = _read_report_json(report_path)
                 if isinstance(report, dict):
                     current = _song_payload(report_path, report, current.get("anchor"))
                     pool[position] = current
+                    self._stamps.pop(str(report_path), None)  # a fresher payload than the one stamped: the next full rebuild reads it again
+            except MemoryError:
+                return current  # out of memory is not a broken report: keep the payload we have
             except Exception as exc:
                 current = _song_stub(report_path, exc)
                 pool[position] = current
