@@ -712,6 +712,154 @@ def build_reviewer_commands(
     return commands
 
 
+def reviewers_single_process(environ: Mapping[str, str] | None = None) -> bool:
+    """``LRC_REVIEWERS_SINGLE_PROCESS=0`` falls back to one process per step."""
+    raw = (environ if environ is not None else os.environ).get("LRC_REVIEWERS_SINGLE_PROCESS", "")
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _read_progress_events(path: Path, offset: int) -> tuple[list[dict[str, object]], int]:
+    """Complete JSON lines of the runner's progress file from ``offset``."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    events: list[dict[str, object]] = []
+    for line in data[: end + 1].splitlines():
+        try:
+            event = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events, offset + end + 1
+
+
+def run_reviewer_steps_single_process(
+    commands: Sequence[tuple[str, list[str]]],
+    log_path: Path,
+    work_dir: Path,
+    *,
+    on_step,
+    on_skip,
+    timeout: float | None = None,
+    poll_seconds: float = 0.2,
+) -> None:
+    """Run ``commands`` through reviewers/run_all.py (one Python process).
+
+    ``on_step(name, exit_code, seconds)`` is called per finished step and
+    ``on_skip(name)`` for a step the runner skipped. The timeout applies to
+    each step on its own: when one runs over, the runner is killed (whole
+    tree), that step is reported as ``EXIT_TIMEOUT`` and a new runner takes the
+    steps that are left. A runner that dies mid-step reports its exit code for
+    that step the same way.
+    """
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if timeout is None:
+        timeout = subprocess_timeout_seconds()
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    steps_path = work_dir / "reviewer-steps.json"
+    progress_path = work_dir / "reviewer-progress.jsonl"
+    runner = REVIEWERS_DIR / "run_all.py"
+    flags = _popen_group_kwargs()
+    if os.name == "nt":
+        flags["creationflags"] = int(flags.get("creationflags", 0)) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    index = 0
+    plan_ok = True
+
+    def finish_step(name: str, code: int, seconds: float) -> None:
+        nonlocal plan_ok
+        if name == "HUBP_PLAN":
+            plan_ok = code == 0
+        on_step(name, code, seconds)
+
+    while index < len(commands):
+        if commands[index][0] == "HUBP" and not plan_ok:
+            on_skip("HUBP")
+            index += 1
+            continue
+        remaining = list(commands[index:])
+        steps_path.write_text(
+            json.dumps(
+                [{"name": name, "script": command[1], "argv": command[2:]} for name, command in remaining],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        progress_path.unlink(missing_ok=True)
+        python_path = remaining[0][1][0]
+        launch = [python_path, str(runner), "--steps", str(steps_path), "--progress", str(progress_path)]
+        with log_path.open("a", encoding="utf-8", errors="replace") as log:
+            log.write("\n$ " + json.dumps(launch, ensure_ascii=False) + "\n")
+            log.flush()
+            try:
+                process = subprocess.Popen(
+                    launch, cwd=PROJECT, env=env, stdout=log, stderr=subprocess.STDOUT, **flags,
+                )
+            except OSError as exc:
+                log.write(f"launch-error: {type(exc).__name__}: {exc}\n")
+                log.flush()
+                finish_step(remaining[0][0], EXIT_LAUNCH_ERROR, 0.0)
+                index += 1
+                continue
+            offset = 0
+            clock = time.perf_counter()
+            try:
+                while True:
+                    exited = process.poll() is not None
+                    events, offset = _read_progress_events(progress_path, offset)
+                    for event in events:
+                        kind = event.get("event")
+                        if index >= len(commands) or event.get("name") != commands[index][0]:
+                            continue
+                        if kind == "skipped":
+                            on_skip(commands[index][0])
+                            index += 1
+                        elif kind == "done":
+                            finish_step(commands[index][0], int(event.get("exit_code", 1)), float(event.get("seconds", 0.0)))
+                            index += 1
+                            clock = time.perf_counter()
+                    if index >= len(commands):
+                        break
+                    if exited:
+                        events, offset = _read_progress_events(progress_path, offset)
+                        if events:
+                            continue
+                        code = int(process.returncode) or 1
+                        log.write(f"runner-exit: code {code} during {commands[index][0]}\n")
+                        log.flush()
+                        finish_step(commands[index][0], code, time.perf_counter() - clock)
+                        index += 1
+                        break
+                    if timeout is not None and time.perf_counter() - clock > timeout:
+                        kill_process_tree(process)
+                        log.write(f"timeout: killed pid {process.pid} after {timeout}s\n")
+                        log.flush()
+                        finish_step(commands[index][0], EXIT_TIMEOUT, time.perf_counter() - clock)
+                        index += 1
+                        break
+                    time.sleep(poll_seconds)
+            except BaseException:
+                kill_process_tree(process)
+                raise
+            finally:
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    kill_process_tree(process)
+        # A runner that finished all of its steps ends the loop; a killed or
+        # crashed one leaves ``index`` on the next step and a new one starts.
+
+
 REVIEWER_STATUSES = (
     "OK", "FAILED", "MISSING_UNSUPPORTED", "SKIPPED_DEPENDENCY", "TIMEOUT", "LAUNCH_ERROR",
 )
@@ -885,24 +1033,11 @@ def acquire_reviewer_evidence(
         include_hub=include_hub,
     )
     plan_ok = True
-    for name, command in commands:
-        if name == "HUBP" and not plan_ok:
-            statuses[name] = {"status": "SKIPPED_DEPENDENCY"}
-            continue
-        started = time.perf_counter()
-        try:
-            code = _run_logged(command, log_path)
-        except BaseException as exc:
-            elapsed = time.perf_counter() - started
-            statuses[name] = {
-                "status": f"error:{type(exc).__name__}",
-                "exit_code": None,
-                "seconds": round(max(0.0, float(elapsed)), 6),
-            }
-            _write_json(status_path, {"schema": 1, "steps": statuses})
-            raise
-        finally:
-            elapsed = time.perf_counter() - started
+    step_clock = time.perf_counter()
+
+    def record_step(name: str, code: int, elapsed: float) -> None:
+        nonlocal plan_ok, step_clock
+        step_clock = time.perf_counter()
         status_payload: Mapping[str, object] | None = None
         if name == "HUB" and data_path.is_file():
             loaded = json.loads(data_path.read_text(encoding="utf-8-sig"))
@@ -916,6 +1051,43 @@ def acquire_reviewer_evidence(
         if name == "HUBP_PLAN":
             plan_ok = code == 0
         _write_json(status_path, {"schema": 1, "steps": statuses})
+
+    def skip_step(name: str) -> None:
+        statuses[name] = {"status": "SKIPPED_DEPENDENCY"}
+
+    if reviewers_single_process():
+        try:
+            run_reviewer_steps_single_process(
+                commands, log_path, work_dir, on_step=record_step, on_skip=skip_step,
+            )
+        except BaseException as exc:
+            pending = next((name for name, _ in commands if name not in statuses), None)
+            if pending is not None:
+                statuses[pending] = {
+                    "status": f"error:{type(exc).__name__}",
+                    "exit_code": None,
+                    "seconds": round(max(0.0, time.perf_counter() - step_clock), 6),
+                }
+            _write_json(status_path, {"schema": 1, "steps": statuses})
+            raise
+    else:
+        for name, command in commands:
+            if name == "HUBP" and not plan_ok:
+                skip_step(name)
+                continue
+            started = time.perf_counter()
+            try:
+                code = _run_logged(command, log_path)
+            except BaseException as exc:
+                elapsed = time.perf_counter() - started
+                statuses[name] = {
+                    "status": f"error:{type(exc).__name__}",
+                    "exit_code": None,
+                    "seconds": round(max(0.0, float(elapsed)), 6),
+                }
+                _write_json(status_path, {"schema": 1, "steps": statuses})
+                raise
+            record_step(name, code, time.perf_counter() - started)
 
     reviewer_payload = json.loads(data_path.read_text(encoding="utf-8-sig"))
     hubp_payload: dict[str, object] = {}
