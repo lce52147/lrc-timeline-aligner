@@ -338,6 +338,34 @@ def _set_torch_flags(flags: dict[str, Any]) -> None:
 _FRESH_TORCH_FLAGS = _torch_flags()
 MMS_SUBPROCESS_ENV = "LRC_MULTIMODEL_MMS_SUBPROCESS"
 
+_CUDA_ERROR_TYPES = tuple(
+    kind
+    for kind in (getattr(torch, "OutOfMemoryError", None), getattr(torch, "AcceleratorError", None))
+    if isinstance(kind, type)
+)
+_CUDA_ERROR_TEXT = re.compile(r"CUDA|cuDNN|CUBLAS|cuFFT|CUSOLVER|CUSPARSE|out of memory")
+
+
+def _is_cuda_failure(exc: BaseException) -> bool:
+    # OOM, CUDA/cuDNN/cuBLAS errors: things a fresh process (new CUDA context
+    # and allocator) may not hit.  Anything else is the window's own error.
+    if _CUDA_ERROR_TYPES and isinstance(exc, _CUDA_ERROR_TYPES):
+        return True
+    return isinstance(exc, RuntimeError) and bool(_CUDA_ERROR_TEXT.search(str(exc)))
+
+
+def _empty_cuda_cache(device: str) -> None:
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _try_empty_cuda_cache(device: str) -> None:
+    # Best effort: after a sticky CUDA error empty_cache raises too.
+    try:
+        _empty_cuda_cache(device)
+    except Exception:
+        pass
+
 
 class MmsFA:
     """MMS_FA loaded once per request; each window runs ctc_align's own code.
@@ -346,6 +374,11 @@ class MmsFA:
     last window, so nothing stays resident across songs.  Inputs go through
     the same text round trip the per-window ``_mms`` subprocess used (.3f
     window bounds, JSON transcript), so the output is the same bytes.
+
+    The CUDA cache is emptied after every window.  A CUDA failure (OOM,
+    CUDA/cuDNN error) drops the model and reruns that window, and every later
+    one, through the ``_mms`` subprocess, which gets a fresh CUDA context as
+    each window did before.
     """
 
     def __init__(self, device: str) -> None:
@@ -353,6 +386,7 @@ class MmsFA:
         self.loaded: tuple[Any, Any, Any] | None = None
         self.romanizers: tuple[Any, Any] | None = None
         self.loads = 0
+        self.in_process = True
 
     def _model(self, device: str) -> tuple[Any, Any, Any]:
         # Loaded at the point the CLI loads it; a failed load is retried on the
@@ -380,13 +414,37 @@ class MmsFA:
                 Path(str(row["stem"])), lines, converter, tagger, self.device, start, end, self._model
             )
         except Exception as exc:
+            if _is_cuda_failure(exc):
+                raise  # __call__ reruns the window in a subprocess
             # Same error the subprocess path raises for its "ERROR: ..." exit 1.
             raise RuntimeError(f"ctc_align exit 1: {f'ERROR: {exc}'[-300:].strip()}") from exc
         finally:
             _set_torch_flags(previous)
 
     def __call__(self, row: dict[str, Any]) -> float | list[float | None] | None:
-        return _mms_value(self.payload(row), row)
+        if self.in_process:
+            try:
+                try:
+                    payload = self.payload(row)
+                finally:
+                    # Must not replace the window's own error; a sticky CUDA
+                    # error shows up again on the next window's forward.
+                    _try_empty_cuda_cache(self.device)
+            except Exception as exc:
+                if not _is_cuda_failure(exc):
+                    raise
+                print(
+                    f"mms: {type(exc).__name__} in process; this window and the rest run in ctc_align subprocesses",
+                    file=sys.stderr, flush=True,
+                )
+            else:
+                return _mms_value(payload, row)
+            # Outside the except block, so the traceback's tensors are gone too.
+            self.in_process = False
+            self.loaded = None
+            gc.collect()
+            _try_empty_cuda_cache(self.device)
+        return _mms(row, self.device)
 
 
 def _load(spec: str, device: str) -> Callable[[dict[str, Any]], float | None]:
@@ -467,8 +525,8 @@ def run_request(request: dict[str, Any]) -> dict[str, Any]:
         finally:
             del model
             gc.collect()
-            if device.startswith("cuda") and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            # A sticky CUDA error must not take the other models' results down.
+            _try_empty_cuda_cache(device)
     return {
         "protocol_revision": PROTOCOL_REVISION,
         "device": device,

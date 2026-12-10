@@ -95,6 +95,30 @@ class FakeBundle:
         return REAL_MMS_FA.get_aligner()
 
 
+class FailingBundle(FakeBundle):
+    """Fake MMS_FA whose model raises ``error`` on forward call ``fail_on`` (a CUDA failure stand-in)."""
+
+    def __init__(self, fail_on: int, error: Exception) -> None:
+        super().__init__()
+        self.fail_on = fail_on
+        self.error = error
+        self.forwards = 0
+
+    def get_model(self, with_star: bool = True) -> FakeMmsModel:
+        model = super().get_model(with_star)
+        forward = model.forward
+
+        def failing(waveform):
+            self.forwards += 1
+            if self.forwards == self.fail_on:
+                # A fresh instance: a stored one would keep its traceback (and the model) alive.
+                raise type(self.error)(*self.error.args)
+            return forward(waveform)
+
+        model.forward = failing
+        return model
+
+
 # Runs the real ctc_align.py __main__ with the fake bundle in a child process.
 SHIM = f"""
 import runpy, sys
@@ -242,6 +266,66 @@ class MmsLoadOnceTests(unittest.TestCase):
             self.assertEqual(torch.backends.cudnn.benchmark, not multimodel_align._FRESH_TORCH_FLAGS["cudnn_benchmark"])
         finally:
             torch.backends.cudnn.benchmark = previous
+
+    def _run_in_process_with_fallback(self, bundle: FakeBundle, windows=None) -> tuple[dict, list[bool]]:
+        # In-process mms whose CUDA fallback may start ctc_align.py (pointed at the shim).
+        released: list[bool] = []
+
+        def run(command, **kwargs):
+            if str(command[1]).endswith("ctc_align.py"):
+                gc.collect()
+                released.append(all(ref() is None for ref in bundle.models))
+            return self._cli_run(command, **kwargs)
+
+        with mock.patch.object(torchaudio.pipelines, "MMS_FA", bundle), \
+                mock.patch.dict(os.environ, {multimodel_align.MMS_SUBPROCESS_ENV: "0"}), \
+                mock.patch.object(multimodel_align.subprocess, "run", side_effect=run):
+            return multimodel_align.run_request(self._request(windows)), released
+
+    def _assert_cuda_failure_falls_back(self, error: Exception) -> None:
+        sub_reply = self._run_subprocess()
+        sub_outputs = list(self.cli_outputs)
+        self.assertEqual(sub_reply["errors"], {})
+        self.cli_outputs.clear()
+        bundle = FailingBundle(fail_on=2, error=error)
+        in_reply, released = self._run_in_process_with_fallback(bundle)
+        # Window 1 ran in process; window 2 failed there and was rerun by the
+        # subprocess, and window 3 went straight to the subprocess.
+        self.assertEqual(bundle.forwards, 2)
+        self.assertEqual(bundle.loads, 1)
+        self.assertEqual(self.cli_outputs, sub_outputs[1:])
+        self.assertEqual(released, [True, True], "in-process model must be dropped before the subprocess runs")
+        self.assertEqual(in_reply["errors"], {})
+        self.assertEqual(json.dumps(in_reply, sort_keys=True), json.dumps(sub_reply, sort_keys=True))
+
+    def test_oom_reruns_the_window_and_the_rest_in_the_subprocess(self) -> None:
+        self._assert_cuda_failure_falls_back(torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB"))
+
+    def test_cuda_runtime_error_reruns_the_window_and_the_rest_in_the_subprocess(self) -> None:
+        self._assert_cuda_failure_falls_back(RuntimeError("CUDA error: an illegal memory access was encountered"))
+
+    def test_cudnn_error_is_a_cuda_failure_and_romanize_error_is_not(self) -> None:
+        self.assertTrue(multimodel_align._is_cuda_failure(RuntimeError("cuDNN error: CUDNN_STATUS_INTERNAL_ERROR")))
+        self.assertTrue(multimodel_align._is_cuda_failure(torch.OutOfMemoryError("out of memory")))
+        self.assertFalse(multimodel_align._is_cuda_failure(RuntimeError("Could not romanize transcript entries: [1]")))
+        self.assertFalse(multimodel_align._is_cuda_failure(ValueError("CUDA")))
+
+    def test_empty_cache_after_every_in_process_window(self) -> None:
+        mms = multimodel_align.MmsFA("cuda")
+        counts: list[int] = []
+        empty_cache = mock.Mock()
+
+        def align(*args, **kwargs):
+            counts.append(empty_cache.call_count)
+            return {"entries": [{"start": 1.25}]}
+
+        with mock.patch.object(multimodel_align.C, "align_transcript", side_effect=align), \
+                mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(torch.cuda, "empty_cache", empty_cache):
+            for window in self.windows[:2]:
+                self.assertEqual(mms({**window, "stem": str(self.stem)}), 1.25)
+        self.assertEqual(counts, [0, 1])
+        self.assertEqual(empty_cache.call_count, 2)
 
     def test_env_flag_selects_the_per_window_subprocess(self) -> None:
         with mock.patch.dict(os.environ, {multimodel_align.MMS_SUBPROCESS_ENV: "1"}):
