@@ -3743,9 +3743,12 @@ class ReviewStore:
             owners = self._owners()
             if not fresh:
                 own.clear()  # out of memory on the re-read: the old payload stays, so its files keep their old baseline and the next poll reads the song again
+            held = set()  # files of a co-owner that ran out of memory on its re-read: not adopted, the next poll reads that song again
             for other in sorted(set().union(*(owners.get(key, set()) for key in own)) - {index}):
-                self.song(other)
+                if not self.reread_song(other)[1]:
+                    held.update(self._own_files(other))
                 own.update(self._own_files(other))
+            own -= held
             for key in own:
                 try:
                     info = pathlib.Path(key).stat()
@@ -4864,16 +4867,30 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     if port and not explicit_targets and not read_only and not dump_summary and not os.environ.get(review_hot_update.HANDOFF_ENV):
         # Single instance per install + report folder: a server that is busy (a full rebuild, low memory) cannot answer a probe, so the lock file
         # decides, not the HTTP answer. A launch that finds a live holder never binds another port; it waits for the holder's URL and exits.
+        guard_busy = False
         for _attempt in range(0 if os.environ.get("LRC_ALLOW_SECOND_INSTANCE") == "1" else 5):  # the escape hatch skips the lock, not the port probe below
-            instance, _holder = review_hot_update.claim_instance(report_dir)
+            instance, holder = review_hot_update.claim_instance(report_dir)
             if instance is not None:
                 break
+            if holder.get("guard_busy"):
+                guard_busy = True  # another launch (or a stuck process) holds the guard: nothing is known about a holder, so no second server may start
+                continue
+            guard_busy = False
             found = review_hot_update.running_instance(report_dir, review_hot_update.instance_wait_seconds())
             if found is not None:
                 _announce_running_instance(found, no_browser)
                 return None
+        if instance is None and guard_busy:
+            text = "the single-instance guard could not be acquired; a live Review LRC may be starting, so no second server is started"
+            review_hot_update.log_instance(report_dir, text)
+            print("Review LRC：" + text, file=sys.stderr, flush=True)
+            return None
         if instance is None:  # a holder that keeps appearing and vanishing, or the escape hatch: run unguarded rather than not at all
             instance = review_hot_update.InstanceLock(report_dir)
+            unguarded = True
+        elif instance.problem:  # the lock folder is unusable (cannot open or write): nothing to guard with, so start, and say so
+            review_hot_update.log_instance(report_dir, "starting unguarded: " + instance.problem)
+            print("Review LRC：starting without the single-instance lock (" + instance.problem + ")", file=sys.stderr, flush=True)
             unguarded = True
         existing = review_hot_update.existing_server(int(port))
         if existing:
@@ -4935,9 +4952,10 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     if remote_hosts and not handoff:
         print("remote mode ON (the remote token is not printed; open the pairing panel on the local page): " + ", ".join(review_remote.base_urls(remote_hosts)), flush=True)
     if handoff:
-        instance = review_hot_update.take_over_instance(report_dir, server.server_port)  # the old process holds the lock until it exits right after this
-        import atexit
-        atexit.register(instance.release)
+        if os.environ.get(review_hot_update.OWNS_LOCK_ENV) == "1":  # only when the replaced server held the lock: an explicit-target or read-only one never did
+            instance = review_hot_update.take_over_instance(report_dir, server.server_port)  # the old process holds the lock until it exits right after this
+            import atexit
+            atexit.register(instance.release)
         review_hot_update.replacement_bound()
     if not no_browser:
         webbrowser.open(url)

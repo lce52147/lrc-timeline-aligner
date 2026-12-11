@@ -630,5 +630,39 @@ class MemoryErrors(Fixture):
         self.assertEqual(len(self.store.songs), 5, "no env var, no fault")
 
 
+class SharedAudioSave(Fixture):
+    """Two reports share one FLAC: a save of the first re-reads the second too (absorb_change)."""
+    failing_read = MemoryErrors.failing_read
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.song("s0")
+        _report, shared, self.lrc1 = self.song("s1")
+        _report, _audio, self.lrc2 = self.song("s2", extra={"audio_path": str(shared)})
+        self.age_everything()
+        self.store = review_server.ReviewStore(self.reports, [], scan_report_dir=True)
+        self.store._rebuild_pending = False
+
+    def test_a_co_owner_that_ran_out_of_memory_on_a_save_is_read_again_by_the_next_poll(self) -> None:
+        names = [song["song"] for song in self.store.songs]
+        first, second = names.index("s1"), names.index("s2")
+        self.assertIn(second, {i for key in self.store._own_files(first) for i in self.store._owners().get(key, ())}, "the two songs share the FLAC")
+        old_payload = self.store.songs[second]
+        self.lrc1.write_bytes(b"[00:01.00]one\n[00:02.00]SAVED\n")  # the save the page made
+        self.lrc2.write_bytes(b"[00:01.00]one\n[00:02.00]CHANGED BY THE SAVE OR AN EDIT\n")  # the co-owner's own LRC moved too
+        baseline = {key: self.store.file_stats.get(key) for key in self.store._own_files(second)}
+        patch, _counter = self.failing_read("s2.align-report.json")
+        with patch:
+            self.store.absorb_change(first)
+        self.assertIs(self.store.songs[second], old_payload, "the co-owner's re-read failed: its old payload stays")
+        for key, value in baseline.items():
+            if key != str(self.lrc1):
+                self.assertEqual(self.store.file_stats.get(key), value, "a failed co-owner's files keep their old baseline: %s" % key)
+        generation = self.store.generation
+        self.assertGreater(self.store.refresh_if_changed(), generation, "memory is back: the next poll reads the co-owner, no further disk edit needed")
+        self.assertIsNot(self.store.songs[second], old_payload)
+        self.assertEqual(self.store.refresh_if_changed(), self.store.generation, "and then it is settled")
+
+
 if __name__ == "__main__":
     unittest.main()

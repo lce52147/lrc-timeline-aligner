@@ -158,6 +158,108 @@ class LockTests(Base):
         self.assertEqual(review_hot_update.main(["--instance", "--report-dir", str(self.root / "elsewhere" / "reports")]), 1)
 
 
+class GuardTests(Base):
+    """The guard around the lock file is acquired explicitly: a launch that could not take it never proceeds as if it had."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {getattr(review_hot_update, "GUARD_WAIT_ENV", "LRC_INSTANCE_GUARD_S"): "0.2"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.guard_path = pathlib.Path(str(review_hot_update.instance_file(self.reports)) + ".guard")
+
+    @contextlib.contextmanager
+    def guard_held(self):
+        with review_hot_update._Guard(review_hot_update.instance_file(self.reports)) as guard:
+            self.assertTrue(getattr(guard, "held", True))  # (the attribute is new; the old guard has the lock too)
+            yield
+
+    def test_a_guard_that_cannot_be_acquired_is_reported_not_taken(self):
+        with self.guard_held():
+            started = time.monotonic()
+            lock, holder = review_hot_update.claim_instance(self.reports)
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertIsNone(lock)
+        self.assertTrue(holder["guard_busy"])
+        self.assertFalse(review_hot_update.instance_file(self.reports).exists(), "nothing was claimed")
+
+    def test_the_guard_says_whether_it_is_held(self):
+        with review_hot_update._Guard(review_hot_update.instance_file(self.reports)) as first:
+            self.assertTrue(first.held)
+            with review_hot_update._Guard(review_hot_update.instance_file(self.reports), wait_s=0.1) as second:
+                self.assertFalse(second.held)
+                self.assertFalse(second.unusable)
+
+    def test_an_unusable_lock_folder_is_the_only_unguarded_start_and_says_why(self):
+        self.guard_path.mkdir()  # the guard file cannot be opened
+        lock, holder = review_hot_update.claim_instance(self.reports)
+        self.assertIsNotNone(lock)
+        self.assertIsNone(holder)
+        self.assertIn("cannot open", lock.problem)
+
+    def test_a_lock_that_cannot_be_written_is_not_a_claim(self):
+        with mock.patch.object(review_hot_update.InstanceLock, "write", side_effect=OSError("disk full")):
+            lock, holder = review_hot_update.claim_instance(self.reports)
+        self.assertIsNone(holder)
+        self.assertIn("disk full", lock.problem)
+
+    def test_a_claimed_lock_has_no_problem(self):
+        lock, _holder = review_hot_update.claim_instance(self.reports)
+        self.assertEqual(lock.problem, "")
+
+    @unittest.skipUnless(os.name == "nt", "a POSIX unlink of a lock target would let two launches lock two files")
+    def test_release_removes_the_guard_file_with_the_lock(self):
+        lock, _holder = review_hot_update.claim_instance(self.reports)
+        self.assertTrue(self.guard_path.exists())
+        lock.release()
+        self.assertFalse(lock.path.exists())
+        self.assertFalse(self.guard_path.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows refuses to delete an open file")
+    def test_release_leaves_a_guard_another_launch_has_open(self):
+        lock, _holder = review_hot_update.claim_instance(self.reports)
+        with open(self.guard_path, "a+b"):
+            lock.release()
+            self.assertTrue(self.guard_path.exists())
+        lock.release()  # nothing left to remove, and no error
+
+    def test_a_guard_that_cannot_be_acquired_stops_a_launch_from_starting_a_second_server(self):
+        calls = {"store": 0, "bind": 0}
+
+        def store(*_a, **_k):
+            calls["store"] += 1
+            raise AssertionError("must not load a store")
+
+        def bind(*_a, **_k):
+            calls["bind"] += 1
+            raise AssertionError("must not bind a port")
+
+        with self.guard_held(), mock.patch.object(review_server, "ReviewStore", store), mock.patch.object(review_server, "bind_server", bind), \
+                mock.patch.object(review_hot_update, "existing_server", return_value=None), contextlib.redirect_stderr(__import__("io").StringIO()) as err:
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(review_server.run_server([], self.reports, port=58480, no_browser=True))) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.assertEqual(results, [None, None, None])
+        self.assertEqual(calls, {"store": 0, "bind": 0})
+        self.assertIn("guard", err.getvalue())
+        self.assertIn("guard could not be acquired", (self.reports.parent / review_hot_update.LOG_NAME).read_text(encoding="utf-8"))
+
+    def test_an_unusable_lock_folder_still_starts_the_server_and_logs_it(self):
+        self.guard_path.mkdir()
+
+        class Stop(Exception):
+            pass
+
+        with mock.patch.object(review_server, "ReviewStore", side_effect=Stop), mock.patch.object(review_hot_update, "existing_server", return_value=None), \
+                contextlib.redirect_stderr(__import__("io").StringIO()):
+            with self.assertRaises(Stop):  # got past the guard to the store
+                review_server.run_server([], self.reports, port=58480, no_browser=True)
+        self.assertIn("starting unguarded", (self.reports.parent / review_hot_update.LOG_NAME).read_text(encoding="utf-8"))
+
+
 class RunServerTests(Base):
     def run_second(self, port, **kwargs):
         calls = {"store": 0, "bind": 0}
@@ -324,6 +426,78 @@ class RealServerTests(unittest.TestCase):
         again = self.launch()
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(self.listeners(), [self.fx.port])
+
+    def start_unguarded(self):
+        """A read-only server of the same install and report folder on its own port: it never held the lock (the case of a server started with explicit targets, too)."""
+        for port in range(58480, 58490):
+            with socket.socket() as probe:
+                if port != self.fx.port and probe.connect_ex(("127.0.0.1", port)) != 0:
+                    break
+        else:
+            self.skipTest("no second free port in 58480-58489")
+        env = dict(os.environ, PYTHONUTF8="1", LRC_HOT_UPDATE_INTERVAL="0.3", LRC_NO_REVIEW="1")
+        proc = subprocess.Popen([sys.executable, str(self.fx.scripts / "review_server.py"), "--report-dir", str(self.fx.root / "outputs" / "reports"),
+                                 "--read-only", "--port", str(port), "--no-browser"], cwd=str(self.fx.root), env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+        info = json.loads(proc.stdout.readline().decode("utf-8"))
+        self.other_port = port
+        self.other_token = info["token"]
+
+        def cleanup():
+            pids = {proc.pid}
+            status, found = review_hot_update._get(port, "/api/admin/version")
+            if status == 200:
+                pids.add(found["pid"])
+            for pid in pids:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=HIDDEN)
+
+        self.addCleanup(cleanup)
+        return review_hot_update._get(port, "/api/admin/version")[1]
+
+    def all_listeners(self):
+        def listening(port):
+            with socket.socket() as probe:  # a socket that failed to connect cannot be reused for the next port
+                return probe.connect_ex(("127.0.0.1", port)) == 0
+        return [port for port in range(58480, 58490) if listening(port)]
+
+    def test_hot_updating_an_unguarded_server_leaves_the_plain_servers_lock(self):
+        self.fx.start(extra_env={"LRC_HOT_UPDATE_INTERVAL": "3600"})  # only the unguarded server updates itself
+        first = self.fx.admin()
+        data = self.fx.wait_for(self.lock)
+        self.assertEqual(data["pid"], first["pid"])
+        other = self.start_unguarded()
+        self.assertEqual(self.lock()["pid"], first["pid"], "a server that never held the lock does not take it")
+        self.fx.edit("review_server.py", "\n# unguarded hot update marker\n")
+        updated = self.fx.wait_for(lambda: (review_hot_update._get(self.other_port, "/api/admin/version")[1] or {}).get("pid") not in (None, other["pid"]) and
+                                   review_hot_update._get(self.other_port, "/api/admin/version")[1], 60)
+        self.assertTrue(updated, self.fx.log())
+        time.sleep(1)
+        data = self.lock()
+        self.assertEqual((data["pid"], data["port"]), (first["pid"], self.fx.port), "the lock still names the plain server")
+        again = self.launch()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn(("#t=%s" % self.fx.token).encode(), again.stdout, "a third plain launch is refused with the plain server's own URL")
+        self.assertEqual(self.all_listeners(), sorted([self.fx.port, self.other_port]))
+        review_hot_update._post_shutdown(self.other_port, updated["token"])  # its exit must not delete the plain server's lock
+        self.assertTrue(self.fx.wait_for(lambda: review_hot_update._get(self.other_port, "/api/version")[0] == 0, 30))
+        time.sleep(1)
+        self.assertEqual((self.lock() or {}).get("pid"), first["pid"])
+
+    def test_a_failed_hand_over_gives_the_lock_back_to_the_old_server(self):
+        self.fx.start()
+        first = self.fx.admin()
+        self.assertEqual(self.fx.wait_for(self.lock)["pid"], first["pid"])
+        # the replacement takes the lock over, then its bound marker cannot be written: the old server times out, kills it and binds the port again
+        self.fx.edit("review_hot_update.py", "\nimport os as _o\nif _o.environ.get('LRC_HOT_HANDOFF'):\n    def replacement_bound():\n        pass\n")  # as replacement_bound itself behaves when the marker write fails: the OSError is swallowed, the marker never appears
+        failed = self.fx.wait_for(lambda: (self.fx.admin() or {}).get("update_failed"), 120)
+        self.assertTrue(failed, self.fx.log())
+        self.assertEqual(self.fx.admin()["pid"], first["pid"])
+        data = self.lock()
+        self.assertEqual((data["pid"], data["port"]), (first["pid"], self.fx.port), "the lock names the old server again, not the dead replacement")
+        again = self.launch()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn(("#t=%s" % self.fx.token).encode(), again.stdout)
+        self.assertEqual(self.all_listeners(), [self.fx.port])
 
     def test_a_busy_first_server_is_not_duplicated(self):
         self.fx.start()

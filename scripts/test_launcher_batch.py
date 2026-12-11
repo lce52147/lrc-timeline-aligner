@@ -367,7 +367,7 @@ class AlignBatchSummaryTests(LauncherStubCase):
         result = self.run_bat("Align LRC.bat", *paths)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Batch result: 2 of 2 succeeded, 0 failed", result.stdout)
-
+
 
 class AlignBatchReviewLaunchTests(LauncherStubCase):
     """align-lrc.ps1 ends a batch by starting Review LRC.bat: not when a server of this report folder already runs (REVIEWOOM-SI)."""

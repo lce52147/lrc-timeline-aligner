@@ -27,6 +27,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 HANDOFF_ENV = "LRC_HOT_HANDOFF"
+OWNS_LOCK_ENV = "LRC_HOT_OWNS_LOCK"  # "1": the server being replaced held the single-instance lock, so the replacement takes it over
 TOKEN_ENV = "LRC_REVIEW_TOKEN"
 HIDDEN_FLAGS = 0x08000000 | 0x00004000  # CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
 NEW_CONSOLE_FLAGS = 0x00000010 | 0x00004000  # CREATE_NEW_CONSOLE | BELOW_NORMAL_PRIORITY_CLASS
@@ -277,11 +278,13 @@ class HotUpdater:
         self.updating = True
         self.failed = ""
         child = None
+        owned = False
         try:
             if self._inflight > 0:
                 raise RuntimeError("request arrived while taking the store lock")
+            owned = self.owns_instance_lock()  # only the server the lock names passes it on: an explicit-target or read-only one never held it
             handoff = pathlib.Path(tempfile.mkdtemp(prefix="lrc-hot-"))
-            child = self._spawn(handoff)
+            child = self._spawn(handoff, owned)
             if not self._wait_file(handoff / "ready", child, self.ready_timeout):
                 raise RuntimeError("replacement did not become ready (exit=%s)" % child.poll())
             self.handing_over = True
@@ -295,6 +298,14 @@ class HotUpdater:
         except Exception as exc:
             if child is not None and child.poll() is None:
                 child.kill()
+            if child is not None:
+                try:
+                    child.wait(timeout=5)  # dead before the lock is written back, so nothing of it can rewrite or release the lock afterwards
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            if owned:
+                # the replacement may already have taken the lock over before it failed (it does so before the bound marker): the lock is this server's again
+                take_over_instance(self.server.store.report_dir, self.server.server_port)
             if self.handing_over:
                 try:
                     self.resumed_server = self.server = self._rebind()
@@ -309,7 +320,15 @@ class HotUpdater:
             except RuntimeError:
                 pass
 
-    def _spawn(self, handoff):
+    def owns_instance_lock(self):
+        """True when the lock file of this report folder names this process."""
+        try:
+            held = read_instance(self.server.store.report_dir)
+        except (OSError, ValueError, AttributeError):
+            return False
+        return held is not None and held["pid"] == os.getpid()
+
+    def _spawn(self, handoff, owns_lock=False):
         argv = list(self.argv)
         # the replacement must bind the port this server is on, not the one that was asked for on the command line
         stripped, skip = [], False
@@ -325,6 +344,9 @@ class HotUpdater:
         env[HANDOFF_ENV] = str(handoff)
         env[TOKEN_ENV] = self.server.token
         env["PYTHONUTF8"] = "1"
+        env.pop(OWNS_LOCK_ENV, None)
+        if owns_lock:
+            env[OWNS_LOCK_ENV] = "1"
         if has_console():
             # EvanOG's server: the replacement joins the same console window (no new window, nothing hidden) so the window he can close stays the server's.
             return subprocess.Popen(cmd, cwd=str(self.root), env=env, stdin=subprocess.DEVNULL, creationflags=0x00004000, close_fds=True)
@@ -367,7 +389,25 @@ class HotUpdater:
 
 INSTANCE_WAIT_ENV = "LRC_INSTANCE_WAIT_S"
 INSTANCE_WAIT_S = 60.0
+GUARD_WAIT_ENV = "LRC_INSTANCE_GUARD_S"
+GUARD_WAIT_S = 10.0
 _STILL_ACTIVE = 259
+
+
+def guard_wait_seconds():
+    try:
+        return float(os.environ.get(GUARD_WAIT_ENV, "") or GUARD_WAIT_S)
+    except ValueError:
+        return GUARD_WAIT_S
+
+
+def log_instance(report_dir, text):
+    """One line in review-server.log (next to the report folder); best effort, the folder may be the very thing that is broken."""
+    try:
+        with open(pathlib.Path(report_dir).resolve().parent / LOG_NAME, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write("%s single-instance %s\n" % (_now(), text))
+    except OSError:
+        pass
 
 
 def instance_key(report_dir):
@@ -410,16 +450,20 @@ def _process_started(pid):
 class _Guard:
     """A short OS lock around reading/rewriting the lock file, so two launches cannot both take a stale lock over."""
 
-    def __init__(self, path):
+    def __init__(self, path, wait_s=None):
         self.path = pathlib.Path(str(path) + ".guard")
         self.handle = None
+        self.wait_s = guard_wait_seconds() if wait_s is None else wait_s
+        self.held = False      # the OS lock is ours: reading and rewriting the lock file is serialized
+        self.unusable = False  # the guard file cannot be opened at all (the lock folder is not writable): there is nothing to wait for
 
     def __enter__(self):
         try:
             self.handle = open(self.path, "a+b")
         except OSError:
+            self.unusable = True
             return self
-        end = time.monotonic() + 10
+        end = time.monotonic() + self.wait_s
         while True:
             try:
                 if os.name == "nt":
@@ -429,16 +473,17 @@ class _Guard:
                 else:
                     import fcntl
                     fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.held = True
                 return self
             except OSError:
                 if time.monotonic() > end:
-                    return self  # a guard that never frees up must not block the launch forever; the pid check below still decides
+                    return self  # not acquired (held stays False): the caller decides, a launch must not proceed as if it had the guard
                 time.sleep(0.05)
 
     def __exit__(self, *exc):
         if self.handle is not None:
             try:
-                if os.name == "nt":
+                if os.name == "nt" and self.held:
                     import msvcrt
                     self.handle.seek(0)
                     msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
@@ -446,6 +491,7 @@ class _Guard:
                 pass
             self.handle.close()
             self.handle = None
+        self.held = False
 
 
 def read_instance(report_dir):
@@ -469,6 +515,7 @@ class InstanceLock:
         self.report_dir = pathlib.Path(report_dir).resolve()
         self.path = instance_file(self.report_dir)
         self.port = 0
+        self.problem = ""  # why no lock could be written (an unusable lock folder): the server then runs unguarded and says so
 
     def write(self, port=0):
         self.port = int(port or self.port or 0)
@@ -488,38 +535,56 @@ class InstanceLock:
             pass
 
     def release(self):
+        removed = False
         with _Guard(self.path):
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if int(data.get("pid", -1)) == os.getpid():
                     self.path.unlink()
+                    removed = True
             except (OSError, ValueError, TypeError):
+                pass
+        if removed and os.name == "nt":
+            # The guard file goes with the lock. Windows refuses to delete a file another launch has open (no share-delete), so this can never pull
+            # the guard from under a launch that is using it; a launch that opens it afterwards just creates a new one. Not done elsewhere (a
+            # POSIX unlink would let two launches lock two different files).
+            try:
+                os.unlink(str(self.path) + ".guard")
+            except OSError:
                 pass
 
 
 def claim_instance(report_dir):
-    """(lock, None) when this process now owns the report folder (a lock whose holder is dead is taken over), else (None, holder_info)."""
+    """(lock, None) when this process now owns the report folder (a lock whose holder is dead is taken over), else (None, holder_info).
+    holder_info has ``guard_busy`` set when the guard could not be acquired in time: a launch may be mid-claim, so nothing is known about the holder.
+    A folder that cannot hold a lock file gives (lock, None) with ``lock.problem`` set: the only case that runs unguarded."""
     lock = InstanceLock(report_dir)
     try:
         lock.path.parent.mkdir(parents=True, exist_ok=True)
-        with _Guard(lock.path):
+        with _Guard(lock.path) as guard:
+            if guard.unusable:
+                lock.problem = "cannot open %s" % guard.path
+                return lock, None
+            if not guard.held:
+                return None, {"pid": 0, "port": 0, "url": "", "guard_busy": True}
             held = read_instance(report_dir)
             if held is not None and held["pid"] != os.getpid():
                 return None, held
             lock.write()
-    except OSError:
-        return lock, None  # a folder that cannot hold a lock file must not stop the server from starting
+    except OSError as exc:
+        lock.problem = "cannot write %s: %s" % (lock.path, exc)
     return lock, None
 
 
 def take_over_instance(report_dir, port):
-    """A hot-update replacement has bound the port the old process still holds the lock for: the lock is now this process's."""
+    """The lock is now this process's: a hot-update replacement that has bound the port the old process holds the lock for, or the old process
+    writing it back after the replacement failed. Written even when the guard is busy: the caller is the one legitimate owner."""
     lock = InstanceLock(report_dir)
     try:
         with _Guard(lock.path):
             lock.write(port)
-    except OSError:
-        pass
+    except OSError as exc:
+        lock.problem = "cannot write %s: %s" % (lock.path, exc)
     return lock
 
 

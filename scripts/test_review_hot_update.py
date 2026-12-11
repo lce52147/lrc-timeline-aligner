@@ -76,7 +76,7 @@ class Fixture:
         self.token = ""
 
     def start(self, extra_env=None, visible=False):
-        env = dict(os.environ, PYTHONUTF8="1", LRC_HOT_UPDATE_INTERVAL="0.3", LRC_NO_REVIEW="1", **(extra_env or {}))
+        env = {**os.environ, "PYTHONUTF8": "1", "LRC_HOT_UPDATE_INTERVAL": "0.3", "LRC_NO_REVIEW": "1", **(extra_env or {})}
         extra = {}
         flags = HIDDEN
         if visible and os.name == "nt":  # a console of its own, as Review LRC.bat gives it (has_console() is true), but its window hidden: the test shows nothing
