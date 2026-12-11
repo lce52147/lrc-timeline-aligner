@@ -4843,15 +4843,14 @@ def bind_server(port, handler=None):
 
 
 def _announce_running_instance(found, no_browser):
+    """Open the holder's page only with the tokenized URL its /api/admin/version gave: the token-free one in the lock loads the shell but cannot authenticate /api/songs."""
     if found["answering"]:
         print(f"Review LRC 已在執行（埠 {found['port']}），直接開啟它：{found['url']}", flush=True)
-    elif found["port"]:
-        print(f"Review LRC 已在執行（埠 {found['port']}，目前忙碌、暫時沒有回應），不另開新的：{found['url']}", flush=True)
+        if found["url"] and not no_browser:
+            webbrowser.open(found["url"])
+            time.sleep(3)  # long enough to read the line before a launcher window closes
     else:
-        print(f"Review LRC 正在啟動（pid {found['pid']}），不另開新的；稍後再開 Review LRC.bat 即可", flush=True)
-    if found["url"] and not no_browser:
-        webbrowser.open(found["url"])
-        time.sleep(3)  # long enough to read the line before a launcher window closes
+        print(f"Review LRC 正在啟動或忙碌中（pid {found['pid']}），請稍後再開", flush=True)
 
 
 def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=False, dump_summary=False, targets_file=None, remote_hosts=None, checklist=None, checklist_statuses=None):
@@ -4954,6 +4953,8 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     if handoff:
         if os.environ.get(review_hot_update.OWNS_LOCK_ENV) == "1":  # only when the replaced server held the lock: an explicit-target or read-only one never did
             instance = review_hot_update.take_over_instance(report_dir, server.server_port)  # the old process holds the lock until it exits right after this
+            if instance.busy or instance.problem:
+                review_hot_update.log_instance(report_dir, "hand-over: the lock was not taken over (%s)" % (instance.problem or "guard busy"))
             import atexit
             atexit.register(instance.release)
         review_hot_update.replacement_bound()

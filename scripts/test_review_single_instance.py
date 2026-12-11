@@ -278,7 +278,7 @@ class RunServerTests(Base):
             result = review_server.run_server([], self.reports, port=port, **kwargs)
         return result, calls, opened, out.getvalue()
 
-    def test_a_second_launch_while_the_first_does_not_answer_binds_nothing_and_opens_its_url(self):
+    def test_a_second_launch_while_the_first_does_not_answer_binds_nothing_and_opens_nothing(self):
         holder = self.sleeper()
         busy = self.silent()
         write_lock(self.reports, holder.pid, busy.port)
@@ -286,9 +286,27 @@ class RunServerTests(Base):
         result, calls, opened, out = self.run_second(busy.port + 1)
         self.assertIsNone(result)
         self.assertEqual(calls, {"store": 0, "bind": 0})
-        opened.assert_called_once_with("http://127.0.0.1:%d/" % busy.port)
-        self.assertIn(str(busy.port), out)
+        opened.assert_not_called()  # the token-free URL in the lock cannot authenticate /api/songs
+        self.assertIn("正在啟動或忙碌中（pid %d），請稍後再開" % holder.pid, out)
+        self.assertNotIn("http://", out)
         self.assertLess(time.monotonic() - started, 20)
+
+    def test_the_default_wait_is_short_and_overridable(self):
+        self.assertLessEqual(review_hot_update.INSTANCE_WAIT_S, 20)
+        with mock.patch.dict(os.environ, {"LRC_INSTANCE_WAIT_S": "7"}):
+            self.assertEqual(review_hot_update.instance_wait_seconds(), 7.0)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LRC_INSTANCE_WAIT_S")
+            self.assertEqual(review_hot_update.instance_wait_seconds(), review_hot_update.INSTANCE_WAIT_S)
+
+    def test_a_starting_holder_that_answers_within_the_wait_gets_its_token_url_opened(self):
+        holder = self.sleeper()
+        write_lock(self.reports, holder.pid, 58487)
+        found = {"port": 58487, "pid": holder.pid, "url": "http://127.0.0.1:58487/#t=late"}
+        with mock.patch.object(review_hot_update, "existing_server", side_effect=[None, None, found]):
+            _result, calls, opened, _out = self.run_second(58487)
+        opened.assert_called_once_with(found["url"])
+        self.assertEqual(calls, {"store": 0, "bind": 0})
 
     def test_no_browser_prints_the_url_without_opening_it(self):
         holder = self.sleeper()
@@ -297,7 +315,7 @@ class RunServerTests(Base):
         _result, calls, opened, out = self.run_second(busy.port + 1, no_browser=True)
         opened.assert_not_called()
         self.assertEqual(calls["bind"], 0)
-        self.assertIn(str(busy.port), out)
+        self.assertIn(str(holder.pid), out)
 
     def test_a_holder_that_has_no_port_yet_is_still_a_holder(self):
         holder = self.sleeper()
@@ -305,6 +323,7 @@ class RunServerTests(Base):
         result, calls, opened, _out = self.run_second(58488, no_browser=True)
         self.assertIsNone(result)
         self.assertEqual(calls, {"store": 0, "bind": 0})
+        opened.assert_not_called()
 
     def test_a_holder_that_answers_gives_its_token_url(self):
         holder = self.sleeper()
@@ -375,6 +394,131 @@ class HandoffTests(Base):
         with mock.patch.dict(os.environ, {review_hot_update.HANDOFF_ENV: str(self.root)}), mock.patch.object(review_server, "ReviewStore", side_effect=Stop):
             with self.assertRaises(Stop):  # past the guard although the lock is held
                 review_server.run_server([], self.reports, port=58483, no_browser=True)
+
+
+class FakeChild:
+    pid = 0
+
+    def __init__(self, dies=True):
+        self.dies = dies
+        self.kills = 0
+
+    def poll(self):
+        return 0 if self.dies else None
+
+    def kill(self):
+        self.kills += 1
+
+    def wait(self, timeout=None):
+        if not self.dies:
+            raise subprocess.TimeoutExpired("child", timeout)
+        return 0
+
+
+class RollbackTests(Base):
+    """HotUpdater.apply with a replacement that fails after it took the lock over: what the old server may do with the lock and the port."""
+
+    def updater(self, child):
+        import types
+        hot = review_hot_update.HotUpdater.__new__(review_hot_update.HotUpdater)
+        server = types.SimpleNamespace(shutdown=lambda: None, server_close=lambda: None, server_port=58481, token="t",
+                                       store=types.SimpleNamespace(lock=threading.Lock(), report_dir=self.reports))
+        hot.server, hot.log_dir, hot.root = server, self.root, self.root
+        hot._stop, hot.resume, hot.requested = threading.Event(), threading.Event(), threading.Event()
+        hot.started_code, hot.failed_signature, hot.failed, hot.updating = "old", "", "", False
+        hot.handing_over, hot.resumed_server, hot._inflight, hot.interval = False, None, 0, 5
+        hot.ready_timeout = hot.bound_timeout = 1
+        hot.rebinds = 0
+
+        def rebind():
+            hot.rebinds += 1
+            return "rebound"
+
+        hot._rebind = rebind
+        hot.idle_reason = lambda: None
+        hot.version_label = lambda *a: "v"
+        hot.owns_instance_lock = lambda: True
+        hot._spawn = lambda handoff, owned: child
+        hot._wait_file = lambda path, _child, _timeout: path.name == "ready"  # the replacement is ready, then never writes its bound marker
+        return hot
+
+    def run_apply(self, hot):
+        with mock.patch.object(review_hot_update, "code_signature", return_value="new"), mock.patch.object(review_hot_update, "git_head", return_value="h"):
+            return hot.apply()
+
+    def lock_pid(self):
+        return json.loads(review_hot_update.instance_file(self.reports).read_text(encoding="utf-8"))["pid"]
+
+    def test_a_third_launch_that_claimed_the_lock_keeps_it_and_the_old_server_stays_down(self):
+        replacement, third = self.sleeper(), self.sleeper()
+        write_lock(self.reports, os.getpid(), 58481)
+        hot = self.updater(FakeChild())
+        real = review_hot_update.take_over_instance
+
+        def raced(report_dir, port, rollback=False):
+            # the replacement took the lock and died; a third plain launch claims the stale lock before the old server's rollback runs
+            write_lock(self.reports, replacement.pid, 58481)
+            replacement.kill()
+            write_lock(self.reports, third.pid, 58481)  # what that claim leaves behind: the third launch's pid
+            return real(report_dir, port, rollback)
+
+        with mock.patch.object(review_hot_update, "take_over_instance", raced):
+            self.assertFalse(self.run_apply(hot))
+        self.assertEqual(self.lock_pid(), third.pid, "the old server must not write its pid over the third launch's lock")
+        self.assertEqual(hot.rebinds, 0, "no second owner of the port")
+        self.assertIsNone(hot.resumed_server)
+        self.assertTrue(hot.resume.is_set())  # the serve loop wakes up and ends: the process exits cleanly
+        self.assertIn("stay-down", (self.root / review_hot_update.LOG_NAME).read_text(encoding="utf-8"))
+
+    def test_a_lock_that_still_names_the_dead_replacement_is_restored_and_the_port_rebound(self):
+        replacement = self.sleeper()
+        write_lock(self.reports, replacement.pid, 58481)
+        replacement.kill()
+        hot = self.updater(FakeChild())
+        self.assertFalse(self.run_apply(hot))
+        self.assertEqual(self.lock_pid(), os.getpid())
+        self.assertEqual(hot.rebinds, 1)
+
+    def test_an_absent_lock_is_restored_too(self):
+        hot = self.updater(FakeChild())
+        self.assertFalse(self.run_apply(hot))
+        self.assertEqual(self.lock_pid(), os.getpid())
+        self.assertEqual(hot.rebinds, 1)
+
+    def test_a_replacement_that_cannot_be_confirmed_dead_leaves_everything_alone(self):
+        replacement = self.sleeper()
+        write_lock(self.reports, replacement.pid, 58481)
+        child = FakeChild(dies=False)
+        child.pid = replacement.pid
+        hot = self.updater(child)
+        self.assertFalse(self.run_apply(hot))
+        self.assertGreaterEqual(child.kills, 2, "killed again after the wait timed out")
+        self.assertEqual(self.lock_pid(), replacement.pid, "no restore while the replacement may still run")
+        self.assertEqual(hot.rebinds, 0)
+        self.assertIsNone(hot.resumed_server)
+        self.assertIn("could not be confirmed dead", (self.root / review_hot_update.LOG_NAME).read_text(encoding="utf-8"))
+
+    def test_take_over_respects_a_guard_it_does_not_hold(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        before = review_hot_update.instance_file(self.reports).read_text(encoding="utf-8")
+        with review_hot_update._Guard(review_hot_update.instance_file(self.reports)) as other:
+            self.assertTrue(other.held)
+            with mock.patch.dict(os.environ, {review_hot_update.GUARD_WAIT_ENV: "0.2"}):
+                forward = review_hot_update.take_over_instance(self.reports, 58482)
+                back = review_hot_update.take_over_instance(self.reports, 58482, rollback=True)
+        self.assertTrue(forward.busy and back.busy)
+        self.assertEqual(review_hot_update.instance_file(self.reports).read_text(encoding="utf-8"), before)
+
+    def test_a_rollback_refuses_a_live_foreign_holder_but_the_forward_hand_over_passes_the_old_one(self):
+        other = self.sleeper()
+        write_lock(self.reports, other.pid, 58482)
+        refused = review_hot_update.take_over_instance(self.reports, 58482, rollback=True)
+        self.assertEqual(refused.refused, other.pid)
+        self.assertEqual(self.lock_pid(), other.pid)
+        forward = review_hot_update.take_over_instance(self.reports, 58482)  # the replacement takes it from the old server, which is alive
+        self.assertEqual(forward.refused, 0)
+        self.assertEqual(self.lock_pid(), os.getpid())
 
 
 @unittest.skipUnless(os.name == "nt", "the real servers are started the Windows way")
@@ -498,6 +642,38 @@ class RealServerTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn(("#t=%s" % self.fx.token).encode(), again.stdout)
         self.assertEqual(self.all_listeners(), [self.fx.port])
+
+    def test_a_third_launch_between_the_replacement_dying_and_the_rollback_keeps_the_install(self):
+        window = self.fx.root / "rollback-window.txt"
+        # before the first server starts, so that this (old) process runs the hook too: the replacement never writes its bound marker, and the
+        # old server's rollback then waits 25 s after the replacement is dead, so the test can launch a third server in that gap
+        hook = ("\nimport os as _o\nif _o.environ.get('LRC_HOT_HANDOFF'):\n    def replacement_bound():\n        pass\n"
+                "_real_take_over = take_over_instance\n"
+                "def take_over_instance(report_dir, port, *args, **kwargs):\n"
+                "    if not _o.environ.get('LRC_HOT_HANDOFF'):  # the old server: its only call is the rollback\n"
+                "        open(r'%s', 'w').write('x')\n"
+                "        import time as _t; _t.sleep(25)\n"
+                "    return _real_take_over(report_dir, port, *args, **kwargs)\n") % window
+        self.fx.edit("review_hot_update.py", hook)
+        self.fx.start()
+        first = self.fx.admin()
+        self.assertEqual(self.fx.wait_for(self.lock)["pid"], first["pid"])
+        self.fx.edit("review_server.py", "\n# rollback race marker\n")
+        self.assertTrue(self.fx.wait_for(window.exists, 120), self.fx.log())
+        env = dict(os.environ, PYTHONUTF8="1", LRC_NO_REVIEW="1", LRC_HOT_UPDATE_INTERVAL="3600")
+        third = subprocess.Popen([sys.executable, str(self.fx.scripts / "review_server.py"), "--report-dir", str(self.fx.root / "outputs" / "reports"),
+                                  "--no-browser", "--port", str(self.fx.port)], cwd=str(self.fx.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+        self.addCleanup(lambda: subprocess.run(["taskkill", "/PID", str(third.pid), "/T", "/F"], capture_output=True, creationflags=HIDDEN))
+        info = json.loads(third.stdout.readline().decode("utf-8"))
+        self.assertTrue(info["token"])
+        third_pid = review_hot_update._get(self.fx.port, "/api/admin/version")[1]["pid"]  # the interpreter behind a venv launcher is a child of third.pid
+        self.assertNotEqual(third_pid, first["pid"])
+        self.assertEqual((self.lock() or {}).get("pid"), third_pid)
+        # the old server's rollback now finds a live third owner and exits instead of binding the port again
+        self.assertTrue(self.fx.wait_for(lambda: review_hot_update._process_started(first["pid"]) is None, 90), "the old server exited")
+        self.assertEqual(self.all_listeners(), [self.fx.port])
+        self.assertEqual(review_hot_update._get(self.fx.port, "/api/admin/version")[1].get("pid"), third_pid)
+        self.assertEqual(self.lock()["pid"], third_pid)
 
     def test_a_busy_first_server_is_not_duplicated(self):
         self.fx.start()

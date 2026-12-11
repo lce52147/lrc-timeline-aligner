@@ -297,16 +297,26 @@ class HotUpdater:
             os._exit(0)
         except Exception as exc:
             if child is not None and child.poll() is None:
-                child.kill()
-            if child is not None:
                 try:
-                    child.wait(timeout=5)  # dead before the lock is written back, so nothing of it can rewrite or release the lock afterwards
-                except (subprocess.TimeoutExpired, OSError):
+                    child.kill()
+                except OSError:
                     pass
-            if owned:
-                # the replacement may already have taken the lock over before it failed (it does so before the bound marker): the lock is this server's again
-                take_over_instance(self.server.store.report_dir, self.server.server_port)
-            if self.handing_over:
+            # dead before the lock is written back, so nothing of it can rewrite or release the lock afterwards; a replacement that cannot be
+            # confirmed dead leaves the hand-over unresolved and nothing is restored or rebound
+            down = "" if child is None or self._confirm_dead(child) else "replacement pid %d could not be confirmed dead" % child.pid
+            if not down and owned and self.handing_over:
+                # the replacement may already have taken the lock over before it failed (it does so before the bound marker): the lock is this server's
+                # again, but only while it still names that replacement (or nobody alive); a launch that claimed it meanwhile owns the install now
+                lock = take_over_instance(self.server.store.report_dir, self.server.server_port, rollback=True)
+                if lock.refused:
+                    down = "the lock was claimed by pid %d during the failed hand-over" % lock.refused
+                elif lock.busy:
+                    down = "the single-instance guard could not be acquired to restore the lock"
+            if down and self.handing_over:
+                self.log("old=%s result=stay-down reason=%s" % (old, down))
+                exc = RuntimeError("%s; %s" % (exc, down))
+                self.resumed_server = None  # the serve loop ends without rebinding: this process exits and the port belongs to whoever has it
+            elif self.handing_over:
                 try:
                     self.resumed_server = self.server = self._rebind()
                 finally:
@@ -319,6 +329,22 @@ class HotUpdater:
                 store.lock.release()
             except RuntimeError:
                 pass
+
+    @staticmethod
+    def _confirm_dead(child):
+        """True once the child has exited: killed again when the first wait times out; False when it still runs after that."""
+        for _attempt in range(2):
+            try:
+                child.wait(timeout=5)
+                return True
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+            except OSError:
+                break
+        return child.poll() is not None
 
     def owns_instance_lock(self):
         """True when the lock file of this report folder names this process."""
@@ -388,7 +414,7 @@ class HotUpdater:
 # ---------------------------------------------------------------------------------------------------------
 
 INSTANCE_WAIT_ENV = "LRC_INSTANCE_WAIT_S"
-INSTANCE_WAIT_S = 60.0
+INSTANCE_WAIT_S = 20.0
 GUARD_WAIT_ENV = "LRC_INSTANCE_GUARD_S"
 GUARD_WAIT_S = 10.0
 _STILL_ACTIVE = 259
@@ -515,6 +541,8 @@ class InstanceLock:
         self.report_dir = pathlib.Path(report_dir).resolve()
         self.path = instance_file(self.report_dir)
         self.port = 0
+        self.refused = 0   # take_over_instance(rollback=True): the pid of the live launch that holds the lock instead; nothing was written
+        self.busy = False  # take_over_instance: the guard could not be acquired, nothing was written
         self.problem = ""  # why no lock could be written (an unusable lock folder): the server then runs unguarded and says so
 
     def write(self, port=0):
@@ -576,13 +604,23 @@ def claim_instance(report_dir):
     return lock, None
 
 
-def take_over_instance(report_dir, port):
-    """The lock is now this process's: a hot-update replacement that has bound the port the old process holds the lock for, or the old process
-    writing it back after the replacement failed. Written even when the guard is busy: the caller is the one legitimate owner."""
+def take_over_instance(report_dir, port, rollback=False):
+    """The lock is now this process's: a hot-update replacement that has bound the port the old process holds the lock for, or (rollback) the old
+    process writing it back after the replacement failed. Written only while holding the guard. A rollback also needs the lock to be free of any
+    live holder (it names the dead replacement, or nobody): a launch that claimed it meanwhile keeps it and ``lock.refused`` is its pid."""
     lock = InstanceLock(report_dir)
     try:
-        with _Guard(lock.path):
-            lock.write(port)
+        with _Guard(lock.path) as guard:
+            if guard.unusable:
+                lock.problem = "cannot open %s" % guard.path
+            elif not guard.held:
+                lock.busy = True
+            else:
+                held = read_instance(report_dir) if rollback else None
+                if held is not None and held["pid"] != os.getpid():
+                    lock.refused = held["pid"]
+                else:
+                    lock.write(port)
     except OSError as exc:
         lock.problem = "cannot write %s: %s" % (lock.path, exc)
     return lock
@@ -596,8 +634,8 @@ def instance_wait_seconds():
 
 
 def running_instance(report_dir, wait_s=0.0):
-    """The live server of this report folder as {pid, port, url, answering}: the url carries the token when the server answers, else it is the
-    token-free one from the lock. Waits up to wait_s for a holder that has no port yet or does not answer; None when no live holder."""
+    """The live server of this report folder as {pid, port, url, answering}: the url carries the token when the server answers, else it is empty
+    (the token-free one in the lock cannot authenticate the page's API calls, so nothing may open it). Waits up to wait_s for a holder that has no port yet or does not answer; None when no live holder."""
     end = time.monotonic() + wait_s
     while True:
         held = read_instance(report_dir)
@@ -609,7 +647,7 @@ def running_instance(report_dir, wait_s=0.0):
             if found:
                 return {"pid": held["pid"], "port": port, "url": found["url"], "answering": True}
         if time.monotonic() >= end:
-            return {"pid": held["pid"], "port": port, "url": held.get("url") or "", "answering": False}
+            return {"pid": held["pid"], "port": port, "url": "", "answering": False}
         time.sleep(min(1.0, max(0.05, end - time.monotonic())))
 
 
