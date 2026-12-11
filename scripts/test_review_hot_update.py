@@ -339,7 +339,7 @@ class VisibleServerTests(unittest.TestCase):
         shutil.rmtree(shown.root, ignore_errors=True)
         shown.root, shown.scripts = self.fx.root, self.fx.scripts
         self.addCleanup(shown.close)
-        shown.start(visible=True)
+        shown.start(visible=True, extra_env={"LRC_ALLOW_SECOND_INSTANCE": "1"})  # a second server of the same install and report folder is what this test checks; the single-instance guard would refuse it
         listing = self.fx.cli("--list").stdout
         self.assertRegex(listing, r"pid \d+ port %d hidden" % self.fx.port)
         self.assertRegex(listing, r"pid \d+ port %d visible" % shown.port)

@@ -292,7 +292,7 @@ class ReviewBatchDroppedNameTests(LauncherStubCase):
         self.assertEqual(self.review_calls()[0][1:], [path])
 
     def test_names_are_left_alone_and_nothing_fails_when_the_parent_is_not_the_launcher(self) -> None:
-        script = (f'. "{REPO_ROOT / "launcher-names.ps1"}"; '
+        script = (f". '{REPO_ROOT / 'launcher-names.ps1'}'; "
                   "Restore-DroppedNames -Received @('a%TEMP%b','c') -LauncherPath 'C:/nope/Review LRC.bat'")
         result = self.run_cmdline(f'powershell -NoProfile -ExecutionPolicy Bypass -Command "{script}"')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
