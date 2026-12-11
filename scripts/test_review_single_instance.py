@@ -498,6 +498,52 @@ class RollbackTests(Base):
         self.assertIsNone(hot.resumed_server)
         self.assertIn("could not be confirmed dead", (self.root / review_hot_update.LOG_NAME).read_text(encoding="utf-8"))
 
+    def test_a_rollback_whose_lock_write_fails_stays_down(self):
+        replacement = self.sleeper()
+        write_lock(self.reports, replacement.pid, 58481)
+        replacement.kill()  # confirmed dead, the lock still names it
+        hot = self.updater(FakeChild())
+        with mock.patch.object(review_hot_update.InstanceLock, "write", side_effect=OSError("sharing violation")), \
+                mock.patch.dict(os.environ, {review_hot_update.HANDOVER_RETRY_ENV: "0.4"}):
+            self.assertFalse(self.run_apply(hot))
+        self.assertEqual(hot.rebinds, 0, "never rebinds without the lock")
+        self.assertIsNone(hot.resumed_server)
+        self.assertTrue(hot.resume.is_set())
+        self.assertEqual(self.lock_pid(), replacement.pid)
+        log = (self.root / review_hot_update.LOG_NAME).read_text(encoding="utf-8")
+        self.assertIn("stay-down", log)
+        self.assertIn("sharing violation", log)
+
+    def test_a_rollback_retries_a_transient_write_failure_and_rebinds_after_verifying_the_lock(self):
+        replacement = self.sleeper()
+        write_lock(self.reports, replacement.pid, 58481)
+        replacement.kill()
+        hot = self.updater(FakeChild())
+        real = review_hot_update.InstanceLock.write
+        failures = []
+
+        def flaky(lock, port=0):
+            if len(failures) < 2:
+                failures.append(1)
+                raise OSError("sharing violation")
+            return real(lock, port)
+
+        with mock.patch.object(review_hot_update.InstanceLock, "write", flaky), mock.patch.dict(os.environ, {review_hot_update.HANDOVER_RETRY_ENV: "5"}):
+            self.assertFalse(self.run_apply(hot))
+        self.assertEqual(len(failures), 2)
+        self.assertEqual(self.lock_pid(), os.getpid())
+        self.assertEqual(hot.rebinds, 1)
+
+    def test_a_rollback_whose_lock_is_not_this_process_afterwards_stays_down(self):
+        replacement = self.sleeper()
+        write_lock(self.reports, replacement.pid, 58481)
+        replacement.kill()
+        hot = self.updater(FakeChild())
+        with mock.patch.object(review_hot_update.InstanceLock, "write", lambda self, port=0: None), mock.patch.dict(os.environ, {review_hot_update.HANDOVER_RETRY_ENV: "0.3"}):
+            self.assertFalse(self.run_apply(hot))
+        self.assertEqual(hot.rebinds, 0)
+        self.assertIsNone(hot.resumed_server)
+
     def test_take_over_respects_a_guard_it_does_not_hold(self):
         old = self.sleeper()
         write_lock(self.reports, old.pid, 58482)
@@ -519,6 +565,133 @@ class RollbackTests(Base):
         forward = review_hot_update.take_over_instance(self.reports, 58482)  # the replacement takes it from the old server, which is alive
         self.assertEqual(forward.refused, 0)
         self.assertEqual(self.lock_pid(), os.getpid())
+
+
+class FailedTransferTests(Base):
+    """Fix round 6: a lock transfer that did not happen is never treated as one (forward hand-over, rollback, publish, release)."""
+
+    def lock_pid(self):
+        return json.loads(review_hot_update.instance_file(self.reports).read_text(encoding="utf-8"))["pid"]
+
+    def test_a_hand_over_with_the_guard_held_past_the_timeout_is_not_a_transfer(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        with review_hot_update._Guard(review_hot_update.instance_file(self.reports)) as other:
+            self.assertTrue(other.held)
+            with mock.patch.dict(os.environ, {review_hot_update.GUARD_WAIT_ENV: "0.2"}):
+                lock, why = review_hot_update.restore_lock(self.reports, 58482, retry_s=0.5)
+        self.assertTrue(why)
+        self.assertEqual(self.lock_pid(), old.pid)
+
+    def test_a_hand_over_with_a_failing_lock_write_is_not_a_transfer(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        with mock.patch.object(review_hot_update.InstanceLock, "write", side_effect=OSError("sharing violation")):
+            lock, why = review_hot_update.restore_lock(self.reports, 58482, retry_s=0.5)
+        self.assertIn("sharing violation", why)
+        self.assertEqual(self.lock_pid(), old.pid)
+
+    def test_a_busy_guard_that_frees_up_within_the_retry_window_gives_a_verified_transfer(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        ready, release = threading.Event(), threading.Event()
+
+        def hold():
+            with review_hot_update._Guard(review_hot_update.instance_file(self.reports)):
+                ready.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        ready.wait(5)
+        threading.Timer(0.6, release.set).start()
+        with mock.patch.dict(os.environ, {review_hot_update.GUARD_WAIT_ENV: "0.1"}):
+            lock, why = review_hot_update.restore_lock(self.reports, 58482, retry_s=8)
+        thread.join(5)
+        self.assertEqual(why, "")
+        self.assertEqual(self.lock_pid(), os.getpid())
+
+    def test_a_transfer_whose_lock_does_not_name_this_process_afterwards_is_not_verified(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        with mock.patch.object(review_hot_update.InstanceLock, "write", lambda self, port=0: None):  # "succeeds" without writing
+            lock, why = review_hot_update.restore_lock(self.reports, 58482, retry_s=0.3)
+        self.assertIn("does not name", why)
+
+    def run_replacement(self, **env):
+        """run_server as a hot-update replacement that owns the lock hand-over, with the store and the serve loop stubbed."""
+        import types
+        closed, bound = [], []
+        store = types.SimpleNamespace(songs=[], excluded=[], report_dir=self.reports)
+        real_server, reports = review_server.ReviewHTTPServer, self.reports
+
+        class Server(real_server):
+            def server_close(self):
+                closed.append(True)
+                super().server_close()
+
+            def serve_forever(self, *args, **kwargs):
+                bound.append("served")
+                bound.append(json.loads(review_hot_update.instance_file(reports).read_text(encoding="utf-8"))["pid"])  # the lock while serving
+
+        patches = [mock.patch.object(review_server, "ReviewStore", return_value=store), mock.patch.object(review_server, "ReviewHTTPServer", Server),
+                   mock.patch.object(review_hot_update, "replacement_handshake", return_value=True),
+                   mock.patch.object(review_hot_update, "replacement_bound", side_effect=lambda: bound.append(True)),
+                   mock.patch.dict(os.environ, {review_hot_update.HANDOFF_ENV: str(self.root), review_hot_update.OWNS_LOCK_ENV: "1", "LRC_NO_REVIEW": "1",
+                                                "LRC_NO_PEAKS_CACHE": "1", "LRC_NO_HOT_UPDATE": "1", review_hot_update.HANDOVER_RETRY_ENV: "0.4",
+                                                review_hot_update.GUARD_WAIT_ENV: "0.2", **env})]
+        with contextlib.ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
+            result = review_server.run_server([], self.reports, port=0, no_browser=True)
+        return result, closed, bound
+
+    def test_a_replacement_whose_take_over_is_busy_does_not_signal_bound_and_exits(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        with review_hot_update._Guard(review_hot_update.instance_file(self.reports)) as other:
+            self.assertTrue(other.held)
+            result, closed, bound = self.run_replacement()
+        self.assertIsNone(result)
+        self.assertEqual(bound, [], "no bound marker and nothing served")
+        self.assertTrue(closed, "its socket is closed so the old server's rollback can rebind")
+        self.assertEqual(self.lock_pid(), old.pid)
+        self.assertIn("replacement exits", (self.reports.parent / review_hot_update.LOG_NAME).read_text(encoding="utf-8"))
+
+    def test_a_replacement_whose_lock_write_fails_does_not_signal_bound_and_exits(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        with mock.patch.object(review_hot_update.InstanceLock, "write", side_effect=OSError("sharing violation")):
+            result, closed, bound = self.run_replacement()
+        self.assertIsNone(result)
+        self.assertEqual(bound, [])
+        self.assertTrue(closed)
+        self.assertEqual(self.lock_pid(), old.pid)
+
+    def test_a_replacement_that_took_the_lock_signals_bound_and_serves(self):
+        old = self.sleeper()
+        write_lock(self.reports, old.pid, 58482)
+        result, closed, bound = self.run_replacement()
+        self.assertEqual(bound, [True, "served", os.getpid()])  # the lock named this process while it served
+
+    def test_publish_and_release_need_the_guard(self):
+        lock, _ = review_hot_update.claim_instance(self.reports)
+        lock.publish(58481)
+        before = review_hot_update.instance_file(self.reports).read_text(encoding="utf-8")
+        with review_hot_update._Guard(review_hot_update.instance_file(self.reports)) as other:
+            self.assertTrue(other.held)
+            with mock.patch.dict(os.environ, {review_hot_update.GUARD_WAIT_ENV: "0.2"}):
+                lock.publish(58499)
+                self.assertEqual(review_hot_update.instance_file(self.reports).read_text(encoding="utf-8"), before, "publish without the guard writes nothing")
+                lock.release()
+                self.assertEqual(review_hot_update.instance_file(self.reports).read_text(encoding="utf-8"), before, "release without the guard removes nothing")
+        text = (self.reports.parent / review_hot_update.LOG_NAME).read_text(encoding="utf-8")
+        self.assertIn("publish skipped", text)
+        self.assertIn("release skipped", text)
+        lock.publish(58499)  # the guard is free again
+        self.assertEqual(json.loads(review_hot_update.instance_file(self.reports).read_text(encoding="utf-8"))["port"], 58499)
+        lock.release()
+        self.assertFalse(review_hot_update.instance_file(self.reports).exists())
 
 
 @unittest.skipUnless(os.name == "nt", "the real servers are started the Windows way")
@@ -674,6 +847,61 @@ class RealServerTests(unittest.TestCase):
         self.assertEqual(self.all_listeners(), [self.fx.port])
         self.assertEqual(review_hot_update._get(self.fx.port, "/api/admin/version")[1].get("pid"), third_pid)
         self.assertEqual(self.lock()["pid"], third_pid)
+
+    HANDOVER_HOOK = ("\nimport os as _o\n_real_take_over = take_over_instance\n"
+                     "def take_over_instance(report_dir, port, *args, **kwargs):\n"
+                     "    if not _o.environ.get('LRC_HOT_HANDOFF'):  # the old server: its only call is the rollback\n"
+                     "        return _real_take_over(report_dir, port, *args, **kwargs)\n"
+                     "%s")
+
+    def test_a_replacement_that_cannot_take_the_lock_leaves_the_old_server_serving(self):
+        # a replacement whose take-over is busy (the guard held past the timeout) and one whose lock write fails
+        for name, body in (("busy", "    lock = InstanceLock(report_dir); lock.busy = True; return lock\n"),
+                           ("write failure", "    def bad(self, port=0): raise OSError('injected write failure')\n"
+                                              "    InstanceLock.write = bad\n    return _real_take_over(report_dir, port, *args, **kwargs)\n")):
+            with self.subTest(failure=name):
+                self.fx.close()
+                self.setUp()
+                self.fx.edit("review_hot_update.py", self.HANDOVER_HOOK % body)
+                self.fx.start(extra_env={review_hot_update.HANDOVER_RETRY_ENV: "1"})
+                first = self.fx.admin()
+                self.assertEqual(self.fx.wait_for(self.lock)["pid"], first["pid"])
+                self.fx.edit("review_server.py", "\n# r6 refused transfer marker\n")
+                failed = self.fx.wait_for(lambda: (self.fx.admin() or {}).get("update_failed"), 120)
+                self.assertTrue(failed, self.fx.log())
+                self.assertEqual(self.fx.admin()["pid"], first["pid"], "the old server keeps serving")
+                data = self.lock()
+                self.assertEqual((data["pid"], data["port"]), (first["pid"], self.fx.port))
+                self.assertEqual(self.listeners(), [self.fx.port])
+                again = self.launch()
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertIn(("#t=%s" % self.fx.token).encode(), again.stdout, "a normal launch is refused with the old server's URL")
+                self.assertEqual(self.all_listeners(), [self.fx.port])
+
+    def test_a_rollback_that_cannot_write_the_lock_stays_down_and_a_third_launch_is_the_only_server(self):
+        hook = ("\nimport os as _o\nif _o.environ.get('LRC_HOT_HANDOFF'):\n    def replacement_bound():\n        pass\n"
+                "_real_take_over = take_over_instance\n"
+                "def take_over_instance(report_dir, port, *args, **kwargs):\n"
+                "    if not _o.environ.get('LRC_HOT_HANDOFF'):  # the old server: its only call is the rollback\n"
+                "        def bad(self, port=0): raise OSError('injected write failure')\n"
+                "        InstanceLock.write = bad\n"
+                "    return _real_take_over(report_dir, port, *args, **kwargs)\n")
+        self.fx.edit("review_hot_update.py", hook)
+        self.fx.start(extra_env={review_hot_update.HANDOVER_RETRY_ENV: "1"})
+        first = self.fx.admin()
+        self.assertEqual(self.fx.wait_for(self.lock)["pid"], first["pid"])
+        self.fx.edit("review_server.py", "\n# r6 rollback write failure marker\n")
+        self.assertTrue(self.fx.wait_for(lambda: review_hot_update._process_started(first["pid"]) is None, 150), "the old server exits instead of rebinding: " + self.fx.log())
+        self.assertEqual(self.listeners(), [])
+        env = dict(os.environ, PYTHONUTF8="1", LRC_NO_REVIEW="1", LRC_HOT_UPDATE_INTERVAL="3600")
+        third = subprocess.Popen([sys.executable, str(self.fx.scripts / "review_server.py"), "--report-dir", str(self.fx.root / "outputs" / "reports"),
+                                  "--no-browser", "--port", str(self.fx.port)], cwd=str(self.fx.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+        self.addCleanup(lambda: subprocess.run(["taskkill", "/PID", str(third.pid), "/T", "/F"], capture_output=True, creationflags=HIDDEN))
+        self.assertTrue(json.loads(third.stdout.readline().decode("utf-8"))["token"])
+        third_pid = review_hot_update._get(self.fx.port, "/api/admin/version")[1]["pid"]
+        self.assertNotEqual(third_pid, first["pid"])
+        self.assertEqual(self.lock()["pid"], third_pid)
+        self.assertEqual(self.all_listeners(), [self.fx.port])
 
     def test_a_busy_first_server_is_not_duplicated(self):
         self.fx.start()

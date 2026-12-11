@@ -307,11 +307,11 @@ class HotUpdater:
             if not down and owned and self.handing_over:
                 # the replacement may already have taken the lock over before it failed (it does so before the bound marker): the lock is this server's
                 # again, but only while it still names that replacement (or nobody alive); a launch that claimed it meanwhile owns the install now
-                lock = take_over_instance(self.server.store.report_dir, self.server.server_port, rollback=True)
+                lock, why = restore_lock(self.server.store.report_dir, self.server.server_port, rollback=True)
                 if lock.refused:
                     down = "the lock was claimed by pid %d during the failed hand-over" % lock.refused
-                elif lock.busy:
-                    down = "the single-instance guard could not be acquired to restore the lock"
+                elif why:
+                    down = "the lock could not be restored: " + why  # rebinding without the lock would leave a dead pid in it for the next launch to claim
             if down and self.handing_over:
                 self.log("old=%s result=stay-down reason=%s" % (old, down))
                 exc = RuntimeError("%s; %s" % (exc, down))
@@ -555,7 +555,10 @@ class InstanceLock:
 
     def publish(self, port):
         try:
-            with _Guard(self.path):
+            with _Guard(self.path) as guard:
+                if not guard.held:  # every mutation is serialized by the guard: not acquired means not written
+                    log_instance(self.report_dir, "publish skipped: the single-instance guard is not held")
+                    return
                 held = read_instance(self.report_dir)
                 if held is None or held["pid"] == os.getpid():
                     self.write(port)
@@ -564,7 +567,10 @@ class InstanceLock:
 
     def release(self):
         removed = False
-        with _Guard(self.path):
+        with _Guard(self.path) as guard:
+            if not guard.held:
+                log_instance(self.report_dir, "release skipped: the single-instance guard is not held")
+                return
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if int(data.get("pid", -1)) == os.getpid():
@@ -624,6 +630,40 @@ def take_over_instance(report_dir, port, rollback=False):
     except OSError as exc:
         lock.problem = "cannot write %s: %s" % (lock.path, exc)
     return lock
+
+
+HANDOVER_RETRY_ENV = "LRC_HANDOVER_RETRY_S"
+HANDOVER_RETRY_S = 5.0
+
+
+def handover_retry_seconds():
+    try:
+        return float(os.environ.get(HANDOVER_RETRY_ENV, "") or HANDOVER_RETRY_S)
+    except ValueError:
+        return HANDOVER_RETRY_S
+
+
+def restore_lock(report_dir, port, rollback=False, retry_s=None):
+    """take_over_instance, retried briefly while the guard is busy or the write fails, then verified by re-reading the lock: (lock, why) with
+    ``why`` empty only when the lock file now names this process. A rollback that finds a live foreign holder returns it in ``lock.refused``."""
+    end = time.monotonic() + (handover_retry_seconds() if retry_s is None else retry_s)
+    while True:
+        lock = take_over_instance(report_dir, port, rollback=rollback)
+        if lock.refused:
+            return lock, "the lock is held by pid %d" % lock.refused
+        if not (lock.busy or lock.problem):
+            try:
+                held = read_instance(report_dir)
+            except OSError:
+                held = None
+            if held is not None and held["pid"] == os.getpid():
+                return lock, ""
+            why = "the lock does not name this process after the write"
+        else:
+            why = lock.problem or "the single-instance guard could not be acquired"
+        if time.monotonic() >= end:
+            return lock, why
+        time.sleep(0.2)
 
 
 def instance_wait_seconds():

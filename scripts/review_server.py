@@ -4952,9 +4952,13 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
         print("remote mode ON (the remote token is not printed; open the pairing panel on the local page): " + ", ".join(review_remote.base_urls(remote_hosts)), flush=True)
     if handoff:
         if os.environ.get(review_hot_update.OWNS_LOCK_ENV) == "1":  # only when the replaced server held the lock: an explicit-target or read-only one never did
-            instance = review_hot_update.take_over_instance(report_dir, server.server_port)  # the old process holds the lock until it exits right after this
-            if instance.busy or instance.problem:
-                review_hot_update.log_instance(report_dir, "hand-over: the lock was not taken over (%s)" % (instance.problem or "guard busy"))
+            instance, why = review_hot_update.restore_lock(report_dir, server.server_port)  # the old process holds the lock until it exits right after this
+            if why:
+                # Serving without the lock would leave the dead old pid in it for the next launch to claim. Give the port back without a bound marker:
+                # the old server confirms this process dead, writes the lock back and rebinds.
+                review_hot_update.log_instance(report_dir, "hand-over: the lock was not taken over (%s); the replacement exits" % why)
+                server.server_close()
+                return None
             import atexit
             atexit.register(instance.release)
         review_hot_update.replacement_bound()
