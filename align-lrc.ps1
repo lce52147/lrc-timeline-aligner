@@ -571,13 +571,34 @@ else {
             $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
             [System.IO.File]::WriteAllLines($batchTargetsPath, [string[]]$targetLines, $utf8NoBom)
             Write-Host "Review LRC command: $reviewCommandText" -ForegroundColor Yellow
+            # One Review LRC per install + report folder: a server that is busy rebuilding cannot answer, so ask the lock file, not the port.
+            $reviewRunningUrl = $null
+            $savedPreference = $ErrorActionPreference
             try {
-                $reviewArgs = @(
-                    "--report-dir",
-                    ('"{0}"' -f $ReportDirectory)
-                )
-                Start-Process -FilePath $reviewBatchPath -ArgumentList $reviewArgs -WorkingDirectory $scriptDir | Out-Null
-                Write-Host "Review LRC: launched asynchronously." -ForegroundColor Green
+                $ErrorActionPreference = "Continue"
+                $probeOut = @(& $pythonExe (Join-Path $scriptDir "scripts\review_hot_update.py") --instance --report-dir $ReportDirectory 2>$null)
+                if ($LASTEXITCODE -eq 0) {
+                    $reviewRunningUrl = if ($probeOut.Count -gt 0) { [string]$probeOut[-1] } else { "(starting)" }
+                }
+            }
+            catch {
+                $reviewRunningUrl = $null
+            }
+            finally {
+                $ErrorActionPreference = $savedPreference
+            }
+            try {
+                if ($reviewRunningUrl) {
+                    Write-Host "Review LRC: already running for this report folder, not launching another: $reviewRunningUrl" -ForegroundColor Green
+                }
+                else {
+                    $reviewArgs = @(
+                        "--report-dir",
+                        ('"{0}"' -f $ReportDirectory)
+                    )
+                    Start-Process -FilePath $reviewBatchPath -ArgumentList $reviewArgs -WorkingDirectory $scriptDir | Out-Null
+                    Write-Host "Review LRC: launched asynchronously." -ForegroundColor Green
+                }
             }
             catch {
                 Write-Warning ("Review LRC launch failed; use the manual command: {0}" -f $reviewCommandText)

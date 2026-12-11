@@ -367,6 +367,34 @@ class AlignBatchSummaryTests(LauncherStubCase):
         result = self.run_bat("Align LRC.bat", *paths)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Batch result: 2 of 2 succeeded, 0 failed", result.stdout)
+
+
+class AlignBatchReviewLaunchTests(LauncherStubCase):
+    """align-lrc.ps1 ends a batch by starting Review LRC.bat: not when a server of this report folder already runs (REVIEWOOM-SI)."""
+
+    SUMMARY_STUB = STUB_SITECUSTOMIZE.replace(
+        "    with open(_out",
+        "    if '--json-out' in sys.argv:\n"
+        "        import json as _j\n"
+        "        _p = sys.argv[sys.argv.index('--json-out') + 1]\n"
+        "        _row = {'schema': 1, 'generated_at': '2099-01-01T00:00:00+00:00', 'total_review_rows': 3, 'songs': [{'report_path': _p + '.song.json'}]}\n"
+        "        open(_p, 'w', encoding='utf-8').write(_j.dumps(_row))\n"
+        "    with open(_out",
+    )
+
+    def test_a_running_review_server_for_the_report_folder_is_not_launched_again(self) -> None:
+        (self.tmp / "stub" / "sitecustomize.py").write_text(self.SUMMARY_STUB, encoding="utf-8")
+        self.env.pop("LRC_NO_REVIEW", None)  # the review launch is the thing under test; the stub python answers the instance probe with exit 0 (= a server runs)
+        (self.tmp / "songs").mkdir()
+        song = self.tmp / "songs" / "first.flac"
+        song.write_bytes(b"")
+        result = self.run_bat("Align LRC.bat", str(song))
+        out = result.stdout
+        self.assertEqual(result.returncode, 0, out + result.stderr)
+        calls = read_stub_calls(self.calls_file)
+        self.assertTrue(any(c[0].endswith("review_hot_update.py") and "--instance" in c for c in calls), calls)
+        self.assertFalse(any(c[0].endswith("review_server.py") for c in calls), calls)
+        self.assertIn("already running for this report folder", out)
 
 if __name__ == "__main__":
     unittest.main()

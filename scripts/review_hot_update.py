@@ -361,6 +361,193 @@ class HotUpdater:
         return fresh
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Single instance: one plain report-folder server per install + report dir
+# ---------------------------------------------------------------------------------------------------------
+
+INSTANCE_WAIT_ENV = "LRC_INSTANCE_WAIT_S"
+INSTANCE_WAIT_S = 60.0
+_STILL_ACTIVE = 259
+
+
+def instance_key(report_dir):
+    """One key per install + report folder: a copy of the report folder (another drive) or another install gets its own lock."""
+    text = "%s|%s" % (SCRIPTS_DIR.parent.resolve(), pathlib.Path(report_dir).resolve())
+    return hashlib.sha1(text.casefold().encode("utf-8")).hexdigest()[:12]
+
+
+def instance_file(report_dir):
+    return pathlib.Path(report_dir).resolve().parent / ("review-server-%s.lock" % instance_key(report_dir))
+
+
+def _process_started(pid):
+    """The start time (FILETIME ticks) of a live process, None when the pid is dead or cannot be opened. Guards against a reused pid."""
+    if not pid or pid <= 0:
+        return None
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+        return 0
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)) or code.value != _STILL_ACTIVE:
+            return None
+        created, ignored = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+        if not kernel32.GetProcessTimes(ctypes.c_void_p(handle), ctypes.byref(created), ctypes.byref(ignored), ctypes.byref(ignored), ctypes.byref(ignored)):
+            return 0
+        return created.value
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+class _Guard:
+    """A short OS lock around reading/rewriting the lock file, so two launches cannot both take a stale lock over."""
+
+    def __init__(self, path):
+        self.path = pathlib.Path(str(path) + ".guard")
+        self.handle = None
+
+    def __enter__(self):
+        try:
+            self.handle = open(self.path, "a+b")
+        except OSError:
+            return self
+        end = time.monotonic() + 10
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.handle.seek(0)
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() > end:
+                    return self  # a guard that never frees up must not block the launch forever; the pid check below still decides
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.handle is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.handle.seek(0)
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            self.handle.close()
+            self.handle = None
+
+
+def read_instance(report_dir):
+    """The lock of this report folder when its holder is still alive, as {pid, port, url, started, ...}; None when absent or stale."""
+    try:
+        data = json.loads(instance_file(report_dir).read_text(encoding="utf-8"))
+        pid = int(data["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    started = _process_started(pid)
+    if started is None or (data.get("started") and started and int(data["started"]) != started):
+        return None
+    data["pid"] = pid
+    return data
+
+
+class InstanceLock:
+    """The lock file of the server that owns a report folder: pid, start time, port and the token-free URL."""
+
+    def __init__(self, report_dir):
+        self.report_dir = pathlib.Path(report_dir).resolve()
+        self.path = instance_file(self.report_dir)
+        self.port = 0
+
+    def write(self, port=0):
+        self.port = int(port or self.port or 0)
+        data = {"pid": os.getpid(), "started": _process_started(os.getpid()) or 0, "port": self.port,
+                "url": ("http://127.0.0.1:%d/" % self.port) if self.port else "", "report_dir": str(self.report_dir), "root": str(SCRIPTS_DIR.parent)}
+        tmp = self.path.with_name(self.path.name + ".%d.tmp" % os.getpid())
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def publish(self, port):
+        try:
+            with _Guard(self.path):
+                held = read_instance(self.report_dir)
+                if held is None or held["pid"] == os.getpid():
+                    self.write(port)
+        except OSError:
+            pass
+
+    def release(self):
+        with _Guard(self.path):
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if int(data.get("pid", -1)) == os.getpid():
+                    self.path.unlink()
+            except (OSError, ValueError, TypeError):
+                pass
+
+
+def claim_instance(report_dir):
+    """(lock, None) when this process now owns the report folder (a lock whose holder is dead is taken over), else (None, holder_info)."""
+    lock = InstanceLock(report_dir)
+    try:
+        lock.path.parent.mkdir(parents=True, exist_ok=True)
+        with _Guard(lock.path):
+            held = read_instance(report_dir)
+            if held is not None and held["pid"] != os.getpid():
+                return None, held
+            lock.write()
+    except OSError:
+        return lock, None  # a folder that cannot hold a lock file must not stop the server from starting
+    return lock, None
+
+
+def take_over_instance(report_dir, port):
+    """A hot-update replacement has bound the port the old process still holds the lock for: the lock is now this process's."""
+    lock = InstanceLock(report_dir)
+    try:
+        with _Guard(lock.path):
+            lock.write(port)
+    except OSError:
+        pass
+    return lock
+
+
+def instance_wait_seconds():
+    try:
+        return float(os.environ.get(INSTANCE_WAIT_ENV, "") or INSTANCE_WAIT_S)
+    except ValueError:
+        return INSTANCE_WAIT_S
+
+
+def running_instance(report_dir, wait_s=0.0):
+    """The live server of this report folder as {pid, port, url, answering}: the url carries the token when the server answers, else it is the
+    token-free one from the lock. Waits up to wait_s for a holder that has no port yet or does not answer; None when no live holder."""
+    end = time.monotonic() + wait_s
+    while True:
+        held = read_instance(report_dir)
+        if held is None:
+            return None
+        port = int(held.get("port") or 0)
+        if port:
+            found = existing_server(port)
+            if found:
+                return {"pid": held["pid"], "port": port, "url": found["url"], "answering": True}
+        if time.monotonic() >= end:
+            return {"pid": held["pid"], "port": port, "url": held.get("url") or "", "answering": False}
+        time.sleep(min(1.0, max(0.05, end - time.monotonic())))
+
+
 def replacement_handshake(port):
     """Run by the replacement process once its store is loaded: tell the old server, wait for the port to be freed.
     Returns True when this process may serve, False when it must exit. A no-op (True) when not started by a hot update."""
@@ -719,8 +906,15 @@ def main(argv=None):
     parser.add_argument("--force", action="store_true", help="with --stop: also end a server whose visibility is unknown (it predates this tool)")
     parser.add_argument("--port", type=int, default=None, help="with --stop: only the server on this port")
     parser.add_argument("--report-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--instance", action="store_true", help="only say whether a server already owns --report-dir (exit 0 and its URL when it does, exit 1 when not)")
     args = parser.parse_args(argv)
     say = lambda text: print(text, flush=True)
+    if args.instance:
+        found = running_instance(args.report_dir or SCRIPTS_DIR.parent / "outputs" / "reports")
+        if found is None:
+            return 1
+        say(found["url"] or "starting (pid %d)" % found["pid"])
+        return 0
     try:
         servers = find_servers()
     except (ProbeError, OSError, KeyError, TypeError) as exc:

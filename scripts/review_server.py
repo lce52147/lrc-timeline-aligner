@@ -4839,6 +4839,18 @@ def bind_server(port, handler=None):
     return server
 
 
+def _announce_running_instance(found, no_browser):
+    if found["answering"]:
+        print(f"Review LRC 已在執行（埠 {found['port']}），直接開啟它：{found['url']}", flush=True)
+    elif found["port"]:
+        print(f"Review LRC 已在執行（埠 {found['port']}，目前忙碌、暫時沒有回應），不另開新的：{found['url']}", flush=True)
+    else:
+        print(f"Review LRC 正在啟動（pid {found['pid']}），不另開新的；稍後再開 Review LRC.bat 即可", flush=True)
+    if found["url"] and not no_browser:
+        webbrowser.open(found["url"])
+        time.sleep(3)  # long enough to read the line before a launcher window closes
+
+
 def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=False, dump_summary=False, targets_file=None, remote_hosts=None, checklist=None, checklist_statuses=None):
     remote_hosts = review_remote.parse_remote_hosts(remote_hosts or ())  # also reads LRC_REVIEW_REMOTE_HOSTS; a bad name stops the start before anything is bound
     report_dir = pathlib.Path(report_dir).expanduser().resolve() if report_dir else runtime_paths.reports_dir()
@@ -4847,15 +4859,31 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     if targets_file is not None:
         target_list.extend(_read_targets_file(targets_file))
     _warn_missing_targets(target_list)
+    instance = None
+    unguarded = False
     if port and not explicit_targets and not read_only and not dump_summary and not os.environ.get(review_hot_update.HANDOFF_ENV):
+        # Single instance per install + report folder: a server that is busy (a full rebuild, low memory) cannot answer a probe, so the lock file
+        # decides, not the HTTP answer. A launch that finds a live holder never binds another port; it waits for the holder's URL and exits.
+        for _attempt in range(0 if os.environ.get("LRC_ALLOW_SECOND_INSTANCE") == "1" else 5):  # the escape hatch skips the lock, not the port probe below
+            instance, _holder = review_hot_update.claim_instance(report_dir)
+            if instance is not None:
+                break
+            found = review_hot_update.running_instance(report_dir, review_hot_update.instance_wait_seconds())
+            if found is not None:
+                _announce_running_instance(found, no_browser)
+                return None
+        if instance is None:  # a holder that keeps appearing and vanishing, or the escape hatch: run unguarded rather than not at all
+            instance = review_hot_update.InstanceLock(report_dir)
+            unguarded = True
         existing = review_hot_update.existing_server(int(port))
         if existing:
-            # this install's server already holds the port: use it (drafts are per port) instead of starting a second one on the next port
-            print(f"Review LRC 已在執行（埠 {existing['port']}），直接開啟它：{existing['url']}", flush=True)
-            if not no_browser:
-                webbrowser.open(existing["url"])
-                time.sleep(3)  # long enough to read the line before a launcher window closes
+            # a server of this install without a lock (started before the guard existed) already holds the port: use it (drafts are per port)
+            if not unguarded:
+                instance.release()
+            _announce_running_instance({"port": existing["port"], "url": existing["url"], "answering": True}, no_browser)
             return None
+        import atexit
+        atexit.register(instance.release)
     store = ReviewStore(report_dir, target_list, read_only=read_only, scan_report_dir=not explicit_targets,
                         checklist=None if explicit_targets else checklist, checklist_statuses=checklist_statuses)
     # The 220 loaded songs are a few million long-lived objects: a full garbage collection that lands inside an export or a page
@@ -4887,6 +4915,8 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
         no_browser = True
     else:
         server = bind_server(port)
+        if instance is not None:
+            instance.publish(server.server_port)
     server.store = store
     server.jobs = None if (read_only or os.environ.get("LRC_NO_REVIEW") == "1") else JobRunner(store, report_dir)
     server.token = (os.environ.get(review_hot_update.TOKEN_ENV) if handoff else "") or secrets.token_urlsafe(32)
@@ -4905,6 +4935,9 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
     if remote_hosts and not handoff:
         print("remote mode ON (the remote token is not printed; open the pairing panel on the local page): " + ", ".join(review_remote.base_urls(remote_hosts)), flush=True)
     if handoff:
+        instance = review_hot_update.take_over_instance(report_dir, server.server_port)  # the old process holds the lock until it exits right after this
+        import atexit
+        atexit.register(instance.release)
         review_hot_update.replacement_bound()
     if not no_browser:
         webbrowser.open(url)
@@ -4927,6 +4960,8 @@ def run_server(targets, report_dir=None, port=0, no_browser=False, read_only=Fal
         if getattr(server, "peaks", None) is not None:
             server.peaks.stop()
         server.server_close()
+        if instance is not None:
+            instance.release()
     return server
 
 
