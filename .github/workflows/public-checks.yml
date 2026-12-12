@@ -13,7 +13,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install lightweight dependencies
-        run: python -m pip install -r requirements.txt
+        # fugashi + unidic-lite: the review-server romaji tests expect UniDic readings (pykakasi alone gives
+        # "konnichiha"); soundfile: its peaks tests. Versions as in requirements-asr.lock.txt.
+        run: python -m pip install -r requirements.txt fugashi==1.5.2 unidic-lite==1.0.8 soundfile==0.14.0
       - name: Run public-safe checks
         shell: pwsh
         run: |
