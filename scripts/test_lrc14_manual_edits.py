@@ -210,5 +210,159 @@ class ManualEditTests(unittest.TestCase):
             backend.assert_called_once()
 
 
+class OtherIdentityTests(unittest.TestCase):
+    """The report name hashes the absolute audio and LRC paths: a moved folder or the sibling .m4a must not lose the guard."""
+
+    LYRICS = "[00:01.00]line one\n[00:03.00]line two\n[00:05.00]line three\n"
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.reports = self.root / "reports"
+        default = mock.patch.object(lrc_manual_edits.runtime_paths, "reports_dir", return_value=self.root / "default-reports")
+        default.start()
+        self.addCleanup(default.stop)
+
+    def _align(self, audio: Path, *flags: str, reports: Path | None = None, lyrics: str | None = None) -> Path:
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"fake audio")
+        source = audio.with_suffix(".lyrics.txt")
+        source.write_text(lyrics or self.LYRICS, encoding="utf-8")
+        args = auto_lrc.build_parser().parse_args([
+            str(audio), "--lyrics", str(source), "--report-dir", str(reports or self.reports), "--timing-source", "lyrics", *flags,
+        ])
+        with (
+            split_patch.patch("probe_duration", return_value=9.0),
+            mock.patch.object(lyrics_io, "audio_track_labels", return_value=("", "Song")),
+        ):
+            return auto_lrc.process_audio(audio, args)
+
+    def _report(self, audio: Path, reports: Path | None = None) -> Path:
+        return auto_lrc.report_artifact_paths(audio, audio.with_suffix(".lrc"), reports or self.reports)[0]
+
+    def _review_save(self, output: Path, report: Path) -> bytes:
+        """What the review page leaves after one saved timing edit."""
+        original = output.read_bytes()
+        edited = original.replace(b"00:03", b"00:04")
+        self.assertNotEqual(edited, original)
+        auto_path, edits_path = lrc_manual_edits.review_artifact_paths(report)
+        auto_path.write_bytes(original)
+        output.write_bytes(edited)
+        digest = hashlib.sha256(edited).hexdigest()
+        edits_path.write_text(json.dumps({
+            "schema": 1, "auto_lrc_sha256": hashlib.sha256(original).hexdigest(),
+            "edits": [{"entry": 2, "lrc_sha256_after": digest}], "last_lrc_sha256": digest,
+        }), encoding="utf-8")
+        return edited
+
+    def _move(self, old: str, new: str) -> None:
+        shutil.move(str(self.root / old), str(self.root / new))
+
+    def _copies(self, data: bytes) -> list[Path]:
+        return [path for path in self.reports.glob("*.discarded-*.lrc") if path.read_bytes() == data]
+
+    def _refused(self, audio: Path, reason: str) -> None:
+        before = audio.with_suffix(".lrc").read_bytes()
+        with self.assertRaisesRegex(auto_lrc.LrcError, "Manual review edits detected.*" + reason):
+            self._align(audio, "--overwrite")
+        self.assertEqual(audio.with_suffix(".lrc").read_bytes(), before)
+
+    def test_moved_folder_with_review_edits_is_refused_and_discard_keeps_a_copy(self) -> None:
+        old = self.root / "old" / "song.flac"
+        edited = self._review_save(self._align(old), self._report(old))
+        self._move("old", "new")
+        moved = self.root / "new" / "song.flac"
+        self._refused(moved, "saved-in-review-page")
+        self._align(moved, "--overwrite", "--discard-manual-edits")
+        self.assertEqual(len(self._copies(edited)), 1)
+        self.assertNotEqual(moved.with_suffix(".lrc").read_bytes(), edited)
+        self._align(moved, "--overwrite")   # the moved song now has its own report: plain reruns go on
+
+    def test_moved_then_edited_again_outside_the_page_is_refused(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._review_save(self._align(old), self._report(old))
+        self._move("old", "new")
+        lrc = self.root / "new" / "song.lrc"
+        lrc.write_bytes(lrc.read_bytes().replace(b"00:05", b"00:06"))
+        self._refused(lrc.with_suffix(".flac"), "review-edits-present in song--")
+
+    def test_moved_lrc_edited_without_the_review_page_is_refused(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._align(old)
+        self._move("old", "new")
+        lrc = self.root / "new" / "song.lrc"
+        lrc.write_bytes(lrc.read_bytes().replace(b"00:05", b"00:06"))
+        self._refused(lrc.with_suffix(".flac"), "lrc-differs-from-published in song--")
+
+    def test_renamed_song_with_review_edits_is_refused(self) -> None:
+        old = self.root / "album" / "song.flac"
+        self._review_save(self._align(old), self._report(old))
+        renamed = old.with_name("01 other name.flac")
+        old.rename(renamed)
+        old.with_suffix(".lrc").rename(renamed.with_suffix(".lrc"))
+        self._refused(renamed, "saved-in-review-page")
+
+    def test_reports_archived_as_stale_still_count(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._review_save(self._align(old), self._report(old))
+        self._move("old", "new")
+        archive = self.reports / "_archive" / "stale_2026-12-23"
+        archive.mkdir(parents=True)
+        for path in [path for path in self.reports.iterdir() if path.is_file()]:
+            shutil.move(str(path), str(archive / path.name))
+        self._refused(self.root / "new" / "song.flac", "saved-in-review-page")
+
+    def test_sibling_m4a_is_refused(self) -> None:
+        flac = self.root / "album" / "song.flac"
+        self._review_save(self._align(flac), self._report(flac))
+        lrc = flac.with_suffix(".lrc")
+        lrc.write_bytes(lrc.read_bytes().replace(b"00:05", b"00:06"))   # later zh or timing change made outside the page
+        self._refused(flac.with_suffix(".m4a"), "review-edits-present in song--")
+
+    def test_another_report_folder_is_refused_through_the_default_one(self) -> None:
+        song = self.root / "album" / "song.flac"
+        default = self.root / "default-reports"
+        self._review_save(self._align(song, reports=default), self._report(song, default))
+        self._refused(song, "saved-in-review-page")
+
+    def test_unedited_machine_output_is_overwritten_without_a_copy(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._align(old)
+        self._move("old", "new")
+        self._align(self.root / "new" / "song.flac", "--overwrite")
+        self._align(self.root / "new" / "song.m4a", "--overwrite")
+        self.assertEqual(list(self.reports.glob("*.discarded-*")), [])
+
+    def test_same_name_in_another_album_is_not_refused(self) -> None:
+        first = self.root / "A" / "01.flac"
+        self._review_save(self._align(first), self._report(first))
+        second = self.root / "B" / "01.flac"
+        second.parent.mkdir()
+        foreign = "[00:02.00]else one\n[00:07.00]else two\n".encode()
+        second.with_suffix(".lrc").write_bytes(foreign)
+        self._align(second, "--overwrite", lyrics="[00:02.00]else one\n[00:07.00]else two\n")
+        self.assertEqual(len(self._copies(foreign)), 1)   # unknown origin: replaced, but a copy is kept
+        # Also when the other album has been moved away since.
+        self._move("A", "elsewhere")
+        third = self.root / "C" / "01.flac"
+        third.parent.mkdir()
+        third.with_suffix(".lrc").write_bytes(foreign + b"[00:08.00]more\n")
+        self._align(third, "--overwrite")
+        self.assertEqual(len(self._copies(foreign + b"[00:08.00]more\n")), 1)
+
+    def test_r2_refuses_a_moved_song_before_any_stage(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._review_save(self._align(old), self._report(old))
+        self._move("old", "new")
+        audio = self.root / "new" / "song.flac"
+        error = io.StringIO()
+        with mock.patch.object(r2_pipeline, "_run_backend", side_effect=AssertionError("backend called")), redirect_stderr(error):
+            result = r2_pipeline.main(["--work-dir", str(self.root / "work"), "--", str(audio), "--report-dir", str(self.reports),
+                                       "--overwrite", "--timing-source", "lyrics"])
+        self.assertEqual(result, 2)
+        self.assertIn("saved-in-review-page", error.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

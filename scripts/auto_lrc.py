@@ -1797,7 +1797,7 @@ _KNOWN_LYRIC_HUBERT_WHISPERX_VERSION = "3.8.6"
 
 
 from lrc_review_tsv import format_top_review, write_review_tsv
-from lrc_manual_edits import archive_manual_edits, manual_edit_reason, retire_orphaned_review_artifacts
+from lrc_manual_edits import archive_manual_edits, archive_unproven_lrc, overwrite_state, retire_orphaned_review_artifacts
 from lrc_publication import publish_pair, recover_pair
 import lrc_stage_timings
 
@@ -1865,7 +1865,7 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
     # GPU time for a probe whose destination could not be written.
     if output_path.exists() and not args.overwrite:
         raise LrcError(f"Output already exists: {output_path}. Use --overwrite to replace it.")
-    edit_reason = manual_edit_reason(output_path, recovery_report)
+    edit_reason, machine_output = overwrite_state(output_path, recovery_report, own_only=args.probe)
     if edit_reason and not getattr(args, "discard_manual_edits", False):
         raise LrcError(
             f"Manual review edits detected for {output_path} ({edit_reason}); refusing to overwrite. "
@@ -1874,6 +1874,8 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
     if edit_reason:
         for archived in archive_manual_edits(output_path, recovery_report):
             progress_log(f"archived manual review artifact: {archived}")
+    elif not machine_output:
+        progress_log(f"no report proves this LRC was generated; kept a copy: {archive_unproven_lrc(output_path, recovery_report)}")
     if not args.probe:
         for retired in retire_orphaned_review_artifacts(output_path, recovery_report):
             progress_log(f"retired orphaned review artifact (the LRC is gone): {retired}")
