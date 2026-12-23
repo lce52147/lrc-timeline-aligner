@@ -406,6 +406,14 @@ class OtherIdentityTests(unittest.TestCase):
         self.assertEqual(len(self._copies(edited)), 1)
         self.assertEqual(len(list(self.reports.glob("*.discarded-*.review-edits.json"))), 1)
 
+    def test_older_sibling_run_does_not_lift_the_refusal(self) -> None:
+        flac = self.root / "album" / "song.flac"
+        first = self._align(flac.with_suffix(".m4a")).read_bytes()
+        output = self._align(flac, "--overwrite", lyrics=self.LYRICS.replace("00:01", "00:02"))
+        self.assertNotEqual(output.read_bytes(), first)
+        output.write_bytes(first)   # the owner put the first run's LRC back
+        self._refused(flac, "lrc-differs-from-published")
+
     def test_reports_archived_as_stale_still_count(self) -> None:
         old = self.root / "old" / "song.flac"
         self._review_save(self._align(old), self._report(old))

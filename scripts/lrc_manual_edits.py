@@ -182,7 +182,8 @@ def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = Fa
     earlier = _earlier_reports(output_path, report_path, digest, folders)
     # With a reason, only a sibling audio file's run that wrote this very LRC after our own report can lift it.
     if any(_proves_machine_output(output_path, path, report, digest) for path, report in earlier
-           if not reason or _same_path(report.get("output_path"), output_path)):
+           if not reason or (_same_path(report.get("output_path"), output_path)
+                             and path.stat().st_mtime_ns > report_path.stat().st_mtime_ns)):
         return None, True
     if reason:
         return reason, False
