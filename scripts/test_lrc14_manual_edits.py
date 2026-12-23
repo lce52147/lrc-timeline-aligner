@@ -414,6 +414,18 @@ class OtherIdentityTests(unittest.TestCase):
         output.write_bytes(first)   # the owner put the first run's LRC back
         self._refused(flac, "lrc-differs-from-published")
 
+    def test_sibling_run_that_repeats_a_saved_edit_does_not_lift_the_refusal(self) -> None:
+        flac = self.root / "album" / "song.flac"
+        output = self._align(flac)
+        edited = output.read_bytes().replace(b"00:01", b"00:02")
+        digest = hashlib.sha256(edited).hexdigest()
+        (self.reports / "elsewhere--0123456789.review-edits.json").write_text(
+            json.dumps({"edits": [{"lrc_sha256_after": digest}], "last_lrc_sha256": digest}), encoding="utf-8")
+        output.unlink()
+        self._align(flac.with_suffix(".m4a"), lyrics=self.LYRICS.replace("00:01", "00:02"))
+        self.assertEqual(output.read_bytes(), edited)
+        self._refused(flac, "lrc-differs-from-published")
+
     def test_start_lead_on_unedited_output_is_no_edit_although_an_older_report_differs(self) -> None:
         old = self.root / "old" / "song.flac"
         self._align(old)

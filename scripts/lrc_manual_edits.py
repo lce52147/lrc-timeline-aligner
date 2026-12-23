@@ -181,8 +181,8 @@ def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = Fa
     if not reason and _proves_machine_output(output_path, report_path, _read_json(report_path), digest):
         return None, True
     folders = _report_folders(report_path)
-    if not reason and _saved_by_review_page(digest, folders):
-        return "saved-in-review-page-under-another-path", False
+    if _saved_by_review_page(digest, folders):
+        return reason or "saved-in-review-page-under-another-path", False
     earlier = _earlier_reports(output_path, report_path, digest, folders, same_name_only=bool(reason))
     # With a reason, only a sibling audio file's run that wrote this very LRC after our own report can lift it.
     if any(_proves_machine_output(output_path, path, report, digest) for path, report in earlier
