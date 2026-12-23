@@ -11,18 +11,20 @@ import shutil
 
 import runtime_paths
 
-_REPORT_SUFFIX = ".align-report.json"
+_REPORT_NAME_RE = re.compile(r"(?P<stem>.*)\.align-report(?P<dup>\.dup\d+)?\.json", re.DOTALL)
 _TAG_RE = re.compile(r"\[(\d+:\d+(?:\.\d+)?)\]")
 _LINE_MARKS_RE = re.compile(r"^[*\s]*(?:\[[^\]]*\][*\s]*)*")   # timestamps and the page's * marks
 
-def review_artifact_paths(report_path: Path) -> tuple[Path, Path]:
-    if not report_path.name.endswith(_REPORT_SUFFIX):
+def _sidecar(report_path: Path, suffix: str) -> Path:
+    """The file of the same alignment beside the report; archive_stale_reports.py may have put ".dupN" before every extension."""
+    match = _REPORT_NAME_RE.fullmatch(report_path.name)
+    if match is None:
         raise ValueError(f"Unsupported alignment report path: {report_path}")
-    stem = report_path.name[:-len(_REPORT_SUFFIX)]
-    return (
-        report_path.with_name(stem + ".auto.lrc"),
-        report_path.with_name(stem + ".review-edits.json"),
-    )
+    base, extension = suffix.rsplit(".", 1)
+    return report_path.with_name(f"{match['stem']}{base}{match['dup'] or ''}.{extension}")
+
+def review_artifact_paths(report_path: Path) -> tuple[Path, Path]:
+    return _sidecar(report_path, ".auto.lrc"), _sidecar(report_path, ".review-edits.json")
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -80,28 +82,29 @@ def _saved_by_review_page(digest: str, folders: list[Path]) -> bool:
             if log.get("auto_lrc_sha256") == digest:
                 continue
             rows = [row for key in ("edits", "deleted_lines") if isinstance(log.get(key), list) for row in log[key]]
-            saved = {row.get("lrc_sha256_after") for row in rows if isinstance(row, dict)}
-            if rows and digest in saved | {log.get("last_lrc_sha256")}:
+            if rows and (log.get("last_lrc_sha256") == digest
+                         or any(isinstance(row, dict) and row.get("lrc_sha256_after") == digest for row in rows)):
                 return True
     return False
 
 def _lyric_lines(text: str) -> set[str]:
     return {line for line in (_LINE_MARKS_RE.sub("", raw).strip() for raw in text.splitlines()) if line}
 
-def _same_song(output_path: Path, report_path: Path, report: dict) -> bool:
-    """At least half of what the old run published is still in the LRC: its lyrics (the page's baseline, the review TSV) or
-    its line times. Hand edits change some lines; another song of the same name shares almost none."""
-    auto_path, _edits_path = review_artifact_paths(report_path)
-    text = _read_text(output_path)
-    current = _lyric_lines(text)
-    rows = _read_text(report_path.with_name(report_path.name[:-len(_REPORT_SUFFIX)] + ".review.tsv")).splitlines()[2:]
-    assignments = report.get("assignments") if isinstance(report.get("assignments"), list) else []
-    return any(before and len(before & now) * 2 >= len(before) for before, now in (
-        (_lyric_lines(_read_text(auto_path)), current),
-        ({cells[2].split(" / ")[0].strip() for cells in (row.split("\t") for row in rows) if len(cells) > 2}, current),
-        ({str(row["lrc_tag"]).strip("[]") for row in assignments if isinstance(row, dict) and row.get("lrc_tag")},
-         set(_TAG_RE.findall(text))),
-    ))
+def _mostly(before: set[str], now: set[str]) -> bool:
+    return bool(before) and len(before & now) * 2 >= len(before)
+
+def _same_lyrics(output_path: Path, report_path: Path) -> bool:
+    """At least half of the lyrics kept beside the old report (the page's baseline, the review TSV) are still in the LRC."""
+    current = _lyric_lines(_read_text(output_path))
+    rows = (row.split("\t") for row in _read_text(_sidecar(report_path, ".review.tsv")).splitlines()[2:])
+    return (_mostly(_lyric_lines(_read_text(_sidecar(report_path, ".auto.lrc"))), current)
+            or _mostly({cells[2].split(" / ")[0].strip() for cells in rows if len(cells) > 2}, current))
+
+def _same_times(output_path: Path, report: dict) -> bool:
+    """At least half of the line times the old run wrote are still in the LRC (to 0.01 s: another song shares almost none)."""
+    rows = report.get("assignments") if isinstance(report.get("assignments"), list) else []
+    return _mostly({str(row["lrc_tag"]).strip("[]") for row in rows if isinstance(row, dict) and row.get("lrc_tag")},
+                   set(_TAG_RE.findall(_read_text(output_path))))
 
 def _read_text(path: Path) -> str:
     try:
@@ -125,23 +128,29 @@ def _earlier_reports(output_path: Path, report_path: Path, digest: str, folders:
     """Reports of the same LRC under another identity: the report name hashes the absolute audio and LRC paths, so a moved or
     renamed folder, or the .m4a beside the .flac, gets a new one and the old report's review files are never looked at.
 
-    It published exactly these bytes, or names the same LRC path, or has the same file name while its LRC and audio are gone
-    (moved) and most of the content is the same. A track of the same name that still exists elsewhere is another song.
+    It published exactly these bytes, or names the same LRC path, or its LRC and audio are gone (moved or renamed) and most
+    of the content is the same. A track of the same name that still exists elsewhere is another song.
     """
-    stems = {output_path.stem.casefold(), report_path.name[:-len(_REPORT_SUFFIX)].rsplit("--", 1)[0].casefold()}
+    stems = {output_path.stem.casefold(), _audio_stem(report_path)}
     found = []
     for folder in folders:
-        for candidate in folder.glob("*" + _REPORT_SUFFIX):
-            if (candidate.name[:-len(_REPORT_SUFFIX)].rsplit("--", 1)[0].casefold() not in stems
-                    or candidate.resolve() == report_path.resolve()):
+        for candidate in folder.glob("*.align-report*.json"):
+            if not _REPORT_NAME_RE.fullmatch(candidate.name) or candidate.resolve() == report_path.resolve():
+                continue
+            same_lyrics = _same_lyrics(output_path, candidate)
+            # Reports are megabytes each: under another file name only one with the same lyrics is worth opening.
+            if not same_lyrics and _audio_stem(candidate) not in stems:
                 continue
             report = _read_json(candidate)
             old_output = report.get("output_path")
             if report.get("published_lrc_sha256") == digest or _same_path(old_output, output_path) or (
                     isinstance(old_output, str) and not _exists(old_output) and not _exists(report.get("audio_path"))
-                    and _same_song(output_path, candidate, report)):
+                    and (same_lyrics or _same_times(output_path, report))):
                 found.append((candidate, report))
     return found
+
+def _audio_stem(report_path: Path) -> str:
+    return _REPORT_NAME_RE.fullmatch(report_path.name)["stem"].rsplit("--", 1)[0].casefold()
 
 def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = False) -> tuple[str | None, bool]:
     """(reason to refuse, known to be machine output) for the LRC an overwrite is about to replace.
@@ -161,7 +170,9 @@ def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = Fa
     if _saved_by_review_page(digest, folders):
         return "saved-in-review-page-under-another-path", False
     earlier = _earlier_reports(output_path, report_path, digest, folders)
-    if any(report.get("published_lrc_sha256") == digest for _path, report in earlier):
+    # apply_start_lead.py records a new hash over an LRC that keeps its hand edits, so the review files are checked as well.
+    if any(report.get("published_lrc_sha256") == digest and _own_edit_reason(output_path, path) is None
+           for path, report in earlier):
         return None, True
     for candidate, _report in earlier:
         reason = _own_edit_reason(output_path, candidate)
@@ -182,44 +193,41 @@ def retire_orphaned_review_artifacts(output_path: Path, report_path: Path) -> li
     if output_path.exists():
         return []
     auto_path, edits_path = review_artifact_paths(report_path)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    stem = report_path.name[:-len(_REPORT_SUFFIX)]
     retired: list[Path] = []
     for source, suffix in ((auto_path, ".auto.lrc"), (edits_path, ".review-edits.json")):
         if not source.exists():
             continue
-        destination = report_path.with_name(stem + f".orphaned-{stamp}" + suffix)
-        number = 1
-        while destination.exists():
-            number += 1
-            destination = report_path.with_name(stem + f".orphaned-{stamp}-{number}" + suffix)
+        destination = _unused_name(report_path, "orphaned", suffix)
         os.replace(source, destination)
         retired.append(destination)
     return retired
 
-def archive_manual_edits(output_path: Path, report_path: Path) -> list[Path]:
-    auto_path, edits_path = review_artifact_paths(report_path)
+def _unused_name(report_path: Path, kind: str, suffix: str) -> Path:
+    """``<stem>.<kind>-<UTC stamp>[-N]<suffix>`` beside the report, never an existing file."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    stem = report_path.name[:-len(_REPORT_SUFFIX)]
-    archived: list[Path] = []
-    lrc_archive = report_path.with_name(stem + f".discarded-{stamp}.lrc")
-    shutil.copy2(output_path, lrc_archive)
-    archived.append(lrc_archive)
-    for source, suffix in ((auto_path, ".auto.lrc"), (edits_path, ".review-edits.json")):
-        if source.exists():
-            destination = report_path.with_name(stem + f".discarded-{stamp}" + suffix)
-            os.replace(source, destination)
-            archived.append(destination)
-    return archived
-
-def archive_unproven_lrc(output_path: Path, report_path: Path) -> Path:
-    """Copy an LRC of unknown origin (no report proves the tool wrote it) beside the report before it is replaced."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    stem = report_path.name[:-len(_REPORT_SUFFIX)]
-    destination = report_path.with_name(stem + f".discarded-{stamp}.lrc")
+    destination = _sidecar(report_path, f".{kind}-{stamp}{suffix}")
     number = 1
     while destination.exists():
         number += 1
-        destination = report_path.with_name(stem + f".discarded-{stamp}-{number}.lrc")
+        destination = _sidecar(report_path, f".{kind}-{stamp}-{number}{suffix}")
+    return destination
+
+def archive_unproven_lrc(output_path: Path, report_path: Path) -> Path:
+    """Copy an LRC of unknown origin (no report proves the tool wrote it) beside the report before it is replaced."""
+    destination = _unused_name(report_path, "discarded", ".lrc")
     shutil.copy2(output_path, destination)
     return destination
+
+def archive_manual_edits(output_path: Path, report_path: Path) -> list[Path]:
+    """Copy the edited LRC and retire its review files, also those a sibling audio file's report holds for this same LRC
+    (left live they would refuse that audio's next rerun). Reports of other paths are only evidence and stay untouched."""
+    archived = [archive_unproven_lrc(output_path, report_path)]
+    siblings = [path for path, report in _earlier_reports(output_path, report_path, sha256_file(output_path), _report_folders(report_path))
+                if _same_path(report.get("output_path"), output_path)]
+    for report in (report_path, *siblings):
+        for source, suffix in zip(review_artifact_paths(report), (".auto.lrc", ".review-edits.json")):
+            if source.exists():
+                destination = _unused_name(report, "discarded", suffix)
+                os.replace(source, destination)
+                archived.append(destination)
+    return archived

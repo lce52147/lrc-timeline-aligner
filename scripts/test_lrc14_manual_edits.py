@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import archive_stale_reports
 import auto_lrc
 import split_patch
 import lyrics_io
@@ -298,10 +299,66 @@ class OtherIdentityTests(unittest.TestCase):
     def test_renamed_song_with_review_edits_is_refused(self) -> None:
         old = self.root / "album" / "song.flac"
         self._review_save(self._align(old), self._report(old))
-        renamed = old.with_name("01 other name.flac")
+        renamed = self._rename(old, "01 other name.flac")
+        self._refused(renamed, "saved-in-review-page")
+
+    def _rename(self, old: Path, name: str) -> Path:
+        renamed = old.with_name(name)
         old.rename(renamed)
         old.with_suffix(".lrc").rename(renamed.with_suffix(".lrc"))
-        self._refused(renamed, "saved-in-review-page")
+        return renamed
+
+    def test_renamed_song_edited_outside_the_page_is_refused(self) -> None:
+        for number, saved_in_page in enumerate((False, True)):
+            old = self.root / f"album{number}" / f"song{number}.flac"
+            output = self._align(old, lyrics=self.LYRICS.replace("line", f"text{number}"))
+            if saved_in_page:
+                self._review_save(output, self._report(old))
+            renamed = self._rename(old, f"0{number} other.flac")
+            lrc = renamed.with_suffix(".lrc")
+            lrc.write_bytes(lrc.read_bytes().replace(b"00:05", b"00:06"))
+            self._refused(renamed, f"in song{number}--")
+
+    def test_start_lead_hash_over_page_edits_is_not_proof_of_machine_output(self) -> None:
+        old = self.root / "old" / "song.flac"
+        output, report = self._align(old), self._report(old)
+        self._review_save(output, report)
+        output.write_bytes(output.read_bytes().replace(b"00:05.00", b"00:04.90"))   # apply_start_lead.py: other lines move, new hash
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        payload["published_lrc_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
+        report.write_text(json.dumps(payload), encoding="utf-8")
+        self._move("old", "new")
+        self._refused(self.root / "new" / "song.flac", "review-edits-present in song--")
+
+    def test_report_archived_under_a_dup_name_still_counts(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._review_save(self._align(old), self._report(old))
+        self._move("old", "new")
+        lrc = self.root / "new" / "song.lrc"
+        lrc.write_bytes(lrc.read_bytes().replace(b"00:05", b"00:06"))
+        archive = self.reports / "_archive" / "stale"
+        archive.mkdir(parents=True)
+        (archive / self._report(old).name).write_text("{}", encoding="utf-8")   # the name is taken
+        archive_stale_reports.archive_report(self._report(old), archive)
+        self._refused(lrc.with_suffix(".flac"), r"review-edits-present in song--.*\.dup2\.json")
+
+    def test_malformed_log_of_another_song_does_not_stop_the_run(self) -> None:
+        self.reports.mkdir()
+        (self.reports / "other--0123456789.review-edits.json").write_text(
+            json.dumps({"last_lrc_sha256": [], "edits": [{"lrc_sha256_after": ["x"]}, 3]}), encoding="utf-8")
+        song = self.root / "album" / "song.flac"
+        song.parent.mkdir()
+        song.with_suffix(".lrc").write_bytes(b"[00:01.00]mine\n")
+        self._align(song, "--overwrite")
+        self.assertEqual(len(self._copies(b"[00:01.00]mine\n")), 1)
+
+    def test_discard_through_the_sibling_audio_frees_the_first_one_too(self) -> None:
+        flac = self.root / "album" / "song.flac"
+        edited = self._review_save(self._align(flac), self._report(flac))
+        self._align(flac.with_suffix(".m4a"), "--overwrite", "--discard-manual-edits")
+        self._align(flac, "--overwrite")
+        self.assertEqual(len(self._copies(edited)), 1)
+        self.assertEqual(len(list(self.reports.glob("*.discarded-*.review-edits.json"))), 1)
 
     def test_reports_archived_as_stale_still_count(self) -> None:
         old = self.root / "old" / "song.flac"
@@ -332,6 +389,7 @@ class OtherIdentityTests(unittest.TestCase):
         self._move("old", "new")
         self._align(self.root / "new" / "song.flac", "--overwrite")
         self._align(self.root / "new" / "song.m4a", "--overwrite")
+        self._align(self._rename(self.root / "new" / "song.m4a", "renamed.m4a"), "--overwrite")
         self.assertEqual(list(self.reports.glob("*.discarded-*")), [])
 
     def test_same_name_in_another_album_is_not_refused(self) -> None:
