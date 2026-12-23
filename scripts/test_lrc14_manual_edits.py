@@ -214,7 +214,7 @@ class ManualEditTests(unittest.TestCase):
 class OtherIdentityTests(unittest.TestCase):
     """The report name hashes the absolute audio and LRC paths: a moved folder or the sibling .m4a must not lose the guard."""
 
-    LYRICS = "[00:01.00]line one\n[00:03.00]line two\n[00:05.00]line three\n"
+    LYRICS = "[00:01.00]line number one\n[00:03.00]line number two\n[00:05.00]line number three\n"
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -330,6 +330,37 @@ class OtherIdentityTests(unittest.TestCase):
         self._move("old", "new")
         self._refused(self.root / "new" / "song.flac", "review-edits-present in song--")
 
+    def test_start_lead_hash_over_outside_edits_still_keeps_a_copy(self) -> None:
+        song = self.root / "album" / "song.flac"
+        output, report = self._align(song), self._report(song)
+        edited = output.read_bytes().replace(b"00:03", b"00:04")
+        output.write_bytes(edited)
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        payload.update(published_lrc_sha256=hashlib.sha256(edited).hexdigest(), start_lead_retrofit=True)   # apply_start_lead.apply_song
+        report.write_text(json.dumps(payload), encoding="utf-8")
+        self._align(song, "--overwrite")
+        self.assertEqual(len(self._copies(edited)), 1)
+        self._align(song, "--overwrite")   # the fresh report is proof again
+        self.assertEqual(len(list(self.reports.glob("*.discarded-*.lrc"))), 1)
+
+    def test_renamed_song_with_joined_lines_is_refused(self) -> None:
+        old = self.root / "album" / "song.flac"
+        self._align(old, lyrics="[00:01.00]遠い空の向こう\n[00:03.00]君の声がする\n[00:05.00]もう一度だけ 会いたくて\n")
+        renamed = self._rename(old, "01 other.flac")
+        renamed.with_suffix(".lrc").write_bytes("[00:01.20]遠い空の向こう 君の声がする\n[00:05.10]もう一度だけ\n[00:06.00]会いたくて\n".encode())
+        self._refused(renamed, "in song--")
+
+    def test_one_common_line_of_a_vanished_song_is_no_evidence(self) -> None:
+        gone = self.root / "gone" / "other.flac"
+        self._align(gone, lyrics="[00:01.00]La la la la\n")
+        shutil.rmtree(gone.parent)
+        song = self.root / "album" / "song.flac"
+        song.parent.mkdir()
+        mine = b"[00:01.00]mine is this\n[00:02.00]La la la la\n"
+        song.with_suffix(".lrc").write_bytes(mine)
+        self._align(song, "--overwrite")
+        self.assertEqual(len(self._copies(mine)), 1)
+
     def test_report_archived_under_a_dup_name_still_counts(self) -> None:
         old = self.root / "old" / "song.flac"
         self._review_save(self._align(old), self._report(old))
@@ -369,7 +400,8 @@ class OtherIdentityTests(unittest.TestCase):
     def test_discard_through_the_sibling_audio_frees_the_first_one_too(self) -> None:
         flac = self.root / "album" / "song.flac"
         edited = self._review_save(self._align(flac), self._report(flac))
-        self._align(flac.with_suffix(".m4a"), "--overwrite", "--discard-manual-edits")
+        # The .m4a gets its own times, so the .flac report's hash no longer matches either.
+        self._align(flac.with_suffix(".m4a"), "--overwrite", "--discard-manual-edits", lyrics=self.LYRICS.replace("00:01", "00:02"))
         self._align(flac, "--overwrite")
         self.assertEqual(len(self._copies(edited)), 1)
         self.assertEqual(len(list(self.reports.glob("*.discarded-*.review-edits.json"))), 1)

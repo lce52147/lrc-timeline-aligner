@@ -13,6 +13,7 @@ import runtime_paths
 
 _REPORT_NAME_RE = re.compile(r"(?P<stem>.*)\.align-report(?P<dup>\.dup\d+)?\.json", re.DOTALL)
 _TAG_RE = re.compile(r"\[(\d+:\d+(?:\.\d+)?)\]")
+_CJK_SPACE_RE = re.compile(r"(?<=[^\x00-\x7f])\s+|\s+(?=[^\x00-\x7f])")
 _LINE_MARKS_RE = re.compile(r"^[*\s]*(?:\[[^\]]*\][*\s]*)*")   # timestamps and the page's * marks
 
 def _sidecar(report_path: Path, suffix: str) -> Path:
@@ -87,24 +88,32 @@ def _saved_by_review_page(digest: str, folders: list[Path]) -> bool:
                 return True
     return False
 
-def _lyric_lines(text: str) -> set[str]:
-    return {line for line in (_LINE_MARKS_RE.sub("", raw).strip() for raw in text.splitlines()) if line}
+def _lyric_pieces(text: str) -> set[str]:
+    """Lyric lines cut at the spaces next to Japanese/Chinese text, without inner spaces: joining or splitting lines, a frequent
+    hand edit, keeps them. Pieces of three characters or fewer say nothing about the song."""
+    lines = (_LINE_MARKS_RE.sub("", raw) for raw in text.splitlines())
+    pieces = ("".join(piece.split()) for line in lines for piece in _CJK_SPACE_RE.split(line))
+    return {piece for piece in pieces if len(piece) > 3}
 
-def _mostly(before: set[str], now: set[str]) -> bool:
-    return bool(before) and len(before & now) * 2 >= len(before)
-
-def _same_lyrics(output_path: Path, report_path: Path) -> bool:
-    """At least half of the lyrics kept beside the old report (the page's baseline, the review TSV) are still in the LRC."""
-    current = _lyric_lines(_read_text(output_path))
+def _shared_lyrics(output_path: Path, report_path: Path) -> int:
+    """How many pieces of the lyrics kept beside the old report (the page's baseline, the review TSV) are still in the LRC;
+    0 when that is less than half of them."""
+    current = "".join(_LINE_MARKS_RE.sub("", raw) for raw in _read_text(output_path).splitlines())
+    current = "".join(current.split())
     rows = (row.split("\t") for row in _read_text(_sidecar(report_path, ".review.tsv")).splitlines()[2:])
-    return (_mostly(_lyric_lines(_read_text(_sidecar(report_path, ".auto.lrc"))), current)
-            or _mostly({cells[2].split(" / ")[0].strip() for cells in rows if len(cells) > 2}, current))
+    listed = "\n".join(cells[2].split(" / ")[0] for cells in rows if len(cells) > 2)
+    best = 0
+    for before in (_lyric_pieces(_read_text(_sidecar(report_path, ".auto.lrc"))), _lyric_pieces(listed)):
+        shared = sum(piece in current for piece in before)
+        if shared * 2 >= len(before):
+            best = max(best, shared)
+    return best
 
 def _same_times(output_path: Path, report: dict) -> bool:
     """At least half of the line times the old run wrote are still in the LRC (to 0.01 s: another song shares almost none)."""
     rows = report.get("assignments") if isinstance(report.get("assignments"), list) else []
-    return _mostly({str(row["lrc_tag"]).strip("[]") for row in rows if isinstance(row, dict) and row.get("lrc_tag")},
-                   set(_TAG_RE.findall(_read_text(output_path))))
+    before = {str(row["lrc_tag"]).strip("[]") for row in rows if isinstance(row, dict) and row.get("lrc_tag")}
+    return bool(before) and len(before & set(_TAG_RE.findall(_read_text(output_path)))) * 2 >= len(before)
 
 def _read_text(path: Path) -> str:
     try:
@@ -137,15 +146,16 @@ def _earlier_reports(output_path: Path, report_path: Path, digest: str, folders:
         for candidate in folder.glob("*.align-report*.json"):
             if not _REPORT_NAME_RE.fullmatch(candidate.name) or candidate.resolve() == report_path.resolve():
                 continue
-            same_lyrics = _same_lyrics(output_path, candidate)
-            # Reports are megabytes each: under another file name only one with the same lyrics is worth opening.
-            if not same_lyrics and _audio_stem(candidate) not in stems:
+            shared = _shared_lyrics(output_path, candidate)
+            # Reports are megabytes each: under another file name only one with the same lyrics is worth opening (one or two
+            # common lines are no evidence).
+            if shared < 3 and _audio_stem(candidate) not in stems:
                 continue
             report = _read_json(candidate)
             old_output = report.get("output_path")
             if report.get("published_lrc_sha256") == digest or _same_path(old_output, output_path) or (
                     isinstance(old_output, str) and not _exists(old_output) and not _exists(report.get("audio_path"))
-                    and (same_lyrics or _same_times(output_path, report))):
+                    and (shared or _same_times(output_path, report))):
                 found.append((candidate, report))
     return found
 
@@ -161,24 +171,32 @@ def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = Fa
     if not output_path.is_file():
         return None, True
     reason = _own_edit_reason(output_path, report_path)
-    if reason or own_only:
+    if own_only or reason == "review-edits-present":
         return reason, not reason
     digest = sha256_file(output_path)
-    if _read_json(report_path).get("published_lrc_sha256") == digest:
+    if not reason and _proves_machine_output(output_path, report_path, _read_json(report_path), digest):
         return None, True
     folders = _report_folders(report_path)
-    if _saved_by_review_page(digest, folders):
+    if not reason and _saved_by_review_page(digest, folders):
         return "saved-in-review-page-under-another-path", False
     earlier = _earlier_reports(output_path, report_path, digest, folders)
-    # apply_start_lead.py records a new hash over an LRC that keeps its hand edits, so the review files are checked as well.
-    if any(report.get("published_lrc_sha256") == digest and _own_edit_reason(output_path, path) is None
-           for path, report in earlier):
+    # With a reason, only a sibling audio file's run that wrote this very LRC after our own report can lift it.
+    if any(_proves_machine_output(output_path, path, report, digest) for path, report in earlier
+           if not reason or _same_path(report.get("output_path"), output_path)):
         return None, True
+    if reason:
+        return reason, False
     for candidate, _report in earlier:
         reason = _own_edit_reason(output_path, candidate)
         if reason:
             return f"{reason} in {candidate.name}", False
     return None, False
+
+def _proves_machine_output(output_path: Path, report_path: Path, report: dict, digest: str) -> bool:
+    """The report recorded exactly these bytes. Not enough while it has review files, nor after apply_start_lead.py, which
+    records a new hash over an LRC that keeps its hand edits."""
+    return (report.get("published_lrc_sha256") == digest and not report.get("start_lead_retrofit")
+            and _own_edit_reason(output_path, report_path) is None)
 
 def manual_edit_reason(output_path: Path, report_path: Path) -> str | None:
     return overwrite_state(output_path, report_path)[0]
