@@ -414,6 +414,20 @@ class OtherIdentityTests(unittest.TestCase):
         output.write_bytes(first)   # the owner put the first run's LRC back
         self._refused(flac, "lrc-differs-from-published")
 
+    def test_start_lead_on_unedited_output_is_no_edit_although_an_older_report_differs(self) -> None:
+        old = self.root / "old" / "song.flac"
+        self._align(old)
+        self._move("old", "new")
+        song = self.root / "new" / "song.flac"
+        output = self._align(song, "--overwrite")
+        led = output.read_bytes().replace(b"00:0", b"00:1")
+        output.write_bytes(led)
+        payload = json.loads(self._report(song).read_text(encoding="utf-8"))
+        payload.update(published_lrc_sha256=hashlib.sha256(led).hexdigest(), start_lead_retrofit=True)   # apply_start_lead.apply_song
+        self._report(song).write_text(json.dumps(payload), encoding="utf-8")
+        self._align(song, "--overwrite")
+        self.assertEqual(len(self._copies(led)), 1)
+
     def test_reports_archived_as_stale_still_count(self) -> None:
         old = self.root / "old" / "song.flac"
         self._review_save(self._align(old), self._report(old))

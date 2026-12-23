@@ -133,7 +133,8 @@ def _same_path(value: object, path: Path) -> bool:
     except (OSError, ValueError):
         return False
 
-def _earlier_reports(output_path: Path, report_path: Path, digest: str, folders: list[Path]) -> list[tuple[Path, dict]]:
+def _earlier_reports(output_path: Path, report_path: Path, digest: str, folders: list[Path], *,
+                     same_name_only: bool = False) -> list[tuple[Path, dict]]:
     """Reports of the same LRC under another identity: the report name hashes the absolute audio and LRC paths, so a moved or
     renamed folder, or the .m4a beside the .flac, gets a new one and the old report's review files are never looked at.
 
@@ -141,10 +142,13 @@ def _earlier_reports(output_path: Path, report_path: Path, digest: str, folders:
     of the content is the same. A track of the same name that still exists elsewhere is another song.
     """
     stems = {output_path.stem.casefold(), _audio_stem(report_path)}
+    own_report = report_path.resolve()
     found = []
     for folder in folders:
         for candidate in folder.glob("*.align-report*.json"):
-            if not _REPORT_NAME_RE.fullmatch(candidate.name) or candidate.resolve() == report_path.resolve():
+            if not _REPORT_NAME_RE.fullmatch(candidate.name) or candidate == own_report:   # the folders are resolved
+                continue
+            if same_name_only and _audio_stem(candidate) not in stems:
                 continue
             shared = _shared_lyrics(output_path, candidate)
             # Reports are megabytes each: under another file name only one with the same lyrics is worth opening (one or two
@@ -179,7 +183,7 @@ def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = Fa
     folders = _report_folders(report_path)
     if not reason and _saved_by_review_page(digest, folders):
         return "saved-in-review-page-under-another-path", False
-    earlier = _earlier_reports(output_path, report_path, digest, folders)
+    earlier = _earlier_reports(output_path, report_path, digest, folders, same_name_only=bool(reason))
     # With a reason, only a sibling audio file's run that wrote this very LRC after our own report can lift it.
     if any(_proves_machine_output(output_path, path, report, digest) for path, report in earlier
            if not reason or (_same_path(report.get("output_path"), output_path)
@@ -187,9 +191,11 @@ def overwrite_state(output_path: Path, report_path: Path, *, own_only: bool = Fa
         return None, True
     if reason:
         return reason, False
+    # A run (or apply_start_lead.py after it) recorded exactly these bytes: that an older run wrote others is no sign of an edit.
+    recorded = any(report.get("published_lrc_sha256") == digest for report in (_read_json(report_path), *(report for _, report in earlier)))
     for candidate, _report in earlier:
         reason = _own_edit_reason(output_path, candidate)
-        if reason:
+        if reason and not (recorded and reason == "lrc-differs-from-published"):
             return f"{reason} in {candidate.name}", False
     return None, False
 
