@@ -1797,7 +1797,7 @@ _KNOWN_LYRIC_HUBERT_WHISPERX_VERSION = "3.8.6"
 
 
 from lrc_review_tsv import format_top_review, write_review_tsv
-from lrc_manual_edits import archive_manual_edits, archive_unproven_lrc, overwrite_state, retire_orphaned_review_artifacts
+from lrc_manual_edits import archive_manual_edits, archive_unproven_lrc, overwrite_state, retire_orphaned_review_artifacts, sha256_file
 from lrc_publication import publish_pair, recover_pair
 import lrc_stage_timings
 
@@ -1865,6 +1865,7 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
     # GPU time for a probe whose destination could not be written.
     if output_path.exists() and not args.overwrite:
         raise LrcError(f"Output already exists: {output_path}. Use --overwrite to replace it.")
+    guarded_digest = sha256_file(output_path) if output_path.is_file() else None
     edit_reason, machine_output = overwrite_state(output_path, recovery_report, own_only=args.probe)
     if edit_reason and not getattr(args, "discard_manual_edits", False):
         raise LrcError(
@@ -2274,6 +2275,9 @@ def process_audio(audio_path: Path, args: argparse.Namespace) -> Path:
     report["lyric_preflight"] = preflight
     report["input_status"] = preflight["status"]
     apply_weak_review_policy(report)
+    # The alignment took minutes: an LRC saved meanwhile (review page, editor) was never seen by the check above.
+    if (sha256_file(output_path) if output_path.is_file() else None) != guarded_digest:
+        raise LrcError(f"{output_path} was changed while the alignment ran; the changed LRC is kept and nothing was written.")
     review_tsv_path = report_path.with_name(report_path.name.replace(".align-report.json", ".review.tsv"))
     report["review_tsv_path"] = str(review_tsv_path)
     write_review_tsv(review_tsv_path, report, entries)

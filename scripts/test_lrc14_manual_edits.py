@@ -342,6 +342,20 @@ class OtherIdentityTests(unittest.TestCase):
         archive_stale_reports.archive_report(self._report(old), archive)
         self._refused(lrc.with_suffix(".flac"), r"review-edits-present in song--.*\.dup2\.json")
 
+    def test_lrc_changed_while_the_alignment_runs_is_kept(self) -> None:
+        song = self.root / "album" / "song.flac"
+        output = self._align(song)
+        report = self._report(song).read_bytes()
+        for before in (output.read_bytes(), None):   # replaced, and created where there was none
+            if before is None:
+                output.unlink()
+            edited = b"[00:01.50]saved during the run\n"
+            with mock.patch.object(auto_lrc, "find_anchor_hints", side_effect=lambda *_: output.write_bytes(edited) and None):
+                with self.assertRaisesRegex(auto_lrc.LrcError, "changed while the alignment ran"):
+                    self._align(song, "--overwrite")
+            self.assertEqual(output.read_bytes(), edited)
+            self.assertEqual(self._report(song).read_bytes(), report)
+
     def test_malformed_log_of_another_song_does_not_stop_the_run(self) -> None:
         self.reports.mkdir()
         (self.reports / "other--0123456789.review-edits.json").write_text(
